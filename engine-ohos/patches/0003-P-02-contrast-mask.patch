@@ -1,0 +1,187 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6af1254..5336c9c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -38,15 +38,16 @@ set(SPEKTRALAB_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." CACHE INTERNAL "")
+ set(SPEKTRALAB_DEPS_DIR "${SPEKTRALAB_REPO_ROOT}/build/deps" CACHE PATH
+     "Directory engine/setup-deps.sh fetched the pinned dependencies into")
+ 
+-# P-01 (SpektraLab-oh): scene latitude mapping and the digital intermediate are
+-# implemented and compiled on every backend (src/pipeline/scene_latitude.cpp and
+-# the `spk_di_normalise` kernel are in the sources below and in the Vulkan
+-# table); upstream only refuses them behind a `#ifndef __APPLE__` guard. This
+-# switch turns that refusal off and defaults on, so a merge from upstream needs
+-# no code edit -- at most the default here. The refusals that must remain
+-# (contrast mask, overscan, date imprint) are unaffected either way.
++# P-01/P-02 (SpektraLab-oh): scene latitude mapping, the digital intermediate and
++# the virtual contrast mask are implemented and compiled on every backend
++# (src/pipeline/scene_latitude.cpp, src/pipeline/contrast_mask.cpp and the
++# `spk_di_normalise` / `spk_mask_*` kernels are in the sources below and in the
++# Vulkan table); upstream only refuses them behind a `#ifndef __APPLE__` guard.
++# This switch turns that refusal off and defaults on, so a merge from upstream
++# needs no code edit -- at most the default here. The refusals that must remain
++# (overscan, date imprint) are unaffected either way.
+ option(SPK_ENABLE_PORTED_FEATURES
+-       "Allow scene latitude mapping and the digital intermediate on non-Apple builds" ON)
++       "Allow scene latitude mapping, the digital intermediate and the contrast mask on non-Apple builds" ON)
+ 
+ # These translation units are platform-neutral, but linking them into a
+ # runnable engine still requires an implementation of gpu::Gpu.
+@@ -69,6 +70,10 @@ target_include_directories(spektralab_pipeline PRIVATE
+     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+ )
+ if(SPK_ENABLE_PORTED_FEATURES AND NOT APPLE)
++    # The P-02 host half: same translation unit as the Mac build, only the
++    # libdispatch call inside it is replaced by a serial loop. Without this
++    # switch windows_unported.cpp keeps upstream's refusal.
++    target_sources(spektralab_pipeline PRIVATE src/pipeline/contrast_mask.cpp)
+     # Read by windows_unported.hpp and by the capabilities report: on Apple the
+     # guard it lifts does not exist, so there is nothing to define.
+     target_compile_definitions(spektralab_pipeline PRIVATE SPK_ENABLE_PORTED_FEATURES=1)
+@@ -130,6 +135,7 @@ if(NOT APPLE)
+             spk_reduce_max spk_boost spk_bw_correct spk_edr spk_cctf_decode
+             spk_zoom_bilinear_mirror spk_geometry_resample_df
+             spk_lut3d_trilinear spk_di_normalise
++            spk_mask_reduce spk_mask_epilogue
+             CACHE INTERNAL "")
+         set(vulkan_spirv)
+         file(GLOB vulkan_includes "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/vulkan/*.glsl")
+diff --git a/src/gpu/vulkan_gpu.cpp b/src/gpu/vulkan_gpu.cpp
+index 16e7ddb..3bede35 100644
+--- a/src/gpu/vulkan_gpu.cpp
++++ b/src/gpu/vulkan_gpu.cpp
+@@ -88,6 +88,11 @@ constexpr KernelSpec kKernels[] = {
+     {"spk_geometry_resample_df", 4, kWorkgroup},
+     {"spk_lut3d_trilinear", 6, kWorkgroup},
+     {"spk_di_normalise", 5, kWorkgroup},
++    // P-02: RFC-024's contrast mask. Binding counts match the dispatch in
++    // contrast_mask.cpp and the layout(binding=...) in the .comp sources;
++    // local_size_x is 256, so the workgroup must be kWorkgroup.
++    {"spk_mask_reduce", 7, kWorkgroup},
++    {"spk_mask_epilogue", 8, kWorkgroup},
+ };
+ 
+ const KernelSpec* find_kernel(const char* name) {
+diff --git a/src/pipeline/contrast_mask.cpp b/src/pipeline/contrast_mask.cpp
+index b110509..1480bd1 100644
+--- a/src/pipeline/contrast_mask.cpp
++++ b/src/pipeline/contrast_mask.cpp
+@@ -34,7 +34,9 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
++#ifdef __APPLE__
+ #include <dispatch/dispatch.h>
++#endif
+ 
+ #include "pipeline.hpp"
+ 
+@@ -98,11 +100,19 @@ void box(const std::vector<double>& in, std::vector<double>& out, uint32_t w, ui
+ // serial loop; only the wall time changes. Measured on a 45 MP frame at the
+ // live tier: the serial Gaussian was ~260 ms of a 275 ms reprint at scale
+ // 0.03 and ~600 of 631 at 0.093.
++//
++// P-02: non-Apple backends have no libdispatch, so they run the same calls one
++// line after another. That is the serial loop named above, not a different
++// algorithm: identical pixels, longer wall time.
+ template <class F>
+ void for_each_line(uint32_t lines, F&& fn) {
++#ifdef __APPLE__
+     struct Ctx { F* fn; } ctx{&fn};
+     dispatch_apply_f(lines, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx,
+                      [](void* c, size_t line) { (*static_cast<Ctx*>(c)->fn)(uint32_t(line)); });
++#else
++    for (uint32_t line = 0; line < lines; ++line) fn(line);
++#endif
+ }
+ 
+ void gaussian(const std::vector<double>& in, std::vector<double>& out, uint32_t w, uint32_t h,
+diff --git a/src/pipeline/engine.cpp b/src/pipeline/engine.cpp
+index 833e884..830e13a 100644
+--- a/src/pipeline/engine.cpp
++++ b/src/pipeline/engine.cpp
+@@ -319,9 +319,10 @@ struct spk_engine {
+         // These upstream effects still require kernels or Apple services that
+         // have not been ported. Defaults stay usable; explicit requests fail.
+ #ifdef SPK_ENABLE_PORTED_FEATURES
+-        // P-01: scene latitude and the digital intermediate are ported here, so
+-        // they are not advertised as unsupported; the other three still are.
+-        const char* const kUnported[] = {"contrast_mask", "overscan", "date_imprint"};
++        // P-01/P-02: scene latitude, the digital intermediate and the contrast
++        // mask are ported here, so they are not advertised as unsupported; the
++        // other two still are.
++        const char* const kUnported[] = {"overscan", "date_imprint"};
+ #else
+         const char* const kUnported[] = {"digital_intermediate", "scene_latitude_mapping",
+                                          "contrast_mask", "overscan", "date_imprint"};
+diff --git a/src/pipeline/windows_unported.cpp b/src/pipeline/windows_unported.cpp
+index 88e2dc6..7ec6b52 100644
+--- a/src/pipeline/windows_unported.cpp
++++ b/src/pipeline/windows_unported.cpp
+@@ -43,6 +43,10 @@ bool Pipeline::node_overscan_light(const Image& in, Image& out, std::string& err
+     return node_overscan(in, out, error);
+ }
+ 
++// P-02: with SPK_ENABLE_PORTED_FEATURES the real implementation lives in
++// contrast_mask.cpp (compiled for this backend too). Without it, the upstream
++// refusal stays exactly as it was.
++#if !defined(SPK_ENABLE_PORTED_FEATURES)
+ bool Pipeline::contrast_mask_wanted() const { return params_.print_render.contrast_mask.active; }
+ 
+ void Pipeline::release_contrast_mask() {
+@@ -69,6 +73,7 @@ bool Pipeline::node_contrast_mask_epilogue(const Image&, Image&, std::string& er
+     error = windows_unported_error(false, false, true, false, false);
+     return false;
+ }
++#endif  // !SPK_ENABLE_PORTED_FEATURES
+ 
+ }  // namespace spk
+ #endif  // !__APPLE__
+diff --git a/src/pipeline/windows_unported.hpp b/src/pipeline/windows_unported.hpp
+index 64da47e..51632e1 100644
+--- a/src/pipeline/windows_unported.hpp
++++ b/src/pipeline/windows_unported.hpp
+@@ -5,8 +5,11 @@
+ // mapping (`src/pipeline/scene_latitude.cpp`, compiled on every backend) and the
+ // digital intermediate (the `spk_di_normalise` kernel, in the Vulkan table)
+ // were complete and merely walled off here, so `SPK_ENABLE_PORTED_FEATURES`
+-// lifts their refusals. It comes from CMake (`option(... ON)`); without it the
+-// file behaves exactly as upstream does, which is what a merge should see.
++// lifts their refusals. P-02 adds the virtual contrast mask
++// (`src/pipeline/contrast_mask.cpp`, plus the `spk_mask_reduce` and
++// `spk_mask_epilogue` kernels) to that list. It comes from CMake
++// (`option(... ON)`); without it the file behaves exactly as upstream does,
++// which is what a merge should see.
+ #pragma once
+ #include "params.hpp"
+ 
+@@ -16,15 +19,16 @@ inline const char* windows_unported_error(bool di, bool latitude, bool mask,
+                                          bool overscan, bool date) {
+ #ifdef SPK_ENABLE_PORTED_FEATURES
+     // Ported: accepted rather than refused. The parameters stay so every call
+-    // site above the switch keeps its shape, and the three refusals below keep
++    // site above the switch keeps its shape, and the two refusals below keep
+     // their order and their text.
+     (void)di;
+     (void)latitude;
++    (void)mask;
+ #else
+     if (di) return "digital intermediate is not implemented by the Windows Vulkan backend yet";
+     if (latitude) return "scene latitude mapping is not implemented by the Windows Vulkan backend yet";
+-#endif
+     if (mask) return "contrast mask is not implemented by the Windows Vulkan backend yet";
++#endif
+     if (overscan) return "overscan is not implemented by the Windows Vulkan backend yet";
+     if (date) return "date imprint is not implemented by the Windows Vulkan backend yet";
+     return nullptr;
+@@ -38,8 +42,8 @@ inline const char* windows_unported_error(const Params& p) {
+ 
+ // Validate an already schema-checked delta before it mutates the session.
+ // A valid Windows session cannot already have any of these flags enabled.
+-// With `SPK_ENABLE_PORTED_FEATURES` two of the five are accepted (P-01), so this
+-// only refuses contrast mask, overscan and date imprint.
++// With `SPK_ENABLE_PORTED_FEATURES` three of the five are accepted (P-01, P-02),
++// so this only refuses overscan and date imprint.
+ inline const char* windows_unported_delta_error(const Json& delta) {
+     return windows_unported_error(delta.at("digital_intermediate").as_bool(),
+                                   delta.at("scene_latitude_active").as_bool(),

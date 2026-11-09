@@ -1,0 +1,191 @@
+--- a/src/pipeline/overscan_host.hpp
++++ b/src/pipeline/overscan_host.hpp
+@@ -20,6 +20,11 @@
+ // The geometry, and with it the pixel pitch the whole chain converts
+ // micrometres with (`Pipeline::overscan_gate_long_mm`), is real.
+ //
++// Stage B (patch 0006, P-03b) moves the bounding box into the backend: a
++// non-Apple `ovs_rasterise` now walks the group's ops and computes the same
++// canvas-pixel box the Apple path computes, but still draws nothing -- it
++// returns false with `w = h = 0`, so no mask is dispatched.
++//
+ // Stage C replaces the definitions in `overscan_host.cpp` with a backend that
+ // returns true and fills `cov`; nothing in this header or in `overscan.cpp`
+ // changes for that.
+@@ -30,12 +35,41 @@
+ namespace spk {
+ 
+ struct OverscanLayout;   // pipeline.hpp
+-struct Group;            // overscan.cpp, at `spk` scope so both halves see it
++
++// The imprint drawing ops, in film millimetres (s along, t across, t down).
++// P-03: named at `spk` scope rather than inside `overscan.cpp`'s unnamed
++// namespace, because the platform rasteriser receives them -- the Apple code in
++// `overscan.cpp` and the host seam take the same type. The data is unchanged.
++struct Op {
++    enum Kind { Text, Poly, Circle } kind = Text;   // Circle: pts = {s, t}, radius = size_mm
++    std::string text;
++    const char* font = "HelveticaNeue-Bold";
++    double size_mm = 1.0;       // font size (em), mm
++    double s = 0, t = 0;        // baseline start (Text) in film mm
++    double rot_deg = 0;         // about (s, t)
++    double tracking_mm = 0;
++    double skew = 0;            // horizontal shear (seven-segment slant)
++    double hscale = 1.0;        // Text: glyphs widened along the baseline (Kodak's wide numerals)
++    // Text: `hscale` widens the glyphs' shapes only -- CoreText places them at
++    // their own advances, so widened letters close up on each other. With this
++    // set the whole line is scaled, advances and tracking with it, and the
++    // string is `hscale` times as long (Kodak 120's extended face).
++    bool scale_advances = false;
++    std::vector<double> pts;    // Poly: s0,t0,s1,t1,... in film mm
++    double gain = 1.0;          // this mark's share of the group's exposure (printing variance)
++};
++
++struct Group {
++    std::vector<Op> ops;
++    double exposure[3] = {0, 0, 0};   // raw exposure at full coverage, per layer
++    double blur_mm = 0.0;
++};
+ 
+ // Rasterise one group into a canvas-aligned coverage bitmap: `cov` is `w * h`
+ // floats in [0, 1], row-major, whose top-left corner is canvas pixel
+ // (`x0`, `y0`). Returns false when the group projects outside the canvas or
+-// when this backend cannot draw yet (Stage A always answers false).
++// when this backend cannot draw yet (Stage A/B always answer false; Stage B
++// still computes the box and leaves it in `x0`/`y0`, with `w = h = 0`).
+ bool ovs_rasterise(const OverscanLayout& L, const Group& g, std::vector<float>& cov, int& x0,
+                    int& y0, int& w, int& h);
+ 
+--- a/src/pipeline/overscan_host.cpp
++++ b/src/pipeline/overscan_host.cpp
+@@ -1,19 +1,84 @@
+-// overscan_host.cpp -- P-03a: the non-Apple side of the host seam.
++// overscan_host.cpp -- P-03: the non-Apple side of the host seam.
+ //
+-// Stage A only. The layout in `overscan.cpp` is compiled and real; this file
+-// answers "nothing to draw" so the backend needs no text shaper, no rasteriser
+-// and no Vulkan kernel to produce correct geometry. See overscan_host.hpp for
+-// the stage plan; stage C replaces these three bodies and nothing else.
++// Stage A compiled the layout and refused to draw. Stage B (P-03b) adds the
++// bounding box: `ovs_rasterise` now walks the group's ops and computes the same
++// canvas-pixel box the Apple path computes, so the projection and the canvas
++// registration are exercised on this backend too. It still draws nothing --
++// there is no glyph rasteriser here -- so it returns false with `w = h = 0` and
++// `node_overscan` dispatches no mask. That is the stage-11 placeholder: the
++// canvas kernel's output is the whole picture until stage C lands the coverage
++// rasteriser (even-odd scanline + the penumbra's analytic disc area).
++//
++// The box is deliberately the same arithmetic as `overscan.cpp:886-925` (the
++// Apple branch of `rasterise`), including the pad of 3 px + 3 sigma: when stage
++// C replaces the body below, the two backends must agree on where a group lands.
+ #if !defined(__APPLE__)
++#include <algorithm>
++#include <cmath>
++
+ #include "pipeline.hpp"
+ #include "overscan_host.hpp"
+ 
+ namespace spk {
++namespace {
++
++// Inverse of the canvas -> film map the kernels use (`overscan.cpp:866`):
++// (u, v) = A^-1 ((s, t) - (cs, ct)) + (cu, cv), then mm -> canvas px.
++void film_to_canvas_px(const OverscanLayout& L, double s, double t, double& x, double& y) {
++    const double a = L.A[0], b = L.A[1], c = L.A[2], d = L.A[3];
++    const double det = a * d - b * c;
++    const double ds = s - L.cs, dt = t - L.ct;
++    const double u = (d * ds - b * dt) / det + L.cu, v = (-c * ds + a * dt) / det + L.cv;
++    x = u / L.px;
++    y = v / L.px;
++}
+ 
+-bool ovs_rasterise(const OverscanLayout&, const Group&, std::vector<float>& cov, int& x0, int& y0,
+-                   int& w, int& h) {
++constexpr double kPi = 3.14159265358979323846;
++
++}  // namespace
++
++bool ovs_rasterise(const OverscanLayout& L, const Group& g, std::vector<float>& cov, int& x0,
++                   int& y0, int& w, int& h) {
+     cov.clear();
+     x0 = y0 = w = h = 0;
++    if (!L.valid || L.px <= 0.0 || L.canvas_w == 0 || L.canvas_h == 0 || g.ops.empty()) return false;
++
++    // Bounding box in canvas px from each op's film-space extent (generous for
++    // text: the layout does not know the advance of a face it never shaped).
++    double xmin = 1e30, ymin = 1e30, xmax = -1e30, ymax = -1e30;
++    auto grow = [&](double s, double t) {
++        double x, y;
++        film_to_canvas_px(L, s, t, x, y);
++        xmin = std::min(xmin, x); ymin = std::min(ymin, y); xmax = std::max(xmax, x); ymax = std::max(ymax, y);
++    };
++    for (const Op& op : g.ops) {
++        if (op.kind == Op::Poly) {
++            for (size_t k = 0; k + 1 < op.pts.size(); k += 2) grow(op.pts[k], op.pts[k + 1]);
++        } else if (op.kind == Op::Circle) {
++            grow(op.pts[0] - op.size_mm, op.pts[1] - op.size_mm);
++            grow(op.pts[0] + op.size_mm, op.pts[1] + op.size_mm);
++        } else {
++            const double len = (0.75 * op.size_mm * op.hscale + op.tracking_mm * (op.scale_advances ? op.hscale : 1.0)) *
++                               double(op.text.size()) + op.size_mm;
++            const double r = op.rot_deg * kPi / 180.0;
++            const double ex = std::cos(r), ey = std::sin(r);
++            for (double a : {-0.3 * op.size_mm, len})
++                for (double b : {-1.1 * op.size_mm, 0.4 * op.size_mm})
++                    grow(op.s + a * ex - b * ey, op.t + a * ey + b * ex);
++        }
++    }
++    const double pad = 3.0 + 3.0 * g.blur_mm / L.px;
++    x0 = std::max(0, int(std::floor(xmin - pad)));
++    y0 = std::max(0, int(std::floor(ymin - pad)));
++    const int x1 = std::min(int(L.canvas_w), int(std::ceil(xmax + pad)));
++    const int y1 = std::min(int(L.canvas_h), int(std::ceil(ymax + pad)));
++    if (x1 - x0 <= 0 || y1 - y0 <= 0) { x0 = y0 = 0; return false; }
++
++    // Stage B ends here. `x0`/`y0` keep the box (a stage-11 probe can report
++    // it), but `w`/`h` stay 0: no coverage, so no mask, so the dispatch in
++    // `overscan.cpp:2330` is skipped by its own `continue`. A zero-sized
++    // dispatch is not a legal one, which is why the box is not returned with
++    // its real size.
+     return false;
+ }
+ 
+--- a/src/pipeline/overscan.cpp
++++ b/src/pipeline/overscan.cpp
+@@ -250,33 +250,9 @@
+ }  // namespace
+ 
+ // --- imprint drawing ops, in film millimetres (s along, t across, t down) ----
+-// P-03: named at `spk` scope rather than inside the unnamed namespace, because
+-// `overscan_host.hpp` hands a `Group` to the platform rasteriser -- the Apple
+-// code below and the host seam take the same type. The data is unchanged.
+-struct Op {
+-    enum Kind { Text, Poly, Circle } kind = Text;   // Circle: pts = {s, t}, radius = size_mm
+-    std::string text;
+-    const char* font = "HelveticaNeue-Bold";
+-    double size_mm = 1.0;       // font size (em), mm
+-    double s = 0, t = 0;        // baseline start (Text) in film mm
+-    double rot_deg = 0;         // about (s, t)
+-    double tracking_mm = 0;
+-    double skew = 0;            // horizontal shear (seven-segment slant)
+-    double hscale = 1.0;        // Text: glyphs widened along the baseline (Kodak's wide numerals)
+-    // Text: `hscale` widens the glyphs' shapes only -- CoreText places them at
+-    // their own advances, so widened letters close up on each other. With this
+-    // set the whole line is scaled, advances and tracking with it, and the
+-    // string is `hscale` times as long (Kodak 120's extended face).
+-    bool scale_advances = false;
+-    std::vector<double> pts;    // Poly: s0,t0,s1,t1,... in film mm
+-    double gain = 1.0;          // this mark's share of the group's exposure (printing variance)
+-};
+-
+-struct Group {
+-    std::vector<Op> ops;
+-    double exposure[3] = {0, 0, 0};   // raw exposure at full coverage, per layer
+-    double blur_mm = 0.0;
+-};
++// P-03: `Op` and `Group` live in `overscan_host.hpp` -- the platform rasteriser
++// receives a `Group`, so both the Apple code below and the host seam need the
++// full type. The definitions are unchanged, only their home moved.
+ 
+ namespace {
+ 

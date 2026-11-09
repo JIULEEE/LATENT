@@ -1,0 +1,210 @@
+#version 450
+
+// The Young & van Vliet recurrence, cut at strip boundaries with the state
+// carried across them -- M7 S5's kernel, and `spk_iir_df_acc` extended by
+// exactly the thing that one cannot do: start in the middle of a line.
+//
+// `spk_iir_df_acc` seeds both of its sweeps from the buffer it is handed (row
+// 0 for the forward pass, the last row for the backward one), so a band's own
+// rows are right only out to the warm-up's accuracy (`Blur::iir_warmup`). A
+// sigma whose warm-up is past `kIirWarmupMaxRows` -- the DIR coupler tail at
+// 45 MP is 129.6 px, which wants ~2000 rows -- has no band that fits, and this
+// kernel is how the band stops needing one:
+//
+// `meta[3]` is a set of flags rather than a mode number, because the two seeds
+// are **independent** and a plan needs all four of their combinations:
+//
+//   SPK_CARRY_PROBE      no backward pass; the strip's last forward state goes
+//                        to `FwdOut` and nothing else is produced.
+//   SPK_CARRY_FWD_LOCAL  seed the forward sweep from the buffer's own first row
+//                        (the top strip, and a whole plane).
+//   SPK_CARRY_BACK_LOCAL seed the backward sweep from the buffer's own last
+//                        forward value (the bottom strip, and a whole plane).
+//
+// so a top strip is `FWD_LOCAL`, a bottom strip is `BACK_LOCAL`, a strip
+// between them is neither, a single-strip plane is both, and the top strip of
+// a probe is `PROBE|FWD_LOCAL`. Encoding this as one "local or not" answer is
+// wrong in a way that only shows on two strips of a plan: the top strip would
+// seed its backward sweep from `Back` before anything has written it, and the
+// bottom one would start its forward sweep at the wrong row.
+// A state is the three float-float words the recurrence carries, six floats per
+// (line, channel), which is why `FwdIn`/`FwdOut`/`Back` are `width * 3 * 6`
+// floats and every invocation owns one contiguous six-float block. Nothing is
+// recomputed from a neighbour: the words written by a probe are the exact words
+// the forward loop held, so a two-strip render is bit-identical to the
+// whole-plane kernel, not merely close. `iir_band.py`'s carry case says so.
+layout(local_size_x = 256) in;
+// vulkan_gpu.cpp sets this from the device's measured fma behaviour.
+layout(constant_id = 0) const bool SPK_FUSED_FMA = true;
+const uint SPK_CARRY_PROBE = 1u;
+const uint SPK_CARRY_FWD_LOCAL = 2u;
+const uint SPK_CARRY_BACK_LOCAL = 4u;
+layout(set = 0, binding = 0, std430) readonly buffer Input { float value[]; } image_data;
+layout(set = 0, binding = 1, std430) readonly buffer Coefficients { float value[]; } coefficients;
+layout(set = 0, binding = 2, std430) readonly buffer Active { uint value[]; } active_channels;
+layout(set = 0, binding = 3, std430) readonly buffer Accumulator { float value[]; } accumulator;
+layout(set = 0, binding = 4, std430) readonly buffer MixWeights { float value[]; } mix_weights;
+layout(set = 0, binding = 5, std430) readonly buffer Meta { uint value[]; } meta;
+layout(set = 0, binding = 6, std430) buffer Output { float value[]; } output_data;
+layout(set = 0, binding = 7, std430) readonly buffer FwdIn { float value[]; } fwd_in;
+layout(set = 0, binding = 8, std430) buffer FwdOut { float value[]; } fwd_out;
+layout(set = 0, binding = 9, std430) buffer Back { float value[]; } back;
+
+// vulkan_gpu.cpp folds a dispatch past maxComputeWorkGroupCount[0] (65535 on
+// lavapipe and Intel) into rows of workgroups; this is the 1D index it means.
+uint spk_global_index() {
+    return gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x;
+}
+
+// (hi, lo) float pairs, translated from spk_common.h. precise preserves the
+// error-free transforms: only the explicit fma in two_prod may be fused.
+vec2 two_sum(float a, float b) {
+    precise float s = a + b;
+    precise float bb = s - a;
+    precise float e = (a - (s - bb)) + (b - bb);
+    return vec2(s, e);
+}
+
+vec2 quick_two_sum(float a, float b) {
+    precise float s = a + b;
+    precise float e = b - (s - a);
+    return vec2(s, e);
+}
+
+vec2 two_prod(float a, float b) {
+    precise float p = a * b;
+    if (SPK_FUSED_FMA) {
+        precise float e = fma(a, b, -p);
+        return vec2(p, e);
+    }
+    // A device that does not fuse fma (lavapipe) would return e == 0 above
+    // and lose the low word. Veltkamp/Dekker splitting gives the same exact
+    // error term with plain products, so both paths produce identical pairs.
+    precise float ca = 4097.0 * a;
+    precise float ahi = ca - (ca - a);
+    precise float alo = a - ahi;
+    precise float cb = 4097.0 * b;
+    precise float bhi = cb - (cb - b);
+    precise float blo = b - bhi;
+    precise float e = ((ahi * bhi - p) + ahi * blo + alo * bhi) + alo * blo;
+    return vec2(p, e);
+}
+
+vec2 df_add(vec2 a, vec2 b) {
+    vec2 s = two_sum(a.x, b.x);
+    vec2 t = two_sum(a.y, b.y);
+    precise float lo = s.y + t.x;
+    s = quick_two_sum(s.x, lo);
+    precise float final_lo = s.y + t.y;
+    return quick_two_sum(s.x, final_lo);
+}
+
+vec2 df_mul(vec2 a, vec2 b) {
+    vec2 p = two_prod(a.x, b.x);
+    precise float cross_terms = a.x * b.y + a.y * b.x;
+    precise float lo = p.y + cross_terms;
+    return quick_two_sum(p.x, lo);
+}
+
+vec2 df_mul_f(vec2 a, float b) {
+    vec2 p = two_prod(a.x, b);
+    precise float lo = p.y + a.y * b;
+    return quick_two_sum(p.x, lo);
+}
+
+void main() {
+    uint t = spk_global_index();
+    uint width = meta.value[1];
+    uint accumulate = meta.value[2], flags = meta.value[3];
+    uint row0 = meta.value[4], rows = meta.value[5];
+    if (t >= width * 3u) return;
+    uint channel = t % 3u, line = t / 3u;
+    uint stride = width * 3u;
+    uint base = line * 3u + channel;
+    // One invocation, one state: `FwdIn`, `FwdOut` and `Back` are indexed the
+    // same way, so a strip's handover is a copy of the six floats the loop
+    // already held and not a re-derivation of them.
+    uint state = (line * 3u + channel) * 6u;
+    vec2 B = vec2(coefficients.value[8u * channel], coefficients.value[8u * channel + 1u]);
+    vec2 B1 = vec2(coefficients.value[8u * channel + 2u], coefficients.value[8u * channel + 3u]);
+    vec2 B2 = vec2(coefficients.value[8u * channel + 4u], coefficients.value[8u * channel + 5u]);
+    vec2 B3 = vec2(coefficients.value[8u * channel + 6u], coefficients.value[8u * channel + 7u]);
+    if (active_channels.value[channel] == 0u) {
+        // Identical to `spk_iir_df_acc`: an inactive channel is a pass-through
+        // that still carries the mixture's multiply-add, and it has no state.
+        for (uint i = 0u; i < rows; ++i) {
+            uint index = base + (row0 + i) * stride;
+            precise float mixed = accumulate == 2u
+                ? mix_weights.value[channel] * image_data.value[index]
+                : accumulator.value[index] + mix_weights.value[channel] * image_data.value[index];
+            output_data.value[index] = accumulate != 0u ? mixed : image_data.value[index];
+        }
+        return;
+    }
+    // The forward seed: the plane's own first value for a top strip, the state
+    // the strip above handed over otherwise.
+    vec2 w1, w2, w3;
+    bool fwd_local = (flags & SPK_CARRY_FWD_LOCAL) != 0u;
+    bool back_local = (flags & SPK_CARRY_BACK_LOCAL) != 0u;
+    if (fwd_local) {
+        float x0 = image_data.value[base + row0 * stride];
+        w1 = vec2(x0, 0.0);
+        w2 = w1;
+        w3 = w1;
+    } else {
+        w1 = vec2(fwd_in.value[state], fwd_in.value[state + 1u]);
+        w2 = vec2(fwd_in.value[state + 2u], fwd_in.value[state + 3u]);
+        w3 = vec2(fwd_in.value[state + 4u], fwd_in.value[state + 5u]);
+    }
+    for (uint i = 0u; i < rows; ++i) {
+        vec2 v = df_mul_f(B, image_data.value[base + (row0 + i) * stride]);
+        v = df_add(v, df_mul(B1, w1));
+        v = df_add(v, df_mul(B2, w2));
+        v = df_add(v, df_mul(B3, w3));
+        output_data.value[base + (row0 + i) * stride] = v.x;
+        w3 = w2; w2 = w1; w1 = v;
+    }
+    if ((flags & SPK_CARRY_PROBE) != 0u) {
+        // Probe: the strip's last state is the whole of what it produces.
+        fwd_out.value[state] = w1.x;
+        fwd_out.value[state + 1u] = w1.y;
+        fwd_out.value[state + 2u] = w2.x;
+        fwd_out.value[state + 3u] = w2.y;
+        fwd_out.value[state + 4u] = w3.x;
+        fwd_out.value[state + 5u] = w3.y;
+        return;
+    }
+    // The backward seed: `spk_iir_df_acc`'s `xn` is the *stored float32* forward
+    // value of the last row, which is `w1.x` here after the loop above -- the
+    // same number, read the same way.
+    vec2 y1, y2, y3;
+    if (back_local) {
+        float xn = output_data.value[base + (row0 + rows - 1u) * stride];
+        y1 = vec2(xn, 0.0);
+        y2 = y1;
+        y3 = y1;
+    } else {
+        y1 = vec2(back.value[state], back.value[state + 1u]);
+        y2 = vec2(back.value[state + 2u], back.value[state + 3u]);
+        y3 = vec2(back.value[state + 4u], back.value[state + 5u]);
+    }
+    for (int i = int(rows) - 1; i >= 0; --i) {
+        uint index = base + (row0 + uint(i)) * stride;
+        vec2 v = df_mul_f(B, output_data.value[index]);
+        v = df_add(v, df_mul(B1, y1));
+        v = df_add(v, df_mul(B2, y2));
+        v = df_add(v, df_mul(B3, y3));
+        precise float mixed = accumulate == 2u
+            ? mix_weights.value[channel] * v.x
+            : accumulator.value[index] + mix_weights.value[channel] * v.x;
+        output_data.value[index] = accumulate != 0u ? mixed : v.x;
+        y3 = y2; y2 = y1; y1 = v;
+    }
+    // Hand the strip above its backward seed: this strip's state at its top row.
+    back.value[state] = y1.x;
+    back.value[state + 1u] = y1.y;
+    back.value[state + 2u] = y2.x;
+    back.value[state + 3u] = y2.y;
+    back.value[state + 4u] = y3.x;
+    back.value[state + 5u] = y3.y;
+}

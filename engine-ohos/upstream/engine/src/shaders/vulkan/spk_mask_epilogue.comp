@@ -1,0 +1,110 @@
+#version 450
+
+// RFC-024's virtual contrast mask -- the application, ported from
+// `src/shaders/contrast_mask.metal`'s `spk_mask_epilogue` to the Vulkan
+// backend. Run *instead* of `spk_spectral_epilogue` when the mask is on; the
+// only change to that kernel's integral is the image exposure being multiplied
+// by the mask's gain `2^delta` **before** the pre-flash offset is added:
+//
+//     today:   E = max(a * gain + flash, 0) + 1e-10
+//     masked:  E = max(2^delta * (a * gain) + flash, 0) + 1e-10
+//
+// which is RFC-024 §4's `P * [2^delta * A + F]` with `P` left to the existing
+// `spk_print_exposure` node. `row0` is the band's first row in the frame, so a
+// strip reads the field at the frame's coordinates and samples exactly what the
+// whole-frame render does.
+//
+// The base is `a * x + b` with `(a, b)` sampled bilinearly from the grid: the
+// guided filter's coefficients when edge-aware (so the base follows this
+// pixel's own `x` across an edge), `a = 0` and the Gaussian base otherwise.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Cmy { float value[]; } cmy;
+layout(set = 0, binding = 1, std430) readonly buffer Characteristic { float value[]; } chd;
+layout(set = 0, binding = 2, std430) readonly buffer Base { float value[]; } base_data;
+layout(set = 0, binding = 3, std430) readonly buffer Integral { float value[]; } ixs;
+layout(set = 0, binding = 4, std430) readonly buffer P { float value[]; } p;
+layout(set = 0, binding = 5, std430) readonly buffer Coef { float value[]; } coef;
+layout(set = 0, binding = 6, std430) readonly buffer Meta { uint value[]; } meta;
+layout(set = 0, binding = 7, std430) writeonly buffer Output { float value[]; } out_data;
+
+// vulkan_gpu.cpp folds a dispatch past maxComputeWorkGroupCount[0] (65535 on
+// lavapipe and Intel) into rows of workgroups; this is the 1D index it means.
+uint spk_global_index() {
+    return gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x;
+}
+
+const float kMaskLog2Floor = -20.0f;
+
+vec3 mask_image_exposure(uint i, uint nl) {
+    float c0 = cmy.value[3u * i], c1 = cmy.value[3u * i + 1u], c2 = cmy.value[3u * i + 2u];
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    for (uint l = 0u; l < nl; ++l) {
+        float d = c0 * chd.value[3u * l] + c1 * chd.value[3u * l + 1u] +
+                  c2 * chd.value[3u * l + 2u] + base_data.value[l];
+        float t = exp2(-d * 3.321928094887362f);
+        a0 += t * ixs.value[3u * l];
+        a1 += t * ixs.value[3u * l + 1u];
+        a2 += t * ixs.value[3u * l + 2u];
+    }
+    return vec3(a0 * p.value[0], a1 * p.value[1], a2 * p.value[2]);
+}
+
+float mask_x(vec3 a) {
+    float s = 0.0f;
+    for (uint c = 0u; c < 3u; ++c) {
+        float r = max(a[c] * p.value[3u + c], 0.0f);
+        s += max(log2(r), kMaskLog2Floor);   // log2(0) = -inf, then the floor
+    }
+    return s * (1.0f / 3.0f);
+}
+
+// RFC-023's m = 2 branch, `D * H / sqrt(H^2 + D^2)`: slope 1 at the knee,
+// asymptote H.
+float mask_g(float d, float h) { return d * h * inversesqrt(h * h + d * d); }
+
+// delta = f(b) - b, bounded. Exactly 0.0 inside the core and on a disabled
+// branch, so the gain there is exp2(0) = 1.
+float mask_delta(float b) {
+    float delta = 0.0f;
+    if (p.value[11] != 0.0f && b < p.value[9]) {
+        float d = p.value[9] - b;
+        delta = d - mask_g(d, p.value[10]);
+    } else if (p.value[14] != 0.0f && b > p.value[12]) {
+        float d = b - p.value[12];
+        delta = mask_g(d, p.value[13]) - d;
+    }
+    // The same smooth-min bounds the gain itself (RFC-023 §15's fix for an
+    // unbounded shadow gain): |delta| < limit for any base.
+    float lim = p.value[15];
+    return delta * lim * inversesqrt(lim * lim + delta * delta);
+}
+
+void main() {
+    uint i = spk_global_index();
+    uint n = meta.value[0], nl = meta.value[1], W = meta.value[2], H = meta.value[3];
+    uint row0 = meta.value[4], gw = meta.value[5], gh = meta.value[6];
+    if (i >= n) return;
+    vec3 a = mask_image_exposure(i, nl);
+
+    uint px = i % W, py = row0 + i / W;
+    float u = clamp((float(px) + 0.5f) * float(gw) / float(W) - 0.5f, 0.0f, float(gw - 1u));
+    float v = clamp((float(py) + 0.5f) * float(gh) / float(H) - 0.5f, 0.0f, float(gh - 1u));
+    uint u0 = uint(floor(u)), v0 = uint(floor(v));
+    uint u1 = min(u0 + 1u, gw - 1u), v1 = min(v0 + 1u, gh - 1u);
+    float tu = u - float(u0), tv = v - float(v0);
+    vec2 c00 = vec2(coef.value[2u * (v0 * gw + u0)], coef.value[2u * (v0 * gw + u0) + 1u]);
+    vec2 c01 = vec2(coef.value[2u * (v0 * gw + u1)], coef.value[2u * (v0 * gw + u1) + 1u]);
+    vec2 c10 = vec2(coef.value[2u * (v1 * gw + u0)], coef.value[2u * (v1 * gw + u0) + 1u]);
+    vec2 c11 = vec2(coef.value[2u * (v1 * gw + u1)], coef.value[2u * (v1 * gw + u1) + 1u]);
+    vec2 ab = mix(mix(c00, c01, tu), mix(c10, c11, tu), tv);
+
+    float b = ab.x * mask_x(a) + ab.y;
+    float k = exp2(mask_delta(b));
+    // log10(v) == log(v) * log10(e), matching spk_spectral_epilogue's epilogue.
+    float v0e = max(k * a.x + p.value[6], 0.0f) + 1e-10f;
+    float v1e = max(k * a.y + p.value[7], 0.0f) + 1e-10f;
+    float v2e = max(k * a.z + p.value[8], 0.0f) + 1e-10f;
+    out_data.value[3u * i] = log(v0e) * 0.4342944819032518f;
+    out_data.value[3u * i + 1u] = log(v1e) * 0.4342944819032518f;
+    out_data.value[3u * i + 2u] = log(v2e) * 0.4342944819032518f;
+}

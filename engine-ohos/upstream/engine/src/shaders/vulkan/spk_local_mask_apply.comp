@@ -1,0 +1,80 @@
+#version 450
+
+// FR-16 local adjustment, engine MVP: one masked exposure gain on the linear
+// RGB plane. This project's own kernel (no Metal counterpart exists): a
+// smoothstep mask drives rgb *= exp2(ev * w), i.e. a 2^ev gain at full weight
+// and the exact identity at zero weight.
+//
+// p[0] ev, p[1] angle (degrees), p[2] length, p[3] feather,
+// p[4] center_x, p[5] center_y, p[6] shape (0/1 linear, 2 radial),
+// p[7] frame width (px), p[8] frame height (px).
+//
+// Shapes outside {0, 1, 2} are the identity: the host does not dispatch them,
+// and the kernel keeps w = 0 as a second line of defence.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { float value[]; } input_data;
+layout(set = 0, binding = 1, std430) readonly buffer Parameters { float value[]; } parameters;
+layout(set = 0, binding = 2, std430) readonly buffer Count { uint value[]; } count_data;
+layout(set = 0, binding = 3, std430) writeonly buffer Output { float value[]; } output_data;
+
+// vulkan_gpu.cpp folds a dispatch past maxComputeWorkGroupCount[0] into rows of
+// workgroups; this is the 1D index it means (same as spk_boost).
+uint spk_global_index() {
+    return gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x;
+}
+
+void main() {
+    uint i = spk_global_index();
+    if (i >= count_data.value[0]) return;
+
+    float ev = parameters.value[0];
+    float angle = radians(parameters.value[1]);
+    float length = parameters.value[2];
+    float feather = parameters.value[3];
+    float cx = parameters.value[4];
+    float cy = parameters.value[5];
+    float shape = parameters.value[6];
+    uint width = uint(parameters.value[7] + 0.5);
+    uint height = uint(parameters.value[8] + 0.5);
+    if (width == 0u || height == 0u) return;
+
+    // Normalised pixel coordinates (pixel centres). The three channels of one
+    // pixel share a mask weight, so the dispatch counts pixels, not elements.
+    float fx = (float(i % width) + 0.5) / float(width);
+    float fy = (float(i / width) + 0.5) / float(height);
+    float u = fx - cx;
+    float v = fy - cy;
+
+    float w;
+    if (shape == 0.0 || shape == 1.0) {
+        // Linear (shapes 0 and 1): signed projection onto the gradient axis;
+        // the transition band is `length` wide and centred on the mask centre.
+        float s = u * cos(angle) + v * sin(angle);
+        float half_band = max(0.5 * length, 1e-4);
+        w = smoothstep(-half_band, half_band, s);
+    } else if (shape == 2.0) {
+        // Radial (shape 2): a circle in pixel space whose radius is normalised
+        // by the frame's long edge. `feather` is a fraction of that radius:
+        // full weight inside r*(1-feather), smoothstep falloff to zero at r.
+        float long_edge = float(max(width, height));
+        float dx = u * float(width);
+        float dy = v * float(height);
+        float d = sqrt(dx * dx + dy * dy) / long_edge;
+        float r = max(length, 0.0);
+        float inner = r * (1.0 - clamp(feather, 0.0, 1.0));
+        if (inner >= r - 1e-6) {
+            w = d <= r ? 1.0 : 0.0;   // feather = 0: hard edge
+        } else {
+            w = 1.0 - smoothstep(inner, r, d);
+        }
+    } else {
+        // Unknown shape: leave every pixel untouched.
+        w = 0.0;
+    }
+
+    float gain = exp2(ev * w);
+    uint base = i * 3u;
+    output_data.value[base + 0u] = input_data.value[base + 0u] * gain;
+    output_data.value[base + 1u] = input_data.value[base + 1u] * gain;
+    output_data.value[base + 2u] = input_data.value[base + 2u] * gain;
+}

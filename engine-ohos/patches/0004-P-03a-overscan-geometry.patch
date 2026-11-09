@@ -1,0 +1,346 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5336c9c..249c558 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -44,10 +44,12 @@ set(SPEKTRALAB_DEPS_DIR "${SPEKTRALAB_REPO_ROOT}/build/deps" CACHE PATH
+ # `spk_di_normalise` / `spk_mask_*` kernels are in the sources below and in the
+ # Vulkan table); upstream only refuses them behind a `#ifndef __APPLE__` guard.
+ # This switch turns that refusal off and defaults on, so a merge from upstream
+-# needs no code edit -- at most the default here. The refusals that must remain
+-# (overscan, date imprint) are unaffected either way.
++# needs no code edit -- at most the default here. P-03a adds overscan's film
++# renderer (src/pipeline/overscan.cpp), whose geometry is real and whose text
++# rasteriser is the refusing host seam of stage A. The refusal that must remain
++# (date imprint) is unaffected either way.
+ option(SPK_ENABLE_PORTED_FEATURES
+-       "Allow scene latitude mapping, the digital intermediate and the contrast mask on non-Apple builds" ON)
++       "Allow scene latitude mapping, the digital intermediate, the contrast mask and overscan geometry on non-Apple builds" ON)
+ 
+ # These translation units are platform-neutral, but linking them into a
+ # runnable engine still requires an implementation of gpu::Gpu.
+@@ -74,9 +76,16 @@ if(SPK_ENABLE_PORTED_FEATURES AND NOT APPLE)
+     # libdispatch call inside it is replaced by a serial loop. Without this
+     # switch windows_unported.cpp keeps upstream's refusal.
+     target_sources(spektralab_pipeline PRIVATE src/pipeline/contrast_mask.cpp)
++    # P-03a: the film renderer, same translation unit as the Mac build once its
++    # text rasteriser sits behind overscan_host.hpp. Stage A compiles the layout
++    # and refuses to draw (overscan_host.cpp); the four Vulkan kernels are
++    # stages B-D, so no .comp is added and the canvas dispatch still fails.
++    target_sources(spektralab_pipeline PRIVATE
++        src/pipeline/overscan.cpp src/pipeline/overscan_host.cpp)
+     # Read by windows_unported.hpp and by the capabilities report: on Apple the
+     # guard it lifts does not exist, so there is nothing to define.
+-    target_compile_definitions(spektralab_pipeline PRIVATE SPK_ENABLE_PORTED_FEATURES=1)
++    target_compile_definitions(spektralab_pipeline PRIVATE SPK_ENABLE_PORTED_FEATURES=1
++                                                          SPK_ENABLE_PORTED_OVERSCAN=1)
+ endif()
+ 
+ if(BUILD_TESTING)
+diff --git a/src/pipeline/engine.cpp b/src/pipeline/engine.cpp
+index 830e13a..da7c620 100644
+--- a/src/pipeline/engine.cpp
++++ b/src/pipeline/engine.cpp
+@@ -320,9 +320,14 @@ struct spk_engine {
+         // have not been ported. Defaults stay usable; explicit requests fail.
+ #ifdef SPK_ENABLE_PORTED_FEATURES
+         // P-01/P-02: scene latitude, the digital intermediate and the contrast
+-        // mask are ported here, so they are not advertised as unsupported; the
+-        // other two still are.
++        // mask are ported here, so they are not advertised as unsupported.
++        // P-03a: overscan's film renderer compiles too (its geometry; the four
++        // kernels are stages B-D), so the list is down to the date.
++#ifdef SPK_ENABLE_PORTED_OVERSCAN
++        const char* const kUnported[] = {"date_imprint"};
++#else
+         const char* const kUnported[] = {"overscan", "date_imprint"};
++#endif
+ #else
+         const char* const kUnported[] = {"digital_intermediate", "scene_latitude_mapping",
+                                          "contrast_mask", "overscan", "date_imprint"};
+diff --git a/src/pipeline/overscan.cpp b/src/pipeline/overscan.cpp
+index dad43ae..a22775d 100644
+--- a/src/pipeline/overscan.cpp
++++ b/src/pipeline/overscan.cpp
+@@ -18,10 +18,15 @@
+ //                 error, weave, scan rotation/offset, fog and leak realisation,
+ //                 and (on 120, which is not sprocket-locked) where the edge
+ //                 numbers land.
+-// Text is rasterised with CoreText/CoreGraphics.
++// Text is rasterised with CoreText/CoreGraphics on Apple. Every other backend
++// reaches the same drawing code through `overscan_host.hpp` (P-03): the layout
++// -- every millimetre that decides where the picture, the gate and the edge
++// print land -- stays here unchanged, and only the glyphs move behind the seam.
++#if defined(__APPLE__)
+ #include <Accelerate/Accelerate.h>
+ #include <CoreGraphics/CoreGraphics.h>
+ #include <CoreText/CoreText.h>
++#endif
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -32,6 +37,11 @@
+ #include "spectral.hpp"
+ #include "timer.hpp"
+ 
++#if !defined(__APPLE__)
++#include "overscan_host.hpp"
++#include "windows_unported.hpp"
++#endif
++
+ namespace spk {
+ 
+ namespace {
+@@ -237,7 +247,12 @@ const EdgeLook& edge_look_for(const std::string& stock) {
+     return kEdgeLookDefault;
+ }
+ 
++}  // namespace
++
+ // --- imprint drawing ops, in film millimetres (s along, t across, t down) ----
++// P-03: named at `spk` scope rather than inside the unnamed namespace, because
++// `overscan_host.hpp` hands a `Group` to the platform rasteriser -- the Apple
++// code below and the host seam take the same type. The data is unchanged.
+ struct Op {
+     enum Kind { Text, Poly, Circle } kind = Text;   // Circle: pts = {s, t}, radius = size_mm
+     std::string text;
+@@ -263,6 +278,8 @@ struct Group {
+     double blur_mm = 0.0;
+ };
+ 
++namespace {
++
+ // Seven segments, a b c d e f g, as the data back's LCD: glyph units, digit
+ // height 1, baseline at 0 (y up), no slant (the op carries the shear).
+ void seven_seg_polys(const std::string& text, double h, double s0, double t0, Op proto,
+@@ -856,6 +873,7 @@ void film_to_canvas_px(const OverscanLayout& L, double s, double t, double& x, d
+     y = v / L.px;
+ }
+ 
++#if defined(__APPLE__)
+ CFAttributedStringRef make_text(const Op& op, CTFontRef font, double gain) {
+     CFStringRef str = CFStringCreateWithCString(nullptr, op.text.c_str(), kCFStringEncodingUTF8);
+     CGFloat white[] = {CGFloat(std::clamp(gain, 0.0, 1.0)), 1.0};
+@@ -870,10 +888,12 @@ CFAttributedStringRef make_text(const Op& op, CTFontRef font, double gain) {
+     CFRelease(attrs); CFRelease(kern); CFRelease(col); CFRelease(gray); CFRelease(str);
+     return as;
+ }
++#endif
+ 
+ // Rasterise one group into a canvas-aligned coverage bitmap (its bounding box).
+ bool rasterise(const OverscanLayout& L, const Group& g, std::vector<float>& cov, int& x0, int& y0,
+                int& w, int& h) {
++#if defined(__APPLE__)
+     // Bounding box in canvas px from each op's film-space extent (generous for text).
+     double xmin = 1e30, ymin = 1e30, xmax = -1e30, ymax = -1e30;
+     auto grow = [&](double s, double t) {
+@@ -986,6 +1006,11 @@ bool rasterise(const OverscanLayout& L, const Group& g, std::vector<float>& cov,
+             return false;
+     }
+     return true;
++#else
++    // P-03a: the seam exists and refuses. Nothing is drawn, so nothing is
++    // dispatched; the layout is the complete Stage A result.
++    return ovs_rasterise(L, g, cov, x0, y0, w, h);
++#endif
+ }
+ 
+ // A 5x7 dot-matrix face (rows top to bottom, bit 4 = left column): the
+@@ -1373,6 +1398,7 @@ double dot_text(const std::string& text, const DotFace& f, double ps, double pt,
+ 
+ // A Helvetica-family string's advance in film mm, as CoreText lays it out.
+ double text_width(const char* font, double size_mm, const std::string& text, double tracking_mm, double hscale) {
++#if defined(__APPLE__)
+     Op op;
+     op.font = font; op.size_mm = size_mm; op.text = text; op.tracking_mm = tracking_mm;
+     CFStringRef fname = CFStringCreateWithCString(nullptr, font, kCFStringEncodingUTF8);
+@@ -1383,6 +1409,9 @@ double text_width(const char* font, double size_mm, const std::string& text, dou
+     const double w = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
+     CFRelease(line); CFRelease(as); CFRelease(f);
+     return w * hscale;
++#else
++    return ovs_text_width(font, size_mm, text, tracking_mm, hscale);
++#endif
+ }
+ 
+ // The film edge -- the stock's own (`edge_look_for`), measured on the owner's
+@@ -2188,6 +2217,16 @@ std::string Pipeline::overscan_geometry_json() const {
+ // ---------------------------------------------------------------------------
+ bool Pipeline::node_overscan(const Image& in, Image& out, std::string& error) {
+     const DateImprintParams& di = params_.film_render.date_imprint;
++#if !defined(__APPLE__) && !defined(SPK_ENABLE_PORTED_DATE_IMPRINT)
++    // P-03a: the date back is drawn through the same host seam as the edge
++    // print, but its glyph set is stage E. `build()` already refuses it through
++    // `windows_unported_error`; this keeps that promise for a caller that
++    // filled in `Params` itself, rather than silently rendering no date.
++    if (di.active) {
++        error = windows_unported_error(false, false, false, false, true);
++        return false;
++    }
++#endif
+     if (di.active) {
+         if (di.style != "lcd" && di.style != "dots" && di.style != "data") {
+             error = "date_imprint: unknown style '" + di.style + "' (lcd, dots, data)";
+diff --git a/src/pipeline/overscan_host.cpp b/src/pipeline/overscan_host.cpp
+new file mode 100644
+index 0000000..13adc7a
+--- /dev/null
++++ b/src/pipeline/overscan_host.cpp
+@@ -0,0 +1,25 @@
++// overscan_host.cpp -- P-03a: the non-Apple side of the host seam.
++//
++// Stage A only. The layout in `overscan.cpp` is compiled and real; this file
++// answers "nothing to draw" so the backend needs no text shaper, no rasteriser
++// and no Vulkan kernel to produce correct geometry. See overscan_host.hpp for
++// the stage plan; stage C replaces these three bodies and nothing else.
++#if !defined(__APPLE__)
++#include "pipeline.hpp"
++#include "overscan_host.hpp"
++
++namespace spk {
++
++bool ovs_rasterise(const OverscanLayout&, const Group&, std::vector<float>& cov, int& x0, int& y0,
++                   int& w, int& h) {
++    cov.clear();
++    x0 = y0 = w = h = 0;
++    return false;
++}
++
++double ovs_text_width(const char*, double, const std::string&, double, double) { return 0.0; }
++
++bool ovs_text_ready() { return false; }
++
++}  // namespace spk
++#endif
+diff --git a/src/pipeline/overscan_host.hpp b/src/pipeline/overscan_host.hpp
+new file mode 100644
+index 0000000..d55dc98
+--- /dev/null
++++ b/src/pipeline/overscan_host.hpp
+@@ -0,0 +1,50 @@
++// overscan_host.hpp -- P-03 (RFC-032 §26-§27): the one Apple dependency the
++// film renderer has, behind a seam.
++//
++// `overscan.cpp` decides where everything on the film goes: the gate's shape
++// and place, the canvas, the perforations, the edge print's text and numbers,
++// the date back, the fog and the leak. All of that is arithmetic in film
++// millimetres, and all of it is platform-neutral. Only the last step -- turning
++// the drawing ops (`Op`/`Group`, film mm) into a coverage bitmap -- needs a
++// text shaper and a rasteriser: CoreText, CoreGraphics and vImage on macOS.
++//
++// This header is that last step, so a non-Apple backend can compile the layout
++// unchanged and supply its own rasteriser.
++//
++// Stage A (patch 0004, P-03a) is the seam with nothing behind it:
++//   * `ovs_rasterise` returns false -- no glyph is drawn, so no mask is
++//     dispatched and no `.comp` kernel is needed yet;
++//   * `ovs_text_width` returns 0 -- nothing is measured, so a text op's
++//     bounding box is the one the layout already computed from `size_mm`;
++//   * `ovs_text_ready` returns false -- callers can report "geometry only".
++// The geometry, and with it the pixel pitch the whole chain converts
++// micrometres with (`Pipeline::overscan_gate_long_mm`), is real.
++//
++// Stage C replaces the definitions in `overscan_host.cpp` with a backend that
++// returns true and fills `cov`; nothing in this header or in `overscan.cpp`
++// changes for that.
++#pragma once
++#include <string>
++#include <vector>
++
++namespace spk {
++
++struct OverscanLayout;   // pipeline.hpp
++struct Group;            // overscan.cpp, at `spk` scope so both halves see it
++
++// Rasterise one group into a canvas-aligned coverage bitmap: `cov` is `w * h`
++// floats in [0, 1], row-major, whose top-left corner is canvas pixel
++// (`x0`, `y0`). Returns false when the group projects outside the canvas or
++// when this backend cannot draw yet (Stage A always answers false).
++bool ovs_rasterise(const OverscanLayout& L, const Group& g, std::vector<float>& cov, int& x0,
++                   int& y0, int& w, int& h);
++
++// The advance of `text` in film millimetres at `size_mm`, `tracking_mm` between
++// glyphs, widened by `hscale`. Stage A answers 0.
++double ovs_text_width(const char* font, double size_mm, const std::string& text, double tracking_mm,
++                      double hscale);
++
++// True once this backend can shape and draw text (Stage C). Stage A: false.
++bool ovs_text_ready();
++
++}  // namespace spk
+diff --git a/src/pipeline/windows_unported.cpp b/src/pipeline/windows_unported.cpp
+index 7ec6b52..47c954b 100644
+--- a/src/pipeline/windows_unported.cpp
++++ b/src/pipeline/windows_unported.cpp
+@@ -6,6 +6,13 @@
+ 
+ namespace spk {
+ 
++// P-03a: with SPK_ENABLE_PORTED_OVERSCAN the real implementations live in
++// overscan.cpp (compiled for this backend too). Without it, the upstream
++// placeholders stay exactly as they were -- including the two that look like
++// refusals but are not: `overscan_gate_long_mm` and `overscan_frame` decide the
++// chain's pixel pitch and the session's cached layout, so they must come from
++// the real layout, never from a zero.
++#if !defined(SPK_ENABLE_PORTED_OVERSCAN)
+ bool Pipeline::overscan_wanted() const { return params_.film_render.overscan.active; }
+ 
+ double Pipeline::overscan_gate_long_mm() const { return params_.camera.film_format_mm; }
+@@ -42,6 +49,7 @@ bool Pipeline::node_overscan_film_present(const Image& in, Image& out, std::stri
+ bool Pipeline::node_overscan_light(const Image& in, Image& out, std::string& error) {
+     return node_overscan(in, out, error);
+ }
++#endif  // !SPK_ENABLE_PORTED_OVERSCAN
+ 
+ // P-02: with SPK_ENABLE_PORTED_FEATURES the real implementation lives in
+ // contrast_mask.cpp (compiled for this backend too). Without it, the upstream
+diff --git a/src/pipeline/windows_unported.hpp b/src/pipeline/windows_unported.hpp
+index 51632e1..abcd0b7 100644
+--- a/src/pipeline/windows_unported.hpp
++++ b/src/pipeline/windows_unported.hpp
+@@ -7,9 +7,11 @@
+ // were complete and merely walled off here, so `SPK_ENABLE_PORTED_FEATURES`
+ // lifts their refusals. P-02 adds the virtual contrast mask
+ // (`src/pipeline/contrast_mask.cpp`, plus the `spk_mask_reduce` and
+-// `spk_mask_epilogue` kernels) to that list. It comes from CMake
+-// (`option(... ON)`); without it the file behaves exactly as upstream does,
+-// which is what a merge should see.
++// `spk_mask_epilogue` kernels) to that list. P-03a adds overscan's film
++// renderer (`src/pipeline/overscan.cpp`, with its text rasteriser behind
++// `overscan_host.hpp`) -- geometry only, the four Vulkan kernels are P-03b-d.
++// It comes from CMake (`option(... ON)`); without it the file behaves exactly
++// as upstream does, which is what a merge should see.
+ #pragma once
+ #include "params.hpp"
+ 
+@@ -29,8 +31,19 @@ inline const char* windows_unported_error(bool di, bool latitude, bool mask,
+     if (latitude) return "scene latitude mapping is not implemented by the Windows Vulkan backend yet";
+     if (mask) return "contrast mask is not implemented by the Windows Vulkan backend yet";
+ #endif
++#ifdef SPK_ENABLE_PORTED_OVERSCAN
++    // P-03a: overscan.cpp is compiled for this backend, so the layout is real
++    // and the request is accepted. Its canvas kernel is stage B; a render that
++    // reaches the disclosure fails in `dispatch`, not here.
++    (void)overscan;
++#else
+     if (overscan) return "overscan is not implemented by the Windows Vulkan backend yet";
++#endif
++#ifdef SPK_ENABLE_PORTED_DATE_IMPRINT
++    (void)date;
++#else
+     if (date) return "date imprint is not implemented by the Windows Vulkan backend yet";
++#endif
+     return nullptr;
+ }
+ 
+@@ -42,8 +55,9 @@ inline const char* windows_unported_error(const Params& p) {
+ 
+ // Validate an already schema-checked delta before it mutates the session.
+ // A valid Windows session cannot already have any of these flags enabled.
+-// With `SPK_ENABLE_PORTED_FEATURES` three of the five are accepted (P-01, P-02),
+-// so this only refuses overscan and date imprint.
++// With `SPK_ENABLE_PORTED_FEATURES` three of the five are accepted (P-01, P-02)
++// and with `SPK_ENABLE_PORTED_OVERSCAN` a fourth is (P-03a), so this only
++// refuses date imprint.
+ inline const char* windows_unported_delta_error(const Json& delta) {
+     return windows_unported_error(delta.at("digital_intermediate").as_bool(),
+                                   delta.at("scene_latitude_active").as_bool(),

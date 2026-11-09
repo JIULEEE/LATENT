@@ -1,0 +1,168 @@
+--- a/src/pipeline/engine.cpp
++++ b/src/pipeline/engine.cpp
+@@ -324,18 +324,25 @@
+         // P-01/P-02: scene latitude, the digital intermediate and the contrast
+         // mask are ported here, so they are not advertised as unsupported.
+         // P-03a: overscan's film renderer compiles too (its geometry; the four
+-        // kernels are stages B-D), so the list is down to the date.
++        // kernels are stages B-D). P-03e: the date back draws through it, so
++        // with both ported nothing upstream is left unported on this backend.
++        // The array is empty rather than one name shorter: `kUnported` is
++        // walked below, so it has to keep a type and a length.
+ #ifdef SPK_ENABLE_PORTED_OVERSCAN
+-        const char* const kUnported[] = {"date_imprint"};
++        const char* const* kUnported = nullptr;
++        const size_t kUnported_count = 0;
+ #else
+-        const char* const kUnported[] = {"overscan", "date_imprint"};
++        const char* const kUnported[] = {"overscan"};
++        const size_t kUnported_count = 1;
+ #endif
+ #else
+         const char* const kUnported[] = {"digital_intermediate", "scene_latitude_mapping",
+-                                         "contrast_mask", "overscan", "date_imprint"};
++                                         "contrast_mask", "overscan"};
++        const size_t kUnported_count = 4;
+ #endif
+         Json unported = Json::array();
+-        for (const char* feature : kUnported) unported.push(Json(std::string(feature)));
++        for (size_t i = 0; i < kUnported_count; ++i)
++            unported.push(Json(std::string(kUnported[i])));
+         backend.set("unsupported_features", std::move(unported));
+ #endif
+         // Concurrent entry is safe: there is no numba here, and renders on
+--- a/src/pipeline/overscan.cpp
++++ b/src/pipeline/overscan.cpp
+@@ -2193,13 +2193,23 @@
+ // ---------------------------------------------------------------------------
+ bool Pipeline::node_overscan(const Image& in, Image& out, std::string& error) {
+     const DateImprintParams& di = params_.film_render.date_imprint;
+-#if !defined(__APPLE__) && !defined(SPK_ENABLE_PORTED_DATE_IMPRINT)
+-    // P-03a: the date back is drawn through the same host seam as the edge
+-    // print, but its glyph set is stage E. `build()` already refuses it through
+-    // `windows_unported_error`; this keeps that promise for a caller that
+-    // filled in `Params` itself, rather than silently rendering no date.
+-    if (di.active) {
+-        error = windows_unported_error(false, false, false, false, true);
++#if !defined(__APPLE__)
++    // P-03e: the date back is drawn through the same host seam as the edge
++    // print, and this file's date-only path draws it on the bare frame. What it
++    // cannot do without the overscan canvas is the film around the gate, so
++    // `build()` refuses those requests up front; this keeps that promise for a
++    // caller that filled in `Params` itself, rather than silently rendering no
++    // date (or, worse, an in-frame date where the rebate was asked for).
++    if (const char* refusal = date_imprint_dependency_error(params_)) {
++        error = refusal;
++        return false;
++    }
++    // The same seam draws the glyphs, so no rasteriser means no date. Upstream
++    // defaults to "skip text" when the font directory is missing, which would
++    // make `date_imprint.active` a no-op.
++    if (di.active && !ovs_text_ready()) {
++        error = "date_imprint: no text rasteriser (no readable font under "
++                "<resources>/fonts)";
+         return false;
+     }
+ #endif
+--- a/src/pipeline/windows_unported.cpp
++++ b/src/pipeline/windows_unported.cpp
+@@ -33,9 +33,17 @@
+ std::string Pipeline::overscan_geometry_json() const { return "{\"valid\":false}"; }
+ 
+ bool Pipeline::node_overscan(const Image& in, Image& out, std::string& error) {
+-    if (params_.film_render.overscan.active || params_.film_render.date_imprint.active) {
+-        error = windows_unported_error(false, false, false, params_.film_render.overscan.active,
+-                                        params_.film_render.date_imprint.active);
++    if (params_.film_render.overscan.active) {
++        error = windows_unported_error(false, false, false, true, false);
++        return false;
++    }
++    // P-03e: the date back is not an overscan feature -- `placement = "frame"`
++    // draws on the bare frame -- but its renderer *is* `node_overscan`'s date
++    // path in overscan.cpp, and this build does not compile that file. So it is
++    // refused here in its own words, and never silently skipped.
++    if (params_.film_render.date_imprint.active) {
++        error = "date imprint needs the ported overscan renderer "
++                "(SPK_ENABLE_PORTED_OVERSCAN): its date path lives in overscan.cpp";
+         return false;
+     }
+     out = in;
+--- a/src/pipeline/windows_unported.hpp
++++ b/src/pipeline/windows_unported.hpp
+@@ -12,6 +12,16 @@
+ // `overscan_host.hpp`) -- geometry only, the four Vulkan kernels are P-03b-d.
+ // It comes from CMake (`option(... ON)`); without it the file behaves exactly
+ // as upstream does, which is what a merge should see.
++//
++// P-03e (SpektraLab-oh): the date back is no longer a boundary either, but it
++// is not unconditional. `node_overscan` in `src/pipeline/overscan.cpp` already
++// carries a date-only path (`date_only`, an identity layout over the bare
++// frame), so `placement = "frame"` with the `lcd` or `dots` face draws with the
++// edge print switched off. What that path cannot do is the film *around* the
++// gate: the rebate placement, the `data` face and `data_text` are placed in the
++// inter-frame gap and need the overscan canvas, and the date-only layout always
++// assumes 135. Those are refused by `date_imprint_dependency_error` below with
++// their own message, never silently moved into the frame.
+ #pragma once
+ #include "params.hpp"
+ 
+@@ -39,25 +49,51 @@
+ #else
+     if (overscan) return "overscan is not implemented by the Windows Vulkan backend yet";
+ #endif
+-#ifdef SPK_ENABLE_PORTED_DATE_IMPRINT
++    // P-03e: the renderer exists (it is `node_overscan`'s date-only path), so
++    // this is accepted on every backend that compiles `overscan.cpp`. Its
++    // remaining dependencies are refused separately, by
++    // `date_imprint_dependency_error` below.
+     (void)date;
+-#else
+-    if (date) return "date imprint is not implemented by the Windows Vulkan backend yet";
+-#endif
++    return nullptr;
++}
++
++// The date back draws through `node_overscan`, which has a date-only path
++// (`overscan.cpp:2230`, `date_only`: identity layout, bare frame, no canvas).
++// Three requests still need the overscan canvas around the gate, and with the
++// edge print switched off the renderer would drop them silently -- `rebate`
++// falls through to the in-frame branch (`overscan.cpp:2120`), `data`/`data_text`
++// are gated on `L.valid`, and a 120 format returns before drawing anything.
++// So they are named here instead.
++inline const char* date_imprint_dependency_error(const Params& p) {
++    const DateImprintParams& d = p.film_render.date_imprint;
++    if (!d.active || p.film_render.overscan.active) return nullptr;
++    if (d.placement == "rebate")
++        return "date_imprint: placement 'rebate' requires overscan";
++    if (d.style == "data" || !d.data_text.empty())
++        return "date_imprint: the data line requires overscan";
++    const std::string& format = p.film_render.overscan.format;
++    if (format != "135" && format != "135_half")
++        return "date_imprint: a 120 format requires overscan (the date-only path "
++               "lays out 135 and 135_half)";
+     return nullptr;
+ }
+ 
+ inline const char* windows_unported_error(const Params& p) {
+-    return windows_unported_error(p.io.digital_intermediate, p.camera.scene_latitude.active,
+-                                  p.print_render.contrast_mask.active,
+-                                  p.film_render.overscan.active, p.film_render.date_imprint.active);
++    if (const char* refusal = windows_unported_error(
++            p.io.digital_intermediate, p.camera.scene_latitude.active,
++            p.print_render.contrast_mask.active, p.film_render.overscan.active,
++            p.film_render.date_imprint.active))
++        return refusal;
++    return date_imprint_dependency_error(p);
+ }
+ 
+ // Validate an already schema-checked delta before it mutates the session.
+ // A valid Windows session cannot already have any of these flags enabled.
+ // With `SPK_ENABLE_PORTED_FEATURES` three of the five are accepted (P-01, P-02)
+ // and with `SPK_ENABLE_PORTED_OVERSCAN` a fourth is (P-03a), so this only
+-// refuses date imprint.
++// refuses date imprint -- and since P-03e not even that: the date's own
++// dependencies are checked against the full params in `build()`, because a
++// delta carries no session state to judge them against.
+ inline const char* windows_unported_delta_error(const Json& delta) {
+     return windows_unported_error(delta.at("digital_intermediate").as_bool(),
+                                   delta.at("scene_latitude_active").as_bool(),

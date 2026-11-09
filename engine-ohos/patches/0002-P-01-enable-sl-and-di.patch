@@ -1,0 +1,121 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ca49b8c..6af1254 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -38,6 +38,16 @@ set(SPEKTRALAB_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." CACHE INTERNAL "")
+ set(SPEKTRALAB_DEPS_DIR "${SPEKTRALAB_REPO_ROOT}/build/deps" CACHE PATH
+     "Directory engine/setup-deps.sh fetched the pinned dependencies into")
+ 
++# P-01 (SpektraLab-oh): scene latitude mapping and the digital intermediate are
++# implemented and compiled on every backend (src/pipeline/scene_latitude.cpp and
++# the `spk_di_normalise` kernel are in the sources below and in the Vulkan
++# table); upstream only refuses them behind a `#ifndef __APPLE__` guard. This
++# switch turns that refusal off and defaults on, so a merge from upstream needs
++# no code edit -- at most the default here. The refusals that must remain
++# (contrast mask, overscan, date imprint) are unaffected either way.
++option(SPK_ENABLE_PORTED_FEATURES
++       "Allow scene latitude mapping and the digital intermediate on non-Apple builds" ON)
++
+ # These translation units are platform-neutral, but linking them into a
+ # runnable engine still requires an implementation of gpu::Gpu.
+ add_library(spektralab_pipeline OBJECT
+@@ -58,6 +68,11 @@ target_include_directories(spektralab_pipeline PRIVATE
+     "${CMAKE_CURRENT_SOURCE_DIR}/include"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+ )
++if(SPK_ENABLE_PORTED_FEATURES AND NOT APPLE)
++    # Read by windows_unported.hpp and by the capabilities report: on Apple the
++    # guard it lifts does not exist, so there is nothing to define.
++    target_compile_definitions(spektralab_pipeline PRIVATE SPK_ENABLE_PORTED_FEATURES=1)
++endif()
+ 
+ if(BUILD_TESTING)
+     add_executable(spk_dump_json tests/dump_json.cpp)
+diff --git a/src/pipeline/engine.cpp b/src/pipeline/engine.cpp
+index 0cb1614..833e884 100644
+--- a/src/pipeline/engine.cpp
++++ b/src/pipeline/engine.cpp
+@@ -318,10 +318,16 @@ struct spk_engine {
+ #ifndef __APPLE__
+         // These upstream effects still require kernels or Apple services that
+         // have not been ported. Defaults stay usable; explicit requests fail.
++#ifdef SPK_ENABLE_PORTED_FEATURES
++        // P-01: scene latitude and the digital intermediate are ported here, so
++        // they are not advertised as unsupported; the other three still are.
++        const char* const kUnported[] = {"contrast_mask", "overscan", "date_imprint"};
++#else
++        const char* const kUnported[] = {"digital_intermediate", "scene_latitude_mapping",
++                                         "contrast_mask", "overscan", "date_imprint"};
++#endif
+         Json unported = Json::array();
+-        for (const char* feature : {"digital_intermediate", "scene_latitude_mapping",
+-                                    "contrast_mask", "overscan", "date_imprint"})
+-            unported.push(Json(std::string(feature)));
++        for (const char* feature : kUnported) unported.push(Json(std::string(feature)));
+         backend.set("unsupported_features", std::move(unported));
+ #endif
+         // Concurrent entry is safe: there is no numba here, and renders on
+@@ -1632,11 +1638,6 @@ spk_status spk_render_digital_intermediate(spk_session* session, spk_result* out
+     std::lock_guard<std::mutex> guard(session->lock);
+     g_error.clear();
+     std::memset(out, 0, sizeof *out);
+-#ifndef __APPLE__
+-    if (out_json) *out_json = nullptr;
+-    g_error = windows_unported_error(true, false, false, false, false);
+-    return SPK_ERR_USER;
+-#endif
+     if (session->params.film.info.is_positive()) {
+         g_error = "a slide film has no orange mask and no negative to reverse, so it has no "
+                   "Digital Intermediate";
+@@ -1716,6 +1717,8 @@ spk_status spk_set_params(spk_session* session, const char* params_delta_json, c
+ #ifndef __APPLE__
+     // Reject before applying the delta, so a failed request cannot leave the
+     // session's params ahead of its still-valid, previously built pipeline.
++    // Only contrast mask, overscan and date imprint come back non-null here:
++    // `digital_intermediate` and `scene_latitude_active` are ported (P-01).
+     if (const char* unported = windows_unported_delta_error(delta)) {
+         g_error = unported;
+         return SPK_ERR_USER;
+diff --git a/src/pipeline/windows_unported.hpp b/src/pipeline/windows_unported.hpp
+index 02d340f..64da47e 100644
+--- a/src/pipeline/windows_unported.hpp
++++ b/src/pipeline/windows_unported.hpp
+@@ -1,5 +1,12 @@
+ // Explicit boundaries for effects added upstream after the first Windows port.
+ // Included only by Windows call sites; macOS retains its upstream behavior.
++//
++// P-01 (SpektraLab-oh): two of the five are no longer boundaries. Scene latitude
++// mapping (`src/pipeline/scene_latitude.cpp`, compiled on every backend) and the
++// digital intermediate (the `spk_di_normalise` kernel, in the Vulkan table)
++// were complete and merely walled off here, so `SPK_ENABLE_PORTED_FEATURES`
++// lifts their refusals. It comes from CMake (`option(... ON)`); without it the
++// file behaves exactly as upstream does, which is what a merge should see.
+ #pragma once
+ #include "params.hpp"
+ 
+@@ -7,8 +14,16 @@ namespace spk {
+ 
+ inline const char* windows_unported_error(bool di, bool latitude, bool mask,
+                                          bool overscan, bool date) {
++#ifdef SPK_ENABLE_PORTED_FEATURES
++    // Ported: accepted rather than refused. The parameters stay so every call
++    // site above the switch keeps its shape, and the three refusals below keep
++    // their order and their text.
++    (void)di;
++    (void)latitude;
++#else
+     if (di) return "digital intermediate is not implemented by the Windows Vulkan backend yet";
+     if (latitude) return "scene latitude mapping is not implemented by the Windows Vulkan backend yet";
++#endif
+     if (mask) return "contrast mask is not implemented by the Windows Vulkan backend yet";
+     if (overscan) return "overscan is not implemented by the Windows Vulkan backend yet";
+     if (date) return "date imprint is not implemented by the Windows Vulkan backend yet";
+@@ -23,6 +38,8 @@ inline const char* windows_unported_error(const Params& p) {
+ 
+ // Validate an already schema-checked delta before it mutates the session.
+ // A valid Windows session cannot already have any of these flags enabled.
++// With `SPK_ENABLE_PORTED_FEATURES` two of the five are accepted (P-01), so this
++// only refuses contrast mask, overscan and date imprint.
+ inline const char* windows_unported_delta_error(const Json& delta) {
+     return windows_unported_error(delta.at("digital_intermediate").as_bool(),
+                                   delta.at("scene_latitude_active").as_bool(),

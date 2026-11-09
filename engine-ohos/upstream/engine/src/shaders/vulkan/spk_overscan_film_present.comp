@@ -1,0 +1,173 @@
+#version 450
+
+// ④: the print's view of "there is no film here" -- the perforations, and
+// outside the strip. Ported from `src/shaders/overscan.metal`'s
+// `spk_overscan_film_present` (`:305-319`) with its helpers
+// `perf_sdf` (`:231-272`), `kHoleEdgeSigma` (`:274-281`), `erf_as` (`:283-289`)
+// and `film_alpha` (`:291-303`) (M7 Stage D).
+//
+// The negative's density goes to the cmy that cancels this film's base where
+// there is no film, so the enlarger or the scanner sees clear light -- not a
+// density block printed through the holes.
+//
+// `p` is the one parameter block the overscan kernels read; the layout is
+// `overscan.cpp`'s `enum OsP`, which is the single source of the indices.
+//
+// Translation notes (see `设计文档` §3.3):
+//  * `fabs` -> `abs`; `float2`/`float3` -> `vec2`/`vec3`; `mix` is the same.
+//  * no `pow` is introduced anywhere: `sigma` is a `sqrt`, as upstream.
+//  * helpers read `p.value[]` directly instead of taking a pointer parameter.
+//  * the index MUST come from `spk_global_index()`, not `gl_GlobalInvocationID.x`.
+//  * `int`/`uint` truncations are kept exactly as upstream; no extra clamps.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Cmy { float value[]; } cmy;
+layout(set = 0, binding = 1, std430) readonly buffer Params { float value[]; } p;
+layout(set = 0, binding = 2, std430) readonly buffer Meta { uint value[]; } n;
+layout(set = 0, binding = 3, std430) writeonly buffer Output { float value[]; } out_data;
+
+// vulkan_gpu.cpp folds a dispatch past maxComputeWorkGroupCount[0] (65535) into
+// rows of workgroups; this is the 1D index it means.
+uint spk_global_index() {
+    return gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x;
+}
+
+// --- parameter indices (must match `enum OsP` in overscan.cpp:47-70) --------
+const uint P_CW = 0u, P_CH = 1u, P_PX = 2u, P_FW = 3u, P_FH = 4u;
+const uint P_A00 = 5u, P_A01 = 6u, P_A10 = 7u, P_A11 = 8u, P_CS = 9u, P_CT = 10u;
+const uint P_CU = 11u, P_CV = 12u;
+const uint P_FILM_W = 44u;
+const uint P_PERFORATED = 83u, P_PERF_PITCH = 84u, P_PERF_W = 85u, P_PERF_H = 86u;
+const uint P_PERF_EDGE = 87u, P_PERF_R = 88u, P_PERF_PHASE = 89u;
+const uint P_HOLE_C = 90u, P_HOLE_M = 91u, P_HOLE_Y = 92u;
+const uint P_PERF_SEED = 187u;
+const uint P_CARRIER = 199u;
+
+#define P(i) p.value[i]
+
+vec2 canvas_to_film(float x, float y) {
+    const float u = (x + 0.5f) * P(P_PX) - P(P_CU);
+    const float v = (y + 0.5f) * P(P_PX) - P(P_CV);
+    return vec2(P(P_A00) * u + P(P_A01) * v + P(P_CS),
+                P(P_A10) * u + P(P_A11) * v + P(P_CT));
+}
+
+uint hash_u(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+
+float hash_f(int i, uint seed) {
+    return float(hash_u(uint(i) * 0x9E3779B9u ^ seed)) * (1.0f / 4294967295.0f);
+}
+
+float value_noise(float x, uint seed) {
+    const float i0 = floor(x), f = x - i0;
+    const float w = f * f * (3.0f - 2.0f * f);
+    return mix(hash_f(int(i0), seed), hash_f(int(i0) + 1, seed), w);
+}
+
+// The nearest perforation's signed distance (mm, negative inside). KS holes
+// are punched to tight tolerances, not drawn: each hole sits a few microns
+// off the ideal pitch and row, is a few microns off size, its corners are not
+// all the same, and the punched edge is not a perfect line. `hole` returns the
+// hole's own hash (row and index) for the scan's dust.
+float perf_sdf(vec2 st, out uint hole) {
+    const float W = P(P_FILM_W);
+    const float pitch = P(P_PERF_PITCH), ph = P(P_PERF_PHASE);
+    // The nearest hole: the cell is centred on it. (It began at the hole's
+    // leading edge, so just outside that edge the distance was the previous
+    // hole's -- 2.8 mm -- and that side had no shoulder, no flare, and a hard
+    // cut where the other three sides were soft.)
+    const float k = floor((st.x - ph - 0.5f * P(P_PERF_W)) / pitch + 0.5f);
+    const bool top = st.y < 0.5f * W;
+    const uint seed = uint(P(P_PERF_SEED));
+    hole = hash_u(uint(int(k) * 2 + (top ? 0 : 1)) * 0x9E3779B9u ^ seed);
+    const float j0 = hash_f(int(hole & 0xFFFFu), seed ^ 0x1u) - 0.5f,
+                j1 = hash_f(int(hole & 0xFFFFu), seed ^ 0x2u) - 0.5f;
+    const float j2 = hash_f(int(hole & 0xFFFFu), seed ^ 0x3u) - 0.5f,
+                j3 = hash_f(int(hole & 0xFFFFu), seed ^ 0x4u) - 0.5f;
+    const float j4 = hash_f(int(hole & 0xFFFFu), seed ^ 0x5u) - 0.5f;
+    const float wa = P(P_PERF_W) + 0.016f * j2, hc = P(P_PERF_H) + 0.016f * j3;
+    const float r = clamp(P(P_PERF_R) + 0.08f * j4, 0.3f, 0.6f);
+    const float sc = ph + k * pitch + 0.5f * P(P_PERF_W) + 0.020f * j0;
+    const float tc = (top ? P(P_PERF_EDGE) + 0.5f * P(P_PERF_H)
+                          : W - P(P_PERF_EDGE) - 0.5f * P(P_PERF_H)) + 0.024f * j1;
+    const vec2 q = abs(vec2(st.x - sc, st.y - tc)) - vec2(0.5f * wa - r, 0.5f * hc - r);
+    float d = length(max(q, vec2(0.0f))) + min(max(q.x, q.y), 0.0f) - r;
+    // the punched edge: each hole's own roughness, 1-4 microns
+    const float rough = 0.001f + 0.003f * hash_f(int(hole & 0xFFFFu), seed ^ 0x6u);
+    d += rough * (value_noise(st.x / 0.05f, seed ^ 0x77u) + value_noise(st.y / 0.05f, seed ^ 0x99u) - 1.0f) * 2.0f;
+#if 0
+    // Degraded on purpose, not deleted: `设计文档`
+    // §7.4 -- a 20-50 micron burr is 1-2 px at the live tier (0.023 mm/px) and
+    // only one hole in four has one; keep the code for the 1:1 check on device.
+    // a burr or a chip on about one hole in four: a 20-50 micron bump on the
+    // edge, into the hole or out of it, somewhere around its outline
+    if (hash_f(int(hole & 0xFFFFu), seed ^ 0x7u) < 0.25f) {
+        const float ang = 6.2831853f * hash_f(int(hole & 0xFFFFu), seed ^ 0x8u);
+        const vec2 pb = vec2(sc, tc) + vec2(cos(ang) * 0.5f * wa, sin(ang) * 0.5f * hc);
+        const float sig = 0.020f + 0.030f * hash_f(int(hole & 0xFFFFu), seed ^ 0x9u);
+        const float amp = (hash_f(int(hole & 0xFFFFu), seed ^ 0xAu) < 0.5f ? -1.0f : 1.0f) *
+                          (0.006f + 0.010f * hash_f(int(hole & 0xFFFFu), seed ^ 0xBu));
+        d += amp * exp(-dot(st - pb, st - pb) / (sig * sig));
+    }
+#endif
+    return d;
+}
+
+// How soft a perforation's edge is in a scan, as the sigma of a Gaussian edge
+// in film millimetres. Measured on the owner's strips in reference_film/135
+// (2026-10-04): across 61-80 hole edges on each of eight scans the edge takes
+// 44-71 microns to go from 10 % to 90 % of the hole's light (median 59), at
+// 21-32 px/mm -- where this engine's one-pixel edge took 34, and at the full
+// tier of a 45 MP frame 5: a knife. Less the scans' own pixels that is a
+// sigma of 17 microns: the scanner's lens, and a cut wall 0.13 mm deep that
+// is not all in focus at once.
+const float kHoleEdgeSigma = 0.017f;
+
+// erf, Abramowitz and Stegun 7.1.26 (|error| < 1.5e-7).
+float erf_as(float x) {
+    const float t = 1.0f / (1.0f + 0.3275911f * abs(x));
+    const float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-x * x);
+    return x < 0.0f ? -y : y;
+}
+
+// Where there is film: 1 on the strip, 0 in the perforations and past its edges.
+float film_alpha(vec2 st) {
+    const float W = P(P_FILM_W), px = P(P_PX);
+    // (with no carrier the canvas is the film's width, and the film runs on
+    // under the corners a tilted scan carries past its edge)
+    float a = P(P_CARRIER) > 1.5f ? 1.0f : clamp(min(st.y, W - st.y) / px + 0.5f, 0.0f, 1.0f);
+    if (P(P_PERFORATED) > 0.5f) {
+        uint hole;
+        // The hole's edge as the scan resolves it: the measured softness, and
+        // the pixel's own width (a one-pixel ramp is a sigma of 0.31 px), so a
+        // small render is no softer than it was and a large one no harder
+        // than film.
+        const float sigma = sqrt(kHoleEdgeSigma * kHoleEdgeSigma + 0.0961f * px * px);
+        a *= 0.5f + 0.5f * erf_as(perf_sdf(st, hole) / (1.41421356f * sigma));
+    }
+    return a;
+}
+
+void main() {
+    const uint i = spk_global_index();
+    if (i >= n.value[0]) return;
+    const uint cw = uint(P(P_CW));
+    // `n[1]` is the canvas row this dispatch starts at (FR-19 S3: this kernel
+    // runs on a **band of canvas rows** under the striped executor). `i` stays
+    // band-local -- `cmy` and `out_data` are band-sized buffers -- and only the
+    // film coordinate is taken from the canvas: the perforations' phase and the
+    // scan rotation are functions of the absolute canvas pixel, so a band must
+    // ask the layout for that pixel or the holes would restart at every seam.
+    const uint g = n.value[1] * cw + i;
+    const float a = film_alpha(canvas_to_film(float(g % cw), float(g / cw)));
+    const vec3 c = vec3(cmy.value[3u * i], cmy.value[3u * i + 1u], cmy.value[3u * i + 2u]);
+    const vec3 hole = vec3(P(P_HOLE_C), P(P_HOLE_M), P(P_HOLE_Y));
+    const vec3 r3 = a * c + (1.0f - a) * hole;
+    out_data.value[3u * i] = r3.x;
+    out_data.value[3u * i + 1u] = r3.y;
+    out_data.value[3u * i + 2u] = r3.z;
+}

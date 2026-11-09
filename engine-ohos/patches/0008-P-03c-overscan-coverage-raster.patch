@@ -1,0 +1,307 @@
+--- a/src/pipeline/overscan_host.cpp
++++ b/src/pipeline/overscan_host.cpp
+@@ -1,20 +1,21 @@
+ // overscan_host.cpp -- P-03: the non-Apple side of the host seam.
+ //
+-// Stage A compiled the layout and refused to draw. Stage B (P-03b) adds the
+-// bounding box: `ovs_rasterise` now walks the group's ops and computes the same
+-// canvas-pixel box the Apple path computes, so the projection and the canvas
+-// registration are exercised on this backend too. It still draws nothing --
+-// there is no glyph rasteriser here -- so it returns false with `w = h = 0` and
+-// `node_overscan` dispatches no mask. That is the stage-11 placeholder: the
+-// canvas kernel's output is the whole picture until stage C lands the coverage
+-// rasteriser (even-odd scanline + the penumbra's analytic disc area).
++// Stage A compiled the layout and refused to draw. Stage B (P-03b) added the
++// bounding box. Stage C (P-03c) adds the coverage rasteriser: an even-odd
++// scanline fill whose extent along x is integrated in closed form, an analytic
++// disc for a circle, and the same separable Gaussian the Apple branch runs
++// through vImage. Text is still Stage F's -- `ovs_text_ready()` is false, so a
++// Text op contributes its box (the layout already computed one) and no
++// coverage; no glyphs are invented here.
+ //
+ // The box is deliberately the same arithmetic as `overscan.cpp:886-925` (the
+-// Apple branch of `rasterise`), including the pad of 3 px + 3 sigma: when stage
+-// C replaces the body below, the two backends must agree on where a group lands.
++// Apple branch of `rasterise`), including the pad of 3 px + 3 sigma, so the two
++// backends agree on where a group lands.
+ #if !defined(__APPLE__)
+ #include <algorithm>
+ #include <cmath>
++#include <cstdint>
++#include <vector>
+ 
+ #include "pipeline.hpp"
+ #include "overscan_host.hpp"
+@@ -22,6 +23,8 @@
+ namespace spk {
+ namespace {
+ 
++constexpr double kPi = 3.14159265358979323846;
++
+ // Inverse of the canvas -> film map the kernels use (`overscan.cpp:866`):
+ // (u, v) = A^-1 ((s, t) - (cs, ct)) + (cu, cv), then mm -> canvas px.
+ void film_to_canvas_px(const OverscanLayout& L, double s, double t, double& x, double& y) {
+@@ -33,7 +36,219 @@
+     y = v / L.px;
+ }
+ 
+-constexpr double kPi = 3.14159265358979323846;
++// Sub-scanlines per pixel row. The fill is analytic along x, so the only
++// quantisation left is in y, and the midpoint rule is exact for a span whose
++// integrand is linear in y. That fails in one place only: a row that holds a
++// polygon vertex, where a span starts or stops inside the row (a horizontal
++// edge, a spike). Those rows get the fine ladder; every other row stays at the
++// 8 the plan calls for. Measured worst-case error against a 64x64 supersampled
++// reference: see 设计文档
++constexpr int kSubY = 8;
++constexpr int kSubYVertex = 64;
++
++// cov += `v` * the length of [xa, xb] inside pixel i, for every pixel the span
++// touches. `row` is the window's first pixel; the window is [x0, x0 + w). The
++// partial cells at the two ends are the antialiasing: the overlap is computed
++// in closed form, never sampled. The middle is a plain `+= v`, so the inner
++// loop the edge strip spends its time in stays a single float add per pixel.
++void add_span(float* row, int x0, int w, double xa, double xb, float v) {
++    if (!(xb > xa)) return;
++    const double lo = double(x0) - 1.0, hi = double(x0 + w) + 1.0;
++    if (xb <= lo || xa >= hi) return;
++    xa = std::max(xa, lo);
++    xb = std::min(xb, hi);
++    const int first = std::max(x0, int(std::floor(xa)));
++    const int last = std::min(x0 + w - 1, int(std::ceil(xb)) - 1);
++    if (last < first) return;
++    row[first - x0] += float(double(v) * (std::min(xb, double(first) + 1.0) - xa));
++    for (int i = first + 1; i < last; ++i) row[i - x0] += v;
++    if (last > first) row[last - x0] += float(double(v) * (xb - std::max(xa, double(last))));
++}
++
++// Even-odd scanline fill of one closed polygon. `px` holds the canvas-px
++// vertices as (x, y) pairs. Crossings are tested half-open, so a vertex shared
++// by two edges is counted once and a horizontal edge is skipped.
++void fill_poly(const std::vector<double>& px, int n, float gain, float* base, int x0, int y0,
++               int w, int h) {
++    if (n < 3) return;
++    double ymin = px[1], ymax = px[1];
++    for (int i = 1; i < n; ++i) {
++        ymin = std::min(ymin, px[2 * i + 1]);
++        ymax = std::max(ymax, px[2 * i + 1]);
++    }
++    const int row_first = std::max(y0, int(std::floor(std::max(ymin, -1e7))));
++    const int row_last = std::min(y0 + h - 1, int(std::ceil(std::min(ymax, 1e7))) - 1);
++    if (row_last < row_first) return;
++
++    // Rows that hold a vertex: only those can put a kink inside a row.
++    std::vector<uint8_t> vertex_row(size_t(row_last - row_first + 1), 0);
++    for (int i = 0; i < n; ++i) {
++        const int r = int(std::floor(px[2 * i + 1]));
++        if (r >= row_first && r <= row_last) vertex_row[size_t(r - row_first)] = 1;
++    }
++
++    std::vector<double> xs, prev;
++    xs.reserve(size_t(n));
++    prev.reserve(size_t(n));
++    for (int r = row_first; r <= row_last; ++r) {
++        const int nsub = vertex_row[size_t(r - row_first)] ? kSubYVertex : kSubY;
++        const float step = gain / float(nsub);
++        float* row = base + size_t(r - y0) * size_t(w);
++        // A span that does not move between sub-scanlines (a vertical edge, an
++        // axis-aligned rectangle -- the imprint's common case) is written once
++        // with the accumulated weight instead of once per subline.
++        int repeat = 0;
++        for (int k = 0; k < nsub; ++k) {
++            const double ys = double(r) + (double(k) + 0.5) / double(nsub);
++            xs.clear();
++            for (int i = 0; i < n; ++i) {
++                const int j = (i + 1) % n;
++                const double ya = px[2 * i + 1], yb = px[2 * j + 1];
++                if ((ya <= ys && ys < yb) || (yb <= ys && ys < ya)) {
++                    const double xa = px[2 * i], xb = px[2 * j];
++                    xs.push_back(xa + (ys - ya) * (xb - xa) / (yb - ya));
++                }
++            }
++            std::sort(xs.begin(), xs.end());
++            if (repeat > 0 && xs == prev) {
++                ++repeat;
++                continue;
++            }
++            if (repeat > 0)
++                for (size_t q = 0; q + 1 < prev.size(); q += 2)
++                    add_span(row, x0, w, prev[q], prev[q + 1], step * float(repeat));
++            prev = xs;
++            repeat = 1;
++        }
++        if (repeat > 0)
++            for (size_t q = 0; q + 1 < prev.size(); q += 2)
++                add_span(row, x0, w, prev[q], prev[q + 1], step * float(repeat));
++    }
++}
++
++// Antiderivative of sqrt(r^2 - u^2) over u, for the disc's chord length.
++double circle_seg(double u, double r) {
++    const double q = std::max(0.0, r * r - u * u);
++    const double t = std::clamp(u / r, -1.0, 1.0);
++    return 0.5 * (u * std::sqrt(q) + r * r * std::asin(t));
++}
++
++// Exact coverage of the unit pixel at (px0, py0) by the disc (cx, cy, r): the
++// chord length is integrated along y in closed form, split at the heights where
++// the chord leaves the pixel's x range. No sampling anywhere.
++double disc_pixel_area(double cx, double cy, double r, double px0, double py0) {
++    if (!(r > 0.0)) return 0.0;
++    const double xl = px0, xr = px0 + 1.0, yb = py0, yt = py0 + 1.0;
++    const double r2 = r * r;
++    const double nx = std::clamp(cx, xl, xr), ny = std::clamp(cy, yb, yt);
++    if ((nx - cx) * (nx - cx) + (ny - cy) * (ny - cy) >= r2) return 0.0;
++    double far = 0.0;
++    for (double x : {xl, xr})
++        for (double y : {yb, yt}) far = std::max(far, (x - cx) * (x - cx) + (y - cy) * (y - cy));
++    if (far <= r2) return 1.0;
++
++    double bp[8];
++    int nb = 0;
++    bp[nb++] = yb;
++    bp[nb++] = yt;
++    if (cy - r > yb && cy - r < yt) bp[nb++] = cy - r;
++    if (cy + r > yb && cy + r < yt) bp[nb++] = cy + r;
++    for (double x : {xl, xr}) {
++        const double dx = x - cx;
++        if (std::fabs(dx) < r) {
++            const double h = std::sqrt(r2 - dx * dx);
++            if (cy - h > yb && cy - h < yt) bp[nb++] = cy - h;
++            if (cy + h > yb && cy + h < yt) bp[nb++] = cy + h;
++        }
++    }
++    // nb <= 8; a plain insertion sort keeps the array provably in bounds.
++    for (int i = 1; i < nb; ++i) {
++        const double v = bp[i];
++        int j = i - 1;
++        while (j >= 0 && bp[j] > v) {
++            bp[j + 1] = bp[j];
++            --j;
++        }
++        bp[j + 1] = v;
++    }
++    double area = 0.0;
++    for (int i = 0; i + 1 < nb; ++i) {
++        const double a = bp[i], b = bp[i + 1];
++        if (!(b > a)) continue;
++        const double u = 0.5 * (a + b) - cy;
++        const double hw = std::sqrt(std::max(0.0, r2 - u * u));
++        const double l = std::max(xl, cx - hw), rr = std::min(xr, cx + hw);
++        if (!(rr > l)) continue;
++        const bool left_out = (cx - hw) <= xl, right_out = (cx + hw) >= xr;
++        const double seg = circle_seg(b - cy, r) - circle_seg(a - cy, r);
++        if (left_out && right_out) area += b - a;
++        else if (left_out) area += (cx - xl) * (b - a) + seg;
++        else if (right_out) area += (xr - cx) * (b - a) + seg;
++        else area += 2.0 * seg;
++    }
++    return std::clamp(area, 0.0, 1.0);
++}
++
++// Analytic disc: the canvas map is a rigid rotation plus a uniform scale, so a
++// circle stays a circle and `r` in px is `size_mm / px` on both axes.
++void fill_circle(double cx, double cy, double r, float gain, float* base, int x0, int y0, int w,
++                 int h) {
++    if (!(r > 0.0)) return;
++    const double lim = 1e7;
++    cx = std::clamp(cx, -lim, lim);
++    cy = std::clamp(cy, -lim, lim);
++    r = std::min(r, lim);
++    const int c0 = std::max(x0, int(std::floor(cx - r - 1.0)));
++    const int c1 = std::min(x0 + w - 1, int(std::ceil(cx + r + 1.0)));
++    const int r0 = std::max(y0, int(std::floor(cy - r - 1.0)));
++    const int r1 = std::min(y0 + h - 1, int(std::ceil(cy + r + 1.0)));
++    for (int yy = r0; yy <= r1; ++yy) {
++        float* row = base + size_t(yy - y0) * size_t(w);
++        for (int xx = c0; xx <= c1; ++xx) {
++            const double c = disc_pixel_area(cx, cy, r, double(xx), double(yy));
++            if (c > 0.0) row[xx - x0] += float(c) * gain;
++        }
++    }
++}
++
++// Separable Gaussian with the Apple branch's parameters: sigma = blur_mm / px,
++// radius ceil(3 sigma), normalised exp(-0.5 i^2 / sigma^2), edges extended
++// (index clamp), horizontal pass then vertical -- the same order and the same
++// kernel as `overscan.cpp:960-990`.
++void blur_extend(std::vector<float>& cov, int w, int h, double sigma) {
++    const int rad = int(std::ceil(3.0 * sigma));
++    if (rad <= 0 || w <= 0 || h <= 0) return;
++    std::vector<float> k(size_t(2 * rad + 1));
++    double sum = 0.0;
++    for (int i = -rad; i <= rad; ++i) {
++        const double v = std::exp(-0.5 * double(i) * double(i) / (sigma * sigma));
++        k[size_t(i + rad)] = float(v);
++        sum += v;
++    }
++    for (float& v : k) v = float(double(v) / sum);
++    std::vector<float> tmp(cov.size());
++    for (int y = 0; y < h; ++y) {
++        const float* src = cov.data() + size_t(y) * size_t(w);
++        float* dst = tmp.data() + size_t(y) * size_t(w);
++        std::fill(dst, dst + w, 0.0f);
++        for (int i = -rad; i <= rad; ++i) {
++            const float kv = k[size_t(i + rad)];
++            const int lo = std::max(0, -i), hi = std::min(w, w - i);
++            for (int x = lo; x < hi; ++x) dst[x] += kv * src[x + i];
++            for (int x = 0; x < lo; ++x) dst[x] += kv * src[0];
++            for (int x = hi; x < w; ++x) dst[x] += kv * src[w - 1];
++        }
++    }
++    for (int y = 0; y < h; ++y) {
++        float* dst = cov.data() + size_t(y) * size_t(w);
++        std::fill(dst, dst + w, 0.0f);
++        for (int i = -rad; i <= rad; ++i) {
++            const float kv = k[size_t(i + rad)];
++            const float* src = tmp.data() + size_t(std::clamp(y + i, 0, h - 1)) * size_t(w);
++            for (int x = 0; x < w; ++x) dst[x] += kv * src[x];
++        }
++    }
++}
+ 
+ }  // namespace
+ 
+@@ -74,12 +289,36 @@
+     const int y1 = std::min(int(L.canvas_h), int(std::ceil(ymax + pad)));
+     if (x1 - x0 <= 0 || y1 - y0 <= 0) { x0 = y0 = 0; return false; }
+ 
+-    // Stage B ends here. `x0`/`y0` keep the box (a stage-11 probe can report
+-    // it), but `w`/`h` stay 0: no coverage, so no mask, so the dispatch in
+-    // `overscan.cpp:2330` is skipped by its own `continue`. A zero-sized
+-    // dispatch is not a legal one, which is why the box is not returned with
+-    // its real size.
+-    return false;
++    w = x1 - x0;
++    h = y1 - y0;
++    cov.assign(size_t(w) * size_t(h), 0.0f);
++
++    for (const Op& op : g.ops) {
++        // Stage F shapes the glyphs; until then a Text op writes nothing.
++        if (op.kind == Op::Text) continue;
++        const float gain = std::clamp(float(op.gain), 0.0f, 1.0f);
++        if (gain <= 0.0f) continue;
++        if (op.kind == Op::Poly) {
++            const size_t n = op.pts.size() / 2;
++            std::vector<double> px(2 * n);
++            for (size_t k = 0; k < n; ++k)
++                film_to_canvas_px(L, op.pts[2 * k], op.pts[2 * k + 1], px[2 * k], px[2 * k + 1]);
++            fill_poly(px, int(n), gain, cov.data(), x0, y0, w, h);
++        } else if (op.pts.size() >= 2) {
++            double cx, cy;
++            film_to_canvas_px(L, op.pts[0], op.pts[1], cx, cy);
++            fill_circle(cx, cy, op.size_mm / L.px, gain, cov.data(), x0, y0, w, h);
++        }
++    }
++
++    // The CG path draws into an 8-bit grey bitmap, so coverage saturates there;
++    // clamp before the blur for the same reason (and so the mask kernel never
++    // sees a value above 1).
++    for (float& v : cov) v = std::clamp(v, 0.0f, 1.0f);
++
++    const double sigma = g.blur_mm / L.px;
++    if (sigma > 0.3) blur_extend(cov, w, h, sigma);
++    return true;
+ }
+ 
+ double ovs_text_width(const char*, double, const std::string&, double, double) { return 0.0; }

@@ -1,0 +1,406 @@
+diff --git a/src/pipeline/contrast_mask.cpp b/src/pipeline/contrast_mask.cpp
+index c9e53d1..b110509 100644
+--- a/src/pipeline/contrast_mask.cpp
++++ b/src/pipeline/contrast_mask.cpp
+@@ -165,8 +165,11 @@ bool Pipeline::prepare_contrast_mask(const Image& cmy, std::string& error,
+                                      std::vector<float>* delta_out) {
+     release_contrast_mask();
+     if (!contrast_mask_wanted()) return true;
+-    if (progress_ && progress_->cancelled) { error = "render cancelled"; return false; }
+-    if (progress_) progress_->stage = "printing.expose.contrast_mask_analysis";
++    if (progress_ && cancelled()) { error = "render cancelled"; return false; }
++    if (progress_) {
++        std::lock_guard<std::mutex> guard(progress_->mutex);
++        progress_->stage = "printing.expose.contrast_mask_analysis";
++    }
+     const ContrastMaskParams& m = params_.print_render.contrast_mask;
+ 
+     // A_ref: the negative's own mid-grey through this enlarger, image exposure
+@@ -294,7 +297,10 @@ bool Pipeline::prepare_contrast_mask(const Image& cmy, std::string& error,
+             std::fclose(f);
+         }
+     }
+-    if (progress_) progress_->fired += 1;
++    if (progress_) {
++        std::lock_guard<std::mutex> guard(progress_->mutex);
++        progress_->fired += 1;
++    }
+     return true;
+ }
+ 
+@@ -318,7 +324,10 @@ bool Pipeline::contrast_mask_field(const Image& cmy, std::vector<float>& delta,
+ }
+ 
+ bool Pipeline::node_contrast_mask_epilogue(const Image& in, Image& out, std::string& error) {
+-    if (progress_) progress_->stage = "printing.expose.contrast_mask";
++    if (progress_) {
++        std::lock_guard<std::mutex> guard(progress_->mutex);
++        progress_->stage = "printing.expose.contrast_mask";
++    }
+     if (!alloc_like(in, out, error)) return false;
+     gpu::BufferRef p_buf = gpu_->upload(mask_params_, sizeof mask_params_, error);
+     if (!p_buf) return false;
+@@ -334,7 +343,10 @@ bool Pipeline::node_contrast_mask_epilogue(const Image& in, Image& out, std::str
+                                     gpu::Arg::buf(p_buf), gpu::Arg::buf(mask_coef_),
+                                     gpu::Arg::inline_bytes(meta, 7), gpu::Arg::buf(out.buf)},
+                                    in.pixels(), error);
+-    if (progress_) progress_->fired += 1;
++    if (progress_) {
++        std::lock_guard<std::mutex> guard(progress_->mutex);
++        progress_->fired += 1;
++    }
+     return ok;
+ }
+ 
+diff --git a/src/pipeline/engine.cpp b/src/pipeline/engine.cpp
+index f7d7edc..0cb1614 100644
+--- a/src/pipeline/engine.cpp
++++ b/src/pipeline/engine.cpp
+@@ -1083,7 +1083,10 @@ bool negative_for(spk_session* session, const Tier& tier, Progress* progress, Im
+                   std::string& error) {
+     spk_session::TierState& state = session->tiers[tier.name];
+     if (state.has_negative) {
+-        if (progress) progress->auto_exposure_ev = state.applied_ev;
++        if (progress) {
++            std::lock_guard<std::mutex> guard(progress->mutex);
++            progress->auto_exposure_ev = state.applied_ev;
++        }
+         out = state.negative;
+         return true;
+     }
+@@ -1099,7 +1102,10 @@ bool negative_for(spk_session* session, const Tier& tier, Progress* progress, Im
+     if (!run_film_for(session, source, negative, progress, error)) return false;
+     state.applied_ev = session->pipeline->last_auto_exposure_ev();
+     session->pipeline->overscan_frame(state.overscan_frame_w, state.overscan_frame_h);
+-    if (progress) progress->auto_exposure_ev = state.applied_ev;
++    if (progress) {
++        std::lock_guard<std::mutex> guard(progress->mutex);
++        progress->auto_exposure_ev = state.applied_ev;
++    }
+     // The negative is what every subsequent slider drag reprints from, so it
+     // has to outlive the frame arena. Copying it here is also what makes a
+     // reprint grain-consistent for free: the realisation is baked in and is
+@@ -1181,16 +1187,22 @@ spk_status render_tier(spk_session* session, const char* tier_name, bool use_rep
+ 
+     gpu::Gpu* gpu = session->engine->gpu;
+     const auto started = std::chrono::steady_clock::now();
+-    session->progress = Progress{};
+-    session->progress.progress_id = "p" + std::to_string(next_id());
++    session->progress.reset("p" + std::to_string(next_id()));
+     // Opt-in, because turning it on serialises every node. See Progress.
+-    session->progress.detailed = std::getenv("SPEKTRAFILM_NODE_TIMINGS") != nullptr;
++    {
++        std::lock_guard<std::mutex> guard(session->progress.mutex);
++        session->progress.detailed = std::getenv("SPEKTRAFILM_NODE_TIMINGS") != nullptr;
++    }
+ 
+     gpu->begin_frame();
+     // RFC-020 §3.2, after the frame marker so that an event arriving as this
+     // render starts belongs to it. One-shot: the flag describes *this* render,
+     // not a state every later one also inherits.
+-    session->progress.memory_pressure_critical = gpu->take_critical_pressure();
++    {
++        const bool pressure = gpu->take_critical_pressure();
++        std::lock_guard<std::mutex> guard(session->progress.mutex);
++        session->progress.memory_pressure_critical = pressure;
++    }
+     std::string error;
+     const bool had_negative = session->tiers[tier->name].has_negative;
+     if (!use_reprint && had_negative) {
+@@ -1233,7 +1245,7 @@ spk_status render_tier(spk_session* session, const char* tier_name, bool use_rep
+     out->negative_was_cached = use_reprint && had_negative ? 1 : 0;
+     std::snprintf(out->progress_id, sizeof out->progress_id, "%s",
+                   session->progress.progress_id.c_str());
+-    session->progress.done = true;
++    session->progress.finish();
+     return SPK_OK;
+ }
+ 
+@@ -1493,8 +1505,7 @@ spk_status spk_preview_stock_lut(spk_session* session, const char* print_stock,
+ 
+     gpu::Gpu* gpu = session->engine->gpu;
+     const auto started = std::chrono::steady_clock::now();
+-    session->progress = Progress{};
+-    session->progress.progress_id = "p" + std::to_string(next_id());
++    session->progress.reset("p" + std::to_string(next_id()));
+ 
+     gpu->begin_frame();
+     std::string error;
+@@ -1539,7 +1550,7 @@ spk_status spk_preview_stock_lut(spk_session* session, const char* print_stock,
+     out->negative_was_cached = 1;
+     std::snprintf(out->progress_id, sizeof out->progress_id, "%s",
+                   session->progress.progress_id.c_str());
+-    session->progress.done = true;
++    session->progress.finish();
+ 
+     if (out_json) {
+         Json reply = Json::object();
+@@ -1566,8 +1577,7 @@ spk_status spk_export_di(spk_session* session, const char* print_stock, spk_resu
+ 
+     gpu::Gpu* gpu = session->engine->gpu;
+     const auto started = std::chrono::steady_clock::now();
+-    session->progress = Progress{};
+-    session->progress.progress_id = "p" + std::to_string(next_id());
++    session->progress.reset("p" + std::to_string(next_id()));
+ 
+     gpu->begin_frame();
+     std::string error;
+@@ -1602,7 +1612,7 @@ spk_status spk_export_di(spk_session* session, const char* print_stock, spk_resu
+     out->negative_was_cached = 1;
+     std::snprintf(out->progress_id, sizeof out->progress_id, "%s",
+                   session->progress.progress_id.c_str());
+-    session->progress.done = true;
++    session->progress.finish();
+ 
+     if (out_json) {
+         Json reply = Json::object();
+@@ -1636,8 +1646,7 @@ spk_status spk_render_digital_intermediate(spk_session* session, spk_result* out
+     spk_engine* engine = session->engine;
+     gpu::Gpu* gpu = engine->gpu;
+     const auto started = std::chrono::steady_clock::now();
+-    session->progress = Progress{};
+-    session->progress.progress_id = "p" + std::to_string(next_id());
++    session->progress.reset("p" + std::to_string(next_id()));
+ 
+     // The session's own negative at full tier (cached when warm), through a
+     // pipeline of its own with the DI switched on -- so the export does not
+@@ -1678,7 +1687,7 @@ spk_status spk_render_digital_intermediate(spk_session* session, spk_result* out
+     out->negative_was_cached = 1;
+     std::snprintf(out->progress_id, sizeof out->progress_id, "%s",
+                   session->progress.progress_id.c_str());
+-    session->progress.done = true;
++    session->progress.finish();
+     if (out_json) {
+         Json reply = Json::object();
+         reply.set("encoding", Json(std::string("cineon")));
+@@ -2219,14 +2228,20 @@ void spk_cancel(spk_session* session, const char* progress_id) {
+     if (!session) return;
+     // Deliberately not under the session lock: the render holds that lock for
+     // its whole duration, so taking it here would make cancellation wait for
+-    // the thing it is cancelling. `cancelled` is read between nodes.
++    // the thing it is cancelling. It is under the progress mutex (P-06), the
++    // one the render thread reads `cancelled` under between nodes.
++    std::lock_guard<std::mutex> guard(session->progress.mutex);
+     if (!progress_id || session->progress.progress_id == progress_id)
+         session->progress.cancelled = true;
+ }
+ 
+ spk_status spk_progress(spk_session* session, const char* progress_id, char** out_json) {
+     if (!session) { g_error = "session is null"; return SPK_ERR_INVALID_ARG; }
+-    const Progress& p = session->progress;
++    // A copy taken under the mutex `spk_render` updates the fields under. The
++    // copy is serialised outside it, so polling neither races the render thread
++    // (the `node_ms` map in particular: a concurrent read is a crash, not a
++    // stale number) nor holds the lock across the JSON write.
++    const ProgressFields p = session->progress.snapshot();
+     if (progress_id && *progress_id && p.progress_id != progress_id) {
+         g_error = std::string("unknown progress id '") + progress_id + "'";
+         return SPK_ERR_USER;
+diff --git a/src/pipeline/pipeline.cpp b/src/pipeline/pipeline.cpp
+index 15c339e..94013f6 100644
+--- a/src/pipeline/pipeline.cpp
++++ b/src/pipeline/pipeline.cpp
+@@ -1822,7 +1822,7 @@ bool Pipeline::node_cctf(const Image& in, Image& out, std::string& error) {
+ // (项目约定 trap 5, `mx.eval` at node boundaries).
+ #define SPK_NODE(call)                                                     \
+     do {                                                                   \
+-        if (progress_ && progress_->cancelled) {                           \
++        if (progress_ && cancelled()) {                                    \
+             error = "render cancelled";                                    \
+             return false;                                                  \
+         }                                                                  \
+@@ -2139,7 +2139,7 @@ std::vector<StripSpan> Pipeline::strip_plan(uint32_t plane_h) const {
+ bool Pipeline::run_film(const Image& in, Image& out, Progress* progress, std::string& error) {
+     if (!built_) { error = "pipeline was not built"; return false; }
+     progress_ = progress;
+-    if (progress_) { progress_->total_nodes = node_count_; progress_->fired = 0; }
++    begin_progress();
+     last_ae_ev_.reset();
+ 
+     Image cur;
+@@ -2343,7 +2343,7 @@ bool Pipeline::run_film_striped(const Image& in, Image& out, Progress* progress,
+                                std::string& error) {
+     if (!built_) { error = "pipeline was not built"; return false; }
+     progress_ = progress;
+-    if (progress_) { progress_->total_nodes = node_count_; progress_->fired = 0; }
++    begin_progress();
+     last_ae_ev_.reset();
+ 
+     Image cur;
+@@ -2357,7 +2357,10 @@ bool Pipeline::run_film_striped(const Image& in, Image& out, Progress* progress,
+     if (!run_stages_striped(kFilmStages, kFilmStageCount, chain, report.plan, report, error)) {
+         return false;
+     }
+-    if (progress_) progress_->strips.push_back(std::move(report));
++    if (progress_) {
++        std::lock_guard<std::mutex> guard(progress_->mutex);
++        progress_->strips.push_back(std::move(report));
++    }
+     progress_ = nullptr;
+     out = chain.cur;
+     return true;
+@@ -2405,7 +2408,10 @@ bool Pipeline::run_print(const Image& cmy, Image& out, Progress* progress, std::
+     const bool ok = print_segment(cmy, out, error);
+     release_contrast_mask();
+     if (!ok) return false;
+-    if (progress_) progress_->done = true;
++    if (progress_) {
++        std::lock_guard<std::mutex> guard(progress_->mutex);
++        progress_->done = true;
++    }
+     progress_ = nullptr;
+     return true;
+ }
+@@ -2430,7 +2436,11 @@ bool Pipeline::run_print_striped(const Image& cmy, Image& out, Progress* progres
+                                        error);
+     release_contrast_mask();
+     if (!ok) return false;
+-    if (progress_) { progress_->strips.push_back(std::move(report)); progress_->done = true; }
++    if (progress_) {
++        std::lock_guard<std::mutex> guard(progress_->mutex);
++        progress_->strips.push_back(std::move(report));
++        progress_->done = true;
++    }
+     progress_ = nullptr;
+     out = chain.cur;
+     return true;
+diff --git a/src/pipeline/pipeline.hpp b/src/pipeline/pipeline.hpp
+index f8d9d53..a8a4cb4 100644
+--- a/src/pipeline/pipeline.hpp
++++ b/src/pipeline/pipeline.hpp
+@@ -24,6 +24,7 @@
+ // per-run argument, so the parameter works. That is a knowing divergence and
+ // the render-parity harness reports it as one.
+ #pragma once
++#include <mutex>
+ #include <optional>
+ #include <string>
+ #include <unordered_map>
+@@ -85,9 +86,10 @@ struct Strip {
+     uint32_t rows() const { return plane.h; }
+ };
+ 
+-// A render's progress and its cancellation flag. `cancel` is read between
+-// nodes, so a cancelled render unwinds at a node boundary rather than being
+-// abandoned mid-kernel.
++// The fields a render's progress report is made of. Split out from `Progress`
++// so a reader on another thread can take a copy of them without the lock that
++// guards them: `Progress` owns a `std::mutex` and so is neither copyable nor
++// movable.
+ //
+ // `node_ms` is **empty unless `detailed` is set**, and that is a correctness
+ // choice rather than a saving. Dispatches batch into one command buffer and
+@@ -100,7 +102,7 @@ struct Strip {
+ // With `detailed`, each node flushes before its timer stops, so the numbers
+ // are real GPU time and the batching is given up for the run. Set
+ // `SPEKTRAFILM_NODE_TIMINGS=1` to ask for it.
+-struct Progress {
++struct ProgressFields {
+     std::string progress_id;
+     int total_nodes = 0;
+     int fired = 0;
+@@ -210,6 +212,48 @@ struct Progress {
+     bool memory_pressure_critical = false;
+ };
+ 
++// A render's progress and its cancellation flag. `cancelled` is read between
++// nodes, so a cancelled render unwinds at a node boundary rather than being
++// abandoned mid-kernel.
++//
++// `mutex` is **this structure's own**, deliberately not the session's:
++// `spk_render` holds `session->lock` for the whole render, so a reader that
++// took that lock would block until the render it is polling for had finished --
++// which is exactly what polling progress is for. Every write below is made
++// under it, `spk_progress` copies the fields under it, and the copy is
++// serialised afterwards, so the lock never spans a kernel or any I/O.
++struct Progress : ProgressFields {
++    mutable std::mutex mutex;
++
++    Progress() = default;
++    Progress(const Progress&) = delete;
++    Progress& operator=(const Progress&) = delete;
++
++    /// Start a fresh render's record and give it the id `spk_progress` matches
++    /// on. Whole-object assignment went with the mutex; this is what
++    /// `progress = Progress{}` plus the id used to be, under one lock so a
++    /// reader never sees a new record under the old id.
++    void reset(std::string id) {
++        std::lock_guard<std::mutex> guard(mutex);
++        static_cast<ProgressFields&>(*this) = ProgressFields{};
++        progress_id = id;
++    }
++
++    /// The fields as of now, copied under the lock, for a reader outside the
++    /// render thread. Serialising the copy afterwards is what keeps the lock
++    /// short.
++    ProgressFields snapshot() const {
++        std::lock_guard<std::mutex> guard(mutex);
++        return static_cast<const ProgressFields&>(*this);
++    }
++
++    /// This render finished: `spk_progress` reports 100% from here on.
++    void finish() {
++        std::lock_guard<std::mutex> guard(mutex);
++        done = true;
++    }
++};
++
+ // RFC-015 §2.3: what each of the four exposure intents would choose, all from
+ // one sample. `solve` reports them together so a UI can show what each mode
+ // does without four round trips, and they are computed from one Y vector
+@@ -728,6 +772,24 @@ private:
+     double pixel_size_um_ = 0.0;
+     uint32_t source_long_edge_ = 0;
+     Progress* progress_ = nullptr;
++
++    /// Has `spk_cancel` been called for this render? Under the progress mutex,
++    /// because that is the lock `spk_cancel` writes `cancelled` under: the
++    /// flag is set from the API thread while the render thread reads it here
++    /// between nodes (P-06).
++    bool cancelled() const {
++        std::lock_guard<std::mutex> guard(progress_->mutex);
++        return progress_->cancelled;
++    }
++
++    /// Publish this run's node count and clear the fired count, under the
++    /// progress mutex: `spk_progress` copies both while the render runs.
++    void begin_progress() {
++        if (!progress_) return;
++        std::lock_guard<std::mutex> guard(progress_->mutex);
++        progress_->total_nodes = node_count_;
++        progress_->fired = 0;
++    }
+     std::optional<double> injected_ev_;
+     std::optional<double> last_ae_ev_;
+ 
+diff --git a/src/pipeline/timer.hpp b/src/pipeline/timer.hpp
+index 7c65216..3a1a7f7 100644
+--- a/src/pipeline/timer.hpp
++++ b/src/pipeline/timer.hpp
+@@ -14,6 +14,10 @@ namespace spk {
+ struct Pipeline::Timer {
+     Timer(Pipeline* p, const char* label) : p_(p), label_(label) {
+         if (p_->progress_) {
++            // `progress_` is read by `spk_progress` on the caller's thread, so
++            // every field written here needs its mutex. Trimmed to the two
++            // field writes: no flush, no other lock, no allocation.
++            std::lock_guard<std::mutex> guard(p_->progress_->mutex);
+             p_->progress_->stage = label_;
+             if (p_->progress_->detailed) start_ = std::chrono::steady_clock::now();
+         }
+@@ -27,9 +31,14 @@ struct Pipeline::Timer {
+             p_->gpu_->flush(error);
+             const double ms = std::chrono::duration<double, std::milli>(
+                 std::chrono::steady_clock::now() - start_).count();
++            // Locked for the map update alone -- the flush above is outside it.
++            std::lock_guard<std::mutex> guard(p_->progress_->mutex);
+             p_->progress_->node_ms[label_] += ms;
+         }
+-        p_->progress_->fired += 1;
++        {
++            std::lock_guard<std::mutex> guard(p_->progress_->mutex);
++            p_->progress_->fired += 1;
++        }
+     }
+     Pipeline* p_;
+     const char* label_;
