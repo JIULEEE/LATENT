@@ -11,6 +11,12 @@ HarmonyOS 上：导入一张 RAW，选好胶片与相纸，几十秒内得到一
 - 目标平台：HarmonyOS NEXT（HarmonyOS 6.1.1 / API 24）
 - 开源协议：**GPL-3.0**
 
+## 界面
+
+| 首页 | 编辑（材料 · 对比滑杆） | 市场（胶片墙） | 配方 |
+|:--:|:--:|:--:|:--:|
+| <img src="docs/screenshots/01-home.jpg" width="200" alt="首页"> | <img src="docs/screenshots/02-editor.jpg" width="200" alt="编辑"> | <img src="docs/screenshots/03-market.jpg" width="200" alt="市场"> | <img src="docs/screenshots/04-recipe.jpg" width="200" alt="配方"> |
+
 ## 功能特性
 
 ### 导入与解码
@@ -92,6 +98,7 @@ ArkTS 侧通过 `@ohos` native 接口与视图模型（VM）交互，UI 不直�
 | `engine-ohos/scripts/` | OHOS 交叉编译、打包、签名、验收脚本 |
 | `engine-ohos/patches/` | 引擎的 OHOS 移植补丁 |
 | `engine-ohos/tests/` | 引擎与 ArkTS 层的测试与门禁 |
+| `docs/screenshots/` | README 界面截图（640px 宽 JPEG） |
 
 ## 构建
 
