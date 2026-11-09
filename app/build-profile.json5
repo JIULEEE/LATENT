@@ -1,0 +1,65 @@
+{
+  "app": {
+    // 开源版本不包含任何签名材料。请在 DevEco Studio 的 Project Structure →
+    // Signing Configs 中配置你自己的证书与 profile，IDE 会自动写回本节。
+    "signingConfigs": [],
+    "products": [
+      {
+        "name": "default",
+        "targetSdkVersion": "6.1.1(24)",
+        "compatibleSdkVersion": "6.1.0(23)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          },
+          "nativeCompiler": "BiSheng"
+        }
+      },
+      // 出正式包用这个 product：-p product=release -p buildMode=release
+      // 故意不写 signingConfig：hvigor 的 SignHap 只认 DevEco 加密过的口令
+      // （DecipherUtil 要求 hex 长度≥32 + 密钥库同目录的 material/{fd,ac,ce} 才能解密），
+      // 明文口令会报 00303116。因此这里只负责产出 *-unsigned.hap，签名交给
+      // engine-ohos/scripts/build-app-release.sh 用 hap-sign-tool 完成。
+      // 想在 DevEco 里直接出签名包：Project Structure → Signing Configs 手动填一次，
+      // IDE 会写入加密口令 + material/，再给这里补 "signingConfig": "release" 即可。
+      {
+        "name": "release",
+        "targetSdkVersion": "6.1.1(24)",
+        "compatibleSdkVersion": "6.1.0(23)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          },
+          "nativeCompiler": "BiSheng"
+        }
+      }
+    ],
+    "buildModeSet": [
+      {
+        "name": "debug"
+      },
+      {
+        "name": "release"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "latent",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default",
+            "release"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+# ---------------------------------------------------------------------------
+# 本仓库只发布 LATENT 的「应用层」源码（app/）。
+# 顶层其余内容属于本地工作区（上游源码树、引擎与构建产物、内部文档、
+# AI 协作记录/交接报告），一律不进版本库。
+# ---------------------------------------------------------------------------
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/app/
+
+# --- app/ 内需要排除的本地环境、构建产物与敏感材料 ---
+/app/.idea/
+/app/.hvigor/
+/app/build/
+/app/oh_modules/
+/app/signing/
+/app/entry/build/
+/app/entry/.cxx/
+/app/entry/oh_modules/
+/app/engine-ohos/
+
+# 安装包与中间产物
+*.hap
+*.hsp
+*.har
+*.so
+*.a
+*.o
+*.obj
+*.bak
+*.log
+
+# 本地配置与密钥
+local.properties
+.env
+.env.*
+.DS_Store
+Thumbs.db

@@ -1,0 +1,25 @@
+default_scene.jpg / default_scene_thumb.jpg —— 内置样张版权声明
+=============================================================
+
+来源页面 (Source):
+  https://commons.wikimedia.org/wiki/File:Sunrise_Bettmerhorn_snowy_mountains_(Unsplash).jpg
+  原始发布页 (Unsplash): https://unsplash.com/photos/uOi3lg8fGl4
+
+作者 (Author):
+  Sam Ferrara  (Unsplash @samferrara)
+
+许可证 (License):
+  CC0 1.0 Universal (Public Domain Dedication)
+  https://creativecommons.org/publicdomain/zero/1.0/deed.en
+  也可写作 "Creative Commons Zero, Public Domain Dedication"。
+  可商用；不要求署名；可修改、可再分发。（署名非强制，本项目仍在此保留出处以示尊重。）
+
+拍摄信息 (Capture):
+  Bettmerhorn, Bettmeralp, Switzerland · 2016-09-13 · 原始 8196 × 5464
+
+本地处理 (Modifications):
+  长边缩至 1600 px / 320 px（等比，无裁切无拉伸），JPEG q88 / q86，剥离全部 EXIF 与 ICC。
+  处理脚本与细节见 设计文档
+
+下载日期 (Retrieved):
+  2026-11-05

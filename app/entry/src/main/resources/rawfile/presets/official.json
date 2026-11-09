@@ -1,0 +1,257 @@
+[
+  {
+    "id": "official_portra_portrait",
+    "name": "Portra 人像",
+    "desc": "Portra 400 × Endura Premier。曝光略提 0.02×，肤色偏暖一档；反差收 −6、饱和降 4，避免人像发红发硬。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_portra_400",
+      "paperId": "kodak_endura_premier",
+      "print": { "print_exposure": 1.02 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.9,
+        "halation_active": true, "halation_amount": 0.6
+      },
+      "grade": {
+        "temperature": 4, "tint": 2, "contrast": -6,
+        "brightness": 3, "saturation": -4, "vibrance": 6
+      },
+      "lgg": {
+        "liftR": 0.006, "liftG": 0.003, "liftB": 0.008,
+        "gammaR": 1.02, "gammaG": 1.01, "gammaB": 1.0,
+        "gainR": 1.03, "gainG": 1.01, "gainB": 0.99
+      },
+      "curves": {
+        "rgb": [0, 0.24, 0.50, 0.76, 1],
+        "r": [0, 0.25, 0.51, 0.77, 1],
+        "g": [0, 0.25, 0.50, 0.76, 1],
+        "b": [0, 0.24, 0.49, 0.75, 1]
+      }
+    }
+  },
+  {
+    "id": "official_gold_daily",
+    "name": "Gold 日常",
+    "desc": "Gold 200 × Endura Premier。暖黄底 + 高饱和，颗粒 1.2、光晕 0.5；阴天与室内白炽灯下最像「家用金胶卷」。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_gold_200",
+      "paperId": "kodak_endura_premier",
+      "print": { "print_exposure": 1.0 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.2,
+        "halation_active": true, "halation_amount": 0.5
+      },
+      "grade": {
+        "temperature": 8, "tint": 0, "contrast": 4,
+        "brightness": 1, "saturation": 6, "vibrance": 8
+      },
+      "lgg": {
+        "liftR": 0, "liftG": 0, "liftB": 0,
+        "gammaR": 1.01, "gammaG": 1.01, "gammaB": 1.01,
+        "gainR": 1.04, "gainG": 1.01, "gainB": 0.96
+      },
+      "curves": {
+        "rgb": [0, 0.25, 0.51, 0.77, 1],
+        "r": [0, 0.26, 0.52, 0.78, 1],
+        "g": [0, 0.25, 0.51, 0.77, 1],
+        "b": [0, 0.23, 0.49, 0.75, 1]
+      }
+    }
+  },
+  {
+    "id": "official_ektar_landscape",
+    "name": "Ektar 风景",
+    "desc": "Ektar 100 × Endura Premier。反差 +14、饱和 +10，蓝/绿带各加一档饱和；颗粒压到 0.5，保留 Ektar 的细颗粒。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_ektar_100",
+      "paperId": "kodak_endura_premier",
+      "print": { "print_exposure": 0.98 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.5,
+        "halation_active": true, "halation_amount": 0.2
+      },
+      "grade": {
+        "temperature": -3, "tint": -1, "contrast": 14,
+        "brightness": -2, "saturation": 10, "vibrance": 6
+      },
+      "lgg": {
+        "liftR": 0, "liftG": 0, "liftB": 0,
+        "gammaR": 1.02, "gammaG": 1.0, "gammaB": 1.01,
+        "gainR": 1.02, "gainG": 1.0, "gainB": 1.04
+      },
+      "curves": {
+        "rgb": [0, 0.22, 0.50, 0.79, 1],
+        "r": [0, 0.23, 0.50, 0.78, 1],
+        "g": [0, 0.22, 0.50, 0.79, 1],
+        "b": [0, 0.21, 0.50, 0.80, 1]
+      },
+      "hsl": {
+        "bands": [
+          { "hue": 0, "sat": 4, "lum": 0 },
+          { "hue": 0, "sat": 6, "lum": 2 },
+          { "hue": -2, "sat": 8, "lum": 2 },
+          { "hue": -3, "sat": 10, "lum": -2 },
+          { "hue": 0, "sat": 6, "lum": -3 },
+          { "hue": 0, "sat": 14, "lum": -6 },
+          { "hue": 0, "sat": 4, "lum": 0 },
+          { "hue": 0, "sat": 2, "lum": 0 }
+        ]
+      }
+    }
+  },
+  {
+    "id": "official_trix_street",
+    "name": "Tri-X 街拍",
+    "desc": "Tri-X 400 × Multigrade IV RC。反差 +18、曝光 +0.03×，全局去色 −100；颗粒 1.35，暗部压深但不死黑。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_tri_x_400",
+      "paperId": "ilford_multigrade_iv_rc",
+      "print": { "print_exposure": 1.03 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.35,
+        "halation_active": false, "halation_amount": 0
+      },
+      "grade": {
+        "temperature": 0, "tint": 0, "contrast": 18,
+        "brightness": -3, "saturation": -100, "vibrance": 0
+      },
+      "lgg": {
+        "liftR": 0, "liftG": 0, "liftB": 0,
+        "gammaR": 1.05, "gammaG": 1.05, "gammaB": 1.05,
+        "gainR": 1.0, "gainG": 1.0, "gainB": 1.0
+      },
+      "curves": {
+        "rgb": [0, 0.20, 0.50, 0.81, 1],
+        "r": [0, 0.20, 0.50, 0.81, 1],
+        "g": [0, 0.20, 0.50, 0.81, 1],
+        "b": [0, 0.20, 0.50, 0.81, 1]
+      }
+    }
+  },
+  {
+    "id": "official_800t_night",
+    "name": "800T 夜景",
+    "desc": "800T × Crystal Archive II。光晕 1.7、提升 0.8 EV；阴影偏青、高光留一点暖红，就是霓虹夜景该有的味道。",
+    "body": {
+      "schema": 1,
+      "filmId": "cinestill_800t",
+      "paperId": "fujifilm_crystal_archive_typeii",
+      "print": { "print_exposure": 1.04 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.2,
+        "halation_active": true, "halation_amount": 1.7,
+        "halation_boost_ev": 0.8, "halation_scatter_amount": 1.0
+      },
+      "grade": {
+        "temperature": 6, "tint": -2, "contrast": 10,
+        "brightness": 4, "saturation": 2, "vibrance": 5
+      },
+      "lgg": {
+        "liftR": 0.005, "liftG": 0.008, "liftB": 0.02,
+        "gammaR": 1.0, "gammaG": 1.0, "gammaB": 1.03,
+        "gainR": 1.03, "gainG": 1.0, "gainB": 1.05
+      },
+      "curves": {
+        "rgb": [0, 0.26, 0.53, 0.80, 1],
+        "r": [0, 0.27, 0.54, 0.80, 1],
+        "g": [0, 0.26, 0.53, 0.80, 1],
+        "b": [0, 0.25, 0.53, 0.81, 1]
+      },
+      "hsl": {
+        "bands": [
+          { "hue": 0, "sat": 4, "lum": 0 },
+          { "hue": 0, "sat": 2, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": -2, "sat": 6, "lum": 2 },
+          { "hue": 2, "sat": 8, "lum": 4 },
+          { "hue": 0, "sat": 2, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 }
+        ]
+      }
+    }
+  },
+  {
+    "id": "official_half_frame_retro",
+    "name": "半格 复古",
+    "desc": "Gold 200 × Endura Premier，135 半格双帧。黑位抬到 0.07、反差 −8、饱和 −8，做出旧相册那种发灰的褪色感。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_gold_200",
+      "paperId": "kodak_endura_premier",
+      "print": { "print_exposure": 1.03 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.3,
+        "halation_active": true, "halation_amount": 0.8
+      },
+      "grade": {
+        "temperature": 6, "tint": 2, "contrast": -8,
+        "brightness": 2, "saturation": -8, "vibrance": 4
+      },
+      "lgg": {
+        "liftR": 0.01, "liftG": 0.008, "liftB": 0.014,
+        "gammaR": 0.98, "gammaG": 0.98, "gammaB": 0.98,
+        "gainR": 1.0, "gainG": 1.0, "gainB": 1.0
+      },
+      "curves": {
+        "rgb": [0, 0.07, 0.52, 0.78, 1],
+        "r": [0, 0.08, 0.53, 0.79, 1],
+        "g": [0, 0.07, 0.52, 0.78, 1],
+        "b": [0, 0.06, 0.51, 0.77, 1]
+      },
+      "frame": {
+        "overscan_active": true,
+        "overscan_format": "135_half",
+        "overscan_pair": true,
+        "overscan_holes": "white",
+        "overscan_leaks": 0.15,
+        "overscan_fog": 1.05
+      }
+    }
+  },
+  {
+    "id": "official_velvia_vivid",
+    "name": "Velvia 浓郁",
+    "desc": "Velvia 100 × Crystal Archive II。反差 +16、饱和 +18，绿/蓝带各 +12；曝光压 0.03×，保住反转片的高光。",
+    "body": {
+      "schema": 1,
+      "filmId": "fujifilm_velvia_100",
+      "paperId": "fujifilm_crystal_archive_typeii",
+      "print": { "print_exposure": 0.97 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.6,
+        "halation_active": true, "halation_amount": 0.15
+      },
+      "grade": {
+        "temperature": -2, "tint": -1, "contrast": 16,
+        "brightness": -2, "saturation": 18, "vibrance": 6
+      },
+      "lgg": {
+        "liftR": 0, "liftG": 0, "liftB": 0,
+        "gammaR": 1.03, "gammaG": 1.02, "gammaB": 1.03,
+        "gainR": 1.0, "gainG": 1.0, "gainB": 1.06
+      },
+      "curves": {
+        "rgb": [0, 0.23, 0.52, 0.80, 1],
+        "r": [0, 0.23, 0.52, 0.80, 1],
+        "g": [0, 0.22, 0.52, 0.80, 1],
+        "b": [0, 0.24, 0.52, 0.79, 1]
+      },
+      "hsl": {
+        "bands": [
+          { "hue": 0, "sat": 6, "lum": 0 },
+          { "hue": 0, "sat": 4, "lum": 0 },
+          { "hue": 0, "sat": 2, "lum": 0 },
+          { "hue": -2, "sat": 12, "lum": 0 },
+          { "hue": 0, "sat": 6, "lum": 0 },
+          { "hue": 0, "sat": 12, "lum": -4 },
+          { "hue": 0, "sat": 2, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 }
+        ]
+      }
+    }
+  }
+]

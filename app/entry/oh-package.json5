@@ -1,0 +1,10 @@
+{
+  "name": "latent",
+  "version": "1.0.0",
+  "description": "LATENT M1 entry module",
+  "main": "Index.ets",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "liblatent.so": "file:./src/main/cpp/types/liblatent"
+  }
+}

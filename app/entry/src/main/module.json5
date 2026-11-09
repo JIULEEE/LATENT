@@ -1,0 +1,101 @@
+{
+  "module": {
+    "name": "latent",
+    "type": "entry",
+    "description": "$string:module_desc",
+    "mainElement": "EntryAbility",
+    "deviceTypes": [ "phone" ],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    "pages": "$profile:main_pages",
+    // v0.30.7「自动握持」：motion.on('holdingHandChanged') 需要 DETECT_GESTURE。
+    // 该权限是 system_grant + normal（toolchains/lib/PermissionDefinitions.json），
+    // 安装即授予、无运行时弹窗、不在 ACL 清单 —— 因此只声明、不调用 requestPermissionsFromUser。
+    "requestPermissions": [
+      {
+        "name": "ohos.permission.DETECT_GESTURE",
+        "reason": "$string:permission_reason_detect_gesture"
+      },
+      // v0.34.0 触感：vibrator.startVibration 必须声明 VIBRATE（@ohos.vibrator.d.ts:190 的
+      // @permission 标注）。同为 system_grant + availableLevel normal（PermissionDefinitions.json），
+      // 安装即授予、无运行时弹窗。
+      {
+        "name": "ohos.permission.VIBRATE",
+        "reason": "$string:permission_reason_vibrate"
+      }
+    ],
+    "abilities": [
+      {
+        "name": "EntryAbility",
+        "srcEntry": "./ets/entryability/EntryAbility.ets",
+        "description": "$string:EntryAbility_desc",
+        "icon": "$media:app_icon",
+        "label": "$string:EntryAbility_label",
+        "startWindowIcon": "$media:start_icon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true,
+        "skills": [
+          {
+            "entities": [ "entity.system.home" ],
+            "actions": [ "ohos.want.action.home" ]
+          },
+          // 图库「分享」→ LATENT：多张一起分享时系统把 uri 放进 ability.params.stream。
+          // ★ v0.27.0：每条 uri 必须同时有 scheme —— 带 uri 的隐式 want 要求 s_uri.scheme 非空，
+          // 只写 type 时系统认为不匹配，于是分享面板/打开方式里根本看不到本应用
+          // （explicit-implicit-want-mappings.md L144）。
+          {
+            "entities": [ "entity.system.default" ],
+            "actions": [ "ohos.want.action.sendData" ],
+            // MIME 通配（image/*）与 UTD（general.image）**分两个元素**：同一元素写两个会互相拖累，
+            // 只要有一个对不上整条就失败。maxFileSupported 必须和 utd 配合使用（多图分享上限 9）。
+            // ★ v0.34.2（B3）：声明了 9 张就必须真的收 9 张 —— `intentService.pickUris` 现在取
+            //   `stream` 全部 uri 走批量导入（以前只取 `stream[0]`，另外 8 张静默丢掉）。
+            //   同时补上 `general.raw-image`：RAW 也是 image/* 的子类型，但按 UTD 精确匹配的
+            //   图库/文件管理器不会把 DNG/RAF 归到 general.image 下，不写就看不到本应用。
+            "uris": [
+              { "scheme": "file", "type": "image/*", "maxFileSupported": 9 },
+              { "scheme": "file", "utd": "general.image", "maxFileSupported": 9 },
+              { "scheme": "file", "utd": "general.jpeg", "maxFileSupported": 9 },
+              { "scheme": "file", "utd": "general.png", "maxFileSupported": 9 },
+              { "scheme": "file", "utd": "general.tiff", "maxFileSupported": 9 },
+              { "scheme": "file", "utd": "general.raw-image", "maxFileSupported": 9 }
+            ]
+          },
+          // 部分图库版本走的是「多文件分享」这个 action，同样得声明，否则多选后仍看不到本应用。
+          {
+            "entities": [ "entity.system.default" ],
+            "actions": [ "ohos.want.action.sendMultipleData" ],
+            "uris": [
+              { "scheme": "file", "type": "image/*", "maxFileSupported": 9 },
+              { "scheme": "file", "utd": "general.image", "maxFileSupported": 9 },
+              { "scheme": "file", "utd": "general.raw-image", "maxFileSupported": 9 }
+            ]
+          },
+          // 文件管理器「打开方式」→ LATENT。
+          // linkFeature "FileOpen" 是和文件管理器联动的推荐入口，但**要上架审核后才生效**，
+          // 所以下面再留一条不带 linkFeature 的：审核前、调试包都靠它。
+          {
+            "entities": [ "entity.system.default", "entity.system.browsable" ],
+            "actions": [ "ohos.want.action.viewData" ],
+            "uris": [
+              { "scheme": "file", "type": "image/*", "linkFeature": "FileOpen", "maxFileSupported": 1 },
+              { "scheme": "file", "utd": "general.image", "linkFeature": "FileOpen", "maxFileSupported": 1 }
+            ]
+          },
+          {
+            "entities": [ "entity.system.default" ],
+            "actions": [ "ohos.want.action.viewData" ],
+            "uris": [
+              { "scheme": "file", "type": "image/*" },
+              { "scheme": "file", "utd": "general.image" },
+              { "scheme": "file", "utd": "general.jpeg" },
+              { "scheme": "file", "utd": "general.png" },
+              { "scheme": "file", "utd": "general.tiff" },
+              { "scheme": "file", "utd": "general.raw-image" }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

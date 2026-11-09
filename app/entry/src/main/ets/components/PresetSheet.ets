@@ -1,0 +1,921 @@
+/**
+ * 做什么：编辑器里的「配方」底部弹层（v0.48.0 / Sprint C1-c）。
+ *         列表 / 套用 / 存为当前配方 / 重命名 / 导出 / 删除 / 设为封面 / 导入。
+ * 依赖谁：model/preset（applyPlan 与 schema）、services/presetService（磁盘读写）、
+ *         model/materials（列表副标题的胶片/相纸名）、theme/tokens。
+ * 被谁用：pages/S2Editor.ets 顶栏「配方」圆钮（自绘遮罩，不用 bindSheet）。
+ *
+ * ★ 为什么自绘而不是 `.bindSheet`：S2Editor 根节点的 sheet 槽位已经被参数说明占用，
+ *   两层系统 sheet 会互相顶掉（与 MaterialDetailSheet / imprintLayer 同一条结论）。
+ * ★ 套用必须**一次**重建：本组件只产出 `applyPlan` 的 merged Recipe，交给页面调用
+ *   `EditorVM.applyPreset()`（内部一次 rebuildShoot → syncParams 一份 delta），
+ *   绝不在这里逐项 set。
+ * ★ 缩略图：保存 / 设为封面都传当前渲染 PixelMap，由 presetService 统一缩到 320 长边；
+ *   没有画面（引擎未就绪）时不阻塞保存，列表退灰底首字。
+ */
+import { image } from '@kit.ImageKit';
+import { common } from '@kit.AbilityKit';
+import { picker } from '@kit.CoreFileKit';
+import { promptAction } from '@kit.ArkUI';
+import { DARK, FONT_FAMILY, RADIUS, SPACE, TYPE } from '../theme/tokens';
+import { findFilm, findPaper } from '../model/materials';
+import {
+  PRESET_SCHEMA, PresetBody, PresetMeta, applyPlan, normalizePresetName
+} from '../model/preset';
+import { presetService } from '../services/presetService';
+import { officialPresets } from '../services/officialPresetService';
+import { OfficialPreset } from '../model/officialPresets';
+import { PresetPreviewResult, presetPreviewService } from '../services/presetPreviewService';
+import { Recipe } from '../services/projectStore';
+
+/** 热区：可点文字/按钮统一撑到 44vp（AGENTS §1.2）。 */
+const HIT = 44;
+/** 网格卡片缩略图高：2 列时约 3:2，列表一屏能放 4 行。 */
+const THUMB_H = 96;
+
+@ComponentV2
+export struct PresetSheet {
+  /** 当前编辑配方（打开弹层时的快照）；套用时作为 applyPlan 的 current。 */
+  @Require @Param current: Recipe;
+  /** 套用：页面拿到 merged 后走一次 EditorVM.applyPreset()（必须可 await，失败不能关弹层）。 */
+  @Event onApply: (recipe: Recipe) => Promise<void> = async (recipe: Recipe): Promise<void> => {};
+  /** 关闭弹层（遮罩 / 关闭按钮 / 套用成功后）。 */
+  @Event onClose: () => void = () => {};
+  /** 当前画面 PixelMap；引擎未就绪时返回 null（缩略图退灰底，不阻塞）。 */
+  @Event captureThumb: () => image.PixelMap | null = () => null;
+
+  @Local items: PresetMeta[] = [];
+  /** 官方配方（rawfile，只读）：直接套用、不可删；用户想改就先「存为当前配方」。 */
+  @Local officials: OfficialPreset[] = [];
+  /** 官方缩略图（320 px，复用市场那份磁盘缓存）。 */
+  @Local officialThumbs: Map<string, string> = new Map<string, string>();
+  @Local busy: boolean = false;
+  @Local error: string = '';
+  /** 缩略图读失败的那一条 id：本次会话内退灰底，不反复重试。 */
+  @Local brokenThumb: string = '';
+  /** 存为当前配方：输入行展开。 */
+  @Local naming: boolean = false;
+  @Local nameDraft: string = '';
+  /** 操作菜单 / 重命名 / 删除确认，三者互斥。 */
+  @Local menuId: string = '';
+  @Local renamingId: string = '';
+  @Local renameDraft: string = '';
+  @Local confirmId: string = '';
+  /** v0.48.2 B2：单击只选中预览，双击或点底部按钮才真正套用。 */
+  @Local selectedId: string = '';
+  /** 长按抬起后 500ms 内不触发 onClick（同一手势会先后发长按与点击）。 */
+  private longPressedAt: number = 0;
+
+  aboutToAppear(): void {
+    this.refresh();
+  }
+
+  private ctx(): common.UIAbilityContext {
+    return getContext(this) as common.UIAbilityContext;
+  }
+
+  private refresh(): void {
+    this.items = presetService().list(this.ctx());
+    this.officials = officialPresets(this.ctx());
+    this.requestOfficialPreviews();
+    if (this.items.length === 0) {
+      this.menuId = '';
+      this.renamingId = '';
+      this.confirmId = '';
+      this.selectedId = '';
+    } else if (this.metaOf(this.selectedId) === null) {
+      this.selectedId = '';
+    }
+  }
+
+  /** 官方缩略图：与市场共用 `presetPreviewService` 的缓存，进过市场就不用再渲。 */
+  private requestOfficialPreviews(): void {
+    const logPath = `${this.ctx().filesDir}/latent.log`;
+    for (let i = 0; i < this.officials.length; i++) {
+      const preset = this.officials[i];
+      presetPreviewService.preview(this.ctx(), logPath, preset.id, preset.body,
+        (result: PresetPreviewResult): void => {
+          if (result.path.length === 0) return;
+          const next: Map<string, string> = new Map<string, string>();
+          this.officialThumbs.forEach((value: string, key: string) => {
+            next.set(key, value);
+          });
+          next.set(preset.id, result.path);
+          this.officialThumbs = next;
+        });
+    }
+  }
+
+  private officialThumbOf(id: string): string {
+    return this.officialThumbs.get(id) ?? '';
+  }
+
+  /**
+   * 官方配方套用：**不复制**成我的配方。
+   * 理由：套用本来就走 `applyPlan` + 可撤销的 `onApply`，复制只会每次双击都多一条垃圾；
+   * 用户想保存/改名时再点「存为当前配方」，语义更清楚。官方条目没有任何写入口 → 天然不可删。
+   */
+  private async applyOfficial(preset: OfficialPreset): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      const plan = applyPlan(this.current, preset.body);
+      await this.onApply(plan.merged);
+      this.toast(`已套用「${preset.name}」`);
+      this.selectedId = '';
+      this.onClose();
+    } catch (e) {
+      const message = e instanceof Error ? e.message : '套用配方失败';
+      this.error = message;
+      this.toast(message);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private toast(message: string): void {
+    promptAction.showToast({ message: message });
+  }
+
+  /** 默认名 = 胶片名 + 序号（序号按当前列表长度 +1，同名允许）。 */
+  private defaultName(): string {
+    const film = findFilm(this.current.filmId);
+    const base = film !== null ? film.name : '配方';
+    return normalizePresetName(`${base} ${this.items.length + 1}`);
+  }
+
+  private metaOf(id: string): PresetMeta | null {
+    for (let i = 0; i < this.items.length; i++) {
+      if (this.items[i].id === id) return this.items[i];
+    }
+    return null;
+  }
+
+  /** 当前配方 → 落盘正文：显式列字段（ArkTS 不允许无类型对象字面量，也不建议 spread）。 */
+  private bodyOf(recipe: Recipe): PresetBody {
+    return {
+      schema: PRESET_SCHEMA,
+      filmId: recipe.filmId,
+      paperId: recipe.paperId,
+      print: recipe.print,
+      shoot: recipe.shoot,
+      frame: recipe.frame,
+      grade: recipe.grade,
+      lgg: recipe.lgg,
+      curves: recipe.curves,
+      hsl: recipe.hsl,
+      geometry: recipe.geometry,
+      localAdjust: recipe.localAdjust,
+      sourceWidth: recipe.sourceWidth,
+      sourceHeight: recipe.sourceHeight,
+      sourceBits: recipe.sourceBits ?? 8,
+      createdAt: recipe.createdAt,
+      updatedAt: recipe.updatedAt
+    };
+  }
+
+  private subtitleOf(meta: PresetMeta): string {
+    const film = findFilm(meta.filmId);
+    const paper = findPaper(meta.paperId);
+    const filmName = film !== null ? film.name : '未知胶片';
+    const paperName = paper !== null ? paper.name : '未知相纸';
+    return `${filmName} · ${paperName}`;
+  }
+
+  private firstCharOf(meta: PresetMeta): string {
+    const film = findFilm(meta.filmId);
+    const name = film !== null && film.name.length > 0 ? film.name : meta.name;
+    return name.length > 0 ? name.substring(0, 1) : '配';
+  }
+
+  // -------------------------------------------------------------------------
+  // 动作
+  // -------------------------------------------------------------------------
+
+  private openNaming(): void {
+    this.nameDraft = this.defaultName();
+    this.naming = true;
+    this.error = '';
+  }
+
+  private async saveCurrent(): Promise<void> {
+    if (this.busy) return;
+    const clean = normalizePresetName(this.nameDraft);
+    if (clean.length === 0) {
+      this.error = '配方名称不能为空';
+      this.toast('配方名称不能为空');
+      return;
+    }
+    this.busy = true;
+    this.error = '';
+    try {
+      const thumb = this.captureThumb();
+      const meta = await presetService().save(this.ctx(), clean, this.bodyOf(this.current),
+        thumb === null ? undefined : thumb);
+      this.naming = false;
+      this.refresh();
+      this.toast(`已保存「${meta.name}」`);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : '保存配方失败';
+      this.error = message;
+      this.toast(message);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async applyPreset(meta: PresetMeta): Promise<void> {
+    if (this.busy) return;
+    const body = presetService().load(this.ctx(), meta.id);
+    if (body === null) {
+      this.error = '配方已损坏，无法套用';
+      this.toast(this.error);
+      return;
+    }
+    this.busy = true;
+    try {
+      const plan = applyPlan(this.current, body);
+      // v0.48.2 M4：等页面真正套用成功再关弹层；失败保留弹层并显示原因。
+      await this.onApply(plan.merged);
+      this.toast(`已套用「${meta.name}」`);
+      this.selectedId = '';
+      this.onClose();
+    } catch (e) {
+      const message = e instanceof Error ? e.message : '套用配方失败';
+      this.error = message;
+      this.toast(message);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private selectedMeta(): PresetMeta | null {
+    return this.selectedId.length > 0 ? this.metaOf(this.selectedId) : null;
+  }
+
+  private applySelected(): void {
+    const meta = this.selectedMeta();
+    if (meta !== null) this.applyPreset(meta);
+  }
+
+  private async commitRename(): Promise<void> {
+    const meta = this.metaOf(this.renamingId);
+    if (meta === null || this.busy) return;
+    const clean = normalizePresetName(this.renameDraft);
+    if (clean.length === 0) {
+      this.error = '配方名称不能为空';
+      this.toast(this.error);
+      return;
+    }
+    this.busy = true;
+    try {
+      await presetService().rename(this.ctx(), meta.id, clean);
+      this.renamingId = '';
+      this.refresh();
+      this.toast('已重命名');
+    } catch (e) {
+      const message = e instanceof Error ? e.message : '重命名失败';
+      this.error = message;
+      this.toast(message);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async exportPreset(meta: PresetMeta): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = '';
+    try {
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [`${meta.name}.latentpreset`];
+      const documentPicker = new picker.DocumentViewPicker(this.ctx());
+      const uris = await documentPicker.save(options);
+      if (uris.length === 0) {
+        return;
+      }
+      await presetService().exportToFile(this.ctx(), meta.id, uris[0]);
+      this.menuId = '';
+      this.toast('已导出配方文件');
+    } catch (e) {
+      const message = e instanceof Error ? e.message : '导出配方失败';
+      this.error = message;
+      this.toast(message);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async removePreset(meta: PresetMeta): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      await presetService().remove(this.ctx(), meta.id);
+      this.confirmId = '';
+      this.menuId = '';
+      this.refresh();
+      this.toast('已删除配方');
+    } catch (e) {
+      const message = e instanceof Error ? e.message : '删除配方失败';
+      this.error = message;
+      this.toast(message);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async setCover(meta: PresetMeta): Promise<void> {
+    if (this.busy) return;
+    const thumb = this.captureThumb();
+    if (thumb === null) {
+      this.error = '画面还没准备好，稍后再试';
+      this.toast(this.error);
+      return;
+    }
+    this.busy = true;
+    try {
+      await presetService().setThumb(this.ctx(), meta.id, thumb);
+      this.menuId = '';
+      this.refresh();
+      this.toast('已设为封面');
+    } catch (e) {
+      const message = e instanceof Error ? e.message : '生成缩略图失败';
+      this.error = message;
+      this.toast(message);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async importPreset(): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = '';
+    try {
+      const options = new picker.DocumentSelectOptions();
+      options.maxSelectNumber = 1;
+      options.fileSuffixFilters = ['.latentpreset'];
+      const documentPicker = new picker.DocumentViewPicker(this.ctx());
+      const uris = await documentPicker.select(options);
+      if (uris.length === 0) {
+        return;
+      }
+      const meta = await presetService().importFromUri(this.ctx(), uris[0]);
+      this.refresh();
+      this.toast(`已导入「${meta.name}」`);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : '导入配方失败';
+      this.error = message;
+      this.toast(message);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 视图
+  // -------------------------------------------------------------------------
+
+  @Builder
+  header() {
+    Row() {
+      Text('配方')
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.sectionSize)
+        .fontColor(DARK.textPrimary)
+        .fontWeight(FontWeight.Medium)
+        .layoutWeight(1)
+
+      Text('存为当前配方')
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.captionSize)
+        .fontColor(DARK.accent)
+        .height(32)
+        .padding({ left: SPACE.m, right: SPACE.m })
+        .responseRegion({ x: 0, y: -6, width: '100%', height: HIT })
+        .onClick(() => {
+          this.openNaming();
+        })
+    }
+    .width('100%')
+    .height(HIT)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  namingRow() {
+    Column() {
+      Row({ space: SPACE.s }) {
+        TextInput({ text: this.nameDraft, placeholder: '配方名称' })
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.captionSize)
+          .fontColor(DARK.textPrimary)
+          .placeholderColor(DARK.textTertiary)
+          .backgroundColor(DARK.bgSurface)
+          .borderRadius(RADIUS.control)
+          .height(40)
+          .layoutWeight(1)
+          .onChange((value: string) => {
+            this.nameDraft = value;
+          })
+        Text('保存')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.captionSize)
+          .fontColor(DARK.accent)
+          .width(HIT)
+          .height(HIT)
+          .textAlign(TextAlign.Center)
+          .onClick(() => {
+            this.saveCurrent();
+          })
+        Text('取消')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.captionSize)
+          .fontColor(DARK.textSecondary)
+          .width(HIT)
+          .height(HIT)
+          .textAlign(TextAlign.Center)
+          .onClick(() => {
+            this.naming = false;
+            this.error = '';
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding({ top: SPACE.s, bottom: SPACE.s })
+  }
+
+  @Builder
+  emptyState() {
+    Column() {
+      Text('还没有配方')
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.captionSize)
+        .fontColor(DARK.textSecondary)
+        .width('100%')
+        .margin({ bottom: SPACE.xs })
+      Text('调好一张后点右上角保存，之后可以一键套用到别的照片')
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.captionSize)
+        .fontColor(DARK.textTertiary)
+        .lineHeight(TYPE.captionLine)
+        .width('100%')
+    }
+    .width('100%')
+    .padding({ top: SPACE.xl, bottom: SPACE.xl })
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  officialCard(preset: OfficialPreset) {
+    Column() {
+      Stack({ alignContent: Alignment.TopEnd }) {
+        if (this.officialThumbOf(preset.id).length > 0) {
+          Image(this.officialThumbOf(preset.id))
+            .width('100%')
+            .height(72)
+            .objectFit(ImageFit.Cover)
+            .borderRadius(RADIUS.control)
+        } else {
+          Text(preset.name.substring(0, 1))
+            .fontFamily(FONT_FAMILY)
+            .fontSize(TYPE.titleSize)
+            .fontColor(DARK.textSecondary)
+            .width('100%')
+            .height(72)
+            .textAlign(TextAlign.Center)
+            .backgroundColor(DARK.bgSurface)
+            .borderRadius(RADIUS.control)
+        }
+        // 官方角标：文字，不涉及图标 8vp 下限。
+        Text('官方')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.microSize)
+          .fontColor(DARK.accent)
+          .padding({ left: 2, right: 2, top: 0, bottom: 0 })
+          .backgroundColor(DARK.accentGhost)
+          .borderRadius(2)
+          .margin({ top: 2, right: 2 })
+      }
+      .width('100%')
+
+      Text(preset.name)
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.microSize)
+        .fontColor(DARK.textPrimary)
+        .width('100%')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .margin({ top: 2 })
+    }
+    .width(104)
+    .onClick(() => {
+      this.applyOfficial(preset);
+    })
+    .accessibilityText(`官方配方 ${preset.name}`)
+  }
+
+  @Builder
+  officialStrip() {
+    Column({ space: SPACE.xs }) {
+      Text('官方配方 · 点一下直接套用')
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.microSize)
+        .fontColor(DARK.textTertiary)
+        .width('100%')
+      Scroll() {
+        Row({ space: SPACE.s }) {
+          ForEach(this.officials, (preset: OfficialPreset) => {
+            this.officialCard(preset)
+          }, (preset: OfficialPreset) => preset.id)
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding({ bottom: SPACE.s })
+  }
+
+  @Builder
+  thumb(meta: PresetMeta) {
+    Stack({ alignContent: Alignment.Center }) {
+      if (meta.thumbPath.length > 0 && this.brokenThumb !== meta.id) {
+        Image(`file://${meta.thumbPath}`)
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Cover)
+          .backgroundColor(DARK.bgBase)
+          .onError(() => {
+            this.brokenThumb = meta.id;
+          })
+      } else {
+        Text(this.firstCharOf(meta))
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.titleSize)
+          .fontColor(DARK.textSecondary)
+          .width('100%')
+          .height('100%')
+          .textAlign(TextAlign.Center)
+          .backgroundColor(DARK.bgSurface)
+      }
+    }
+    .width('100%')
+    .height(THUMB_H)
+    .borderRadius(RADIUS.control)
+    .clip(true)
+    .border({ width: 1, color: DARK.lineSubtle })
+  }
+
+  @Builder
+  card(meta: PresetMeta) {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      // 可点区：缩略图 + 名字 + 副标题。长按与点击都在这里。
+      Column() {
+        this.thumb(meta)
+        Text(meta.name)
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.captionSize)
+          .fontColor(DARK.textPrimary)
+          .width('100%')
+          .height(32)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+        Text(this.subtitleOf(meta))
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.microSize)
+          .fontColor(DARK.textTertiary)
+          .width('100%')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .padding({ bottom: SPACE.xs })
+      .borderRadius(RADIUS.card)
+      .onClick(() => {
+        if (Date.now() - this.longPressedAt < 500) return;
+        // B2：单击只进入预览选中态，不套用、不清撤销栈。
+        this.selectedId = this.selectedId === meta.id ? '' : meta.id;
+        this.menuId = '';
+        this.renamingId = '';
+        this.confirmId = '';
+      })
+      .gesture(GestureGroup(GestureMode.Exclusive,
+        LongPressGesture().onAction(() => {
+          this.longPressedAt = Date.now();
+          this.menuId = meta.id;
+          this.renamingId = '';
+          this.confirmId = '';
+        }),
+        TapGesture({ count: 2 }).onAction(() => {
+          // 双击直接套用（仍走可撤销的 onApply）。
+          this.applyPreset(meta);
+        })))
+
+      // 「⋯」是**兄弟节点**而不是卡片的子节点：点它不会冒泡到套用。
+      Text('⋯')
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.sectionSize)
+        .fontColor(DARK.textSecondary)
+        .width(HIT)
+        .height(HIT)
+        .textAlign(TextAlign.Center)
+        .backgroundColor('#99000000')
+        .borderRadius(HIT / 2)
+        .onClick(() => {
+          this.menuId = this.menuId === meta.id ? '' : meta.id;
+          this.renamingId = '';
+          this.confirmId = '';
+        })
+    }
+    .width('100%')
+    .borderRadius(RADIUS.card)
+    .border({
+      width: this.selectedId === meta.id ? 2 : 0,
+      color: DARK.accent
+    })
+  }
+
+  private menuName(): string {
+    const meta = this.metaOf(this.menuId);
+    return meta !== null ? meta.name : '';
+  }
+
+  private confirmName(): string {
+    const meta = this.metaOf(this.confirmId);
+    return meta !== null ? meta.name : '';
+  }
+
+  @Builder
+  menuPanel() {
+    Column() {
+      Row() {
+        Text(this.menuName())
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.captionSize)
+          .fontColor(DARK.textSecondary)
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text('关闭')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.microSize)
+          .fontColor(DARK.textTertiary)
+          .height(32)
+          .padding({ left: SPACE.s, right: SPACE.s })
+          .responseRegion({ x: 0, y: -6, width: '100%', height: HIT })
+          .onClick(() => {
+            this.menuId = '';
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Row() {
+        Text('重命名')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.captionSize)
+          .fontColor(DARK.textPrimary)
+          .height(40)
+          .padding({ left: SPACE.m, right: SPACE.m })
+          .responseRegion({ x: 0, y: -2, width: '100%', height: HIT })
+          .onClick(() => {
+            const meta = this.metaOf(this.menuId);
+            if (meta !== null) {
+              this.renameDraft = meta.name;
+              this.renamingId = meta.id;
+              this.menuId = '';
+            }
+          })
+        Text('设为封面')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.captionSize)
+          .fontColor(DARK.textPrimary)
+          .height(40)
+          .padding({ left: SPACE.m, right: SPACE.m })
+          .responseRegion({ x: 0, y: -2, width: '100%', height: HIT })
+          .onClick(() => {
+            const meta = this.metaOf(this.menuId);
+            if (meta !== null) this.setCover(meta);
+          })
+        Text('导出')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.captionSize)
+          .fontColor(DARK.textPrimary)
+          .height(40)
+          .padding({ left: SPACE.m, right: SPACE.m })
+          .responseRegion({ x: 0, y: -2, width: '100%', height: HIT })
+          .onClick(() => {
+            const meta = this.metaOf(this.menuId);
+            if (meta !== null) this.exportPreset(meta);
+          })
+        Text('删除')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.captionSize)
+          .fontColor('#E06C6C')
+          .height(40)
+          .padding({ left: SPACE.m, right: SPACE.m })
+          .responseRegion({ x: 0, y: -2, width: '100%', height: HIT })
+          .onClick(() => {
+            this.confirmId = this.menuId;
+            this.menuId = '';
+          })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding({ top: SPACE.s, bottom: SPACE.s })
+    .border({ width: { top: 1, bottom: 1 }, color: { top: DARK.lineSubtle, bottom: DARK.lineSubtle } })
+  }
+
+  @Builder
+  renamePanel() {
+    Row({ space: SPACE.s }) {
+      TextInput({ text: this.renameDraft, placeholder: '配方名称' })
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.captionSize)
+        .fontColor(DARK.textPrimary)
+        .placeholderColor(DARK.textTertiary)
+        .backgroundColor(DARK.bgSurface)
+        .borderRadius(RADIUS.control)
+        .height(40)
+        .layoutWeight(1)
+        .onChange((value: string) => {
+          this.renameDraft = value;
+        })
+      Text('确定')
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.captionSize)
+        .fontColor(DARK.accent)
+        .width(HIT)
+        .height(HIT)
+        .textAlign(TextAlign.Center)
+        .onClick(() => {
+          this.commitRename();
+        })
+      Text('取消')
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.captionSize)
+        .fontColor(DARK.textSecondary)
+        .width(HIT)
+        .height(HIT)
+        .textAlign(TextAlign.Center)
+        .onClick(() => {
+          this.renamingId = '';
+          this.error = '';
+        })
+    }
+    .width('100%')
+    .padding({ top: SPACE.s, bottom: SPACE.s })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  confirmPanel() {
+    Column() {
+      Text(`删除「${this.confirmName()}」？`)
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.captionSize)
+        .fontColor(DARK.textPrimary)
+        .width('100%')
+        .margin({ bottom: SPACE.xs })
+      Row({ space: SPACE.m }) {
+        Text('删除')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.captionSize)
+          .fontColor('#E06C6C')
+          .height(40)
+          .padding({ left: SPACE.m, right: SPACE.m })
+          .responseRegion({ x: 0, y: -2, width: '100%', height: HIT })
+          .onClick(() => {
+            const meta = this.metaOf(this.confirmId);
+            if (meta !== null) this.removePreset(meta);
+          })
+        Text('取消')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.captionSize)
+          .fontColor(DARK.textSecondary)
+          .height(40)
+          .padding({ left: SPACE.m, right: SPACE.m })
+          .responseRegion({ x: 0, y: -2, width: '100%', height: HIT })
+          .onClick(() => {
+            this.confirmId = '';
+          })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding({ top: SPACE.s, bottom: SPACE.s })
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  build() {
+    Column() {
+      // 抓握条：与 MaterialDetailSheet 同一套自绘浮层语言。
+      Row()
+        .width(36)
+        .height(4)
+        .borderRadius(2)
+        .backgroundColor(DARK.lineStrong)
+        .margin({ top: SPACE.s, bottom: SPACE.s })
+
+      this.header()
+
+      if (this.naming) {
+        this.namingRow()
+      }
+
+      if (this.error.length > 0) {
+        Text(this.error)
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.microSize)
+          .fontColor('#E06C6C')
+          .width('100%')
+          .margin({ bottom: SPACE.xs })
+      }
+
+      if (this.menuId.length > 0) {
+        this.menuPanel()
+      } else if (this.renamingId.length > 0) {
+        this.renamePanel()
+      } else if (this.confirmId.length > 0) {
+        this.confirmPanel()
+      }
+
+      if (this.officials.length > 0) {
+        this.officialStrip()
+      }
+
+      if (this.items.length === 0) {
+        this.emptyState()
+      } else {
+        Text('我的配方')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.microSize)
+          .fontColor(DARK.textTertiary)
+          .width('100%')
+          .margin({ bottom: SPACE.xs })
+        Grid() {
+          ForEach(this.items, (meta: PresetMeta) => {
+            GridItem() {
+              this.card(meta)
+            }
+          }, (meta: PresetMeta) => meta.id)
+        }
+        .columnsTemplate('1fr 1fr')
+        .columnsGap(SPACE.m)
+        .rowsGap(SPACE.m)
+        .layoutWeight(1)
+        .scrollBar(BarState.Off)
+      }
+
+      if (this.selectedMeta() !== null) {
+        Row() {
+          Text(`套用「${this.selectedMeta()?.name ?? ''}」`)
+            .fontFamily(FONT_FAMILY)
+            .fontSize(TYPE.captionSize)
+            .fontColor(DARK.bgRaised)
+            .height(44)
+            .layoutWeight(1)
+            .textAlign(TextAlign.Center)
+            .backgroundColor(DARK.accent)
+            .borderRadius(RADIUS.control)
+            .onClick(() => {
+              this.applySelected();
+            })
+        }
+        .width('100%')
+        .padding({ top: SPACE.s })
+      }
+
+      Row() {
+        Text('导入配方')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.captionSize)
+          .fontColor(DARK.textSecondary)
+          .height(40)
+          .padding({ left: SPACE.m, right: SPACE.m })
+          .responseRegion({ x: 0, y: -2, width: '100%', height: HIT })
+          .onClick(() => {
+            this.importPreset();
+          })
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.Center)
+      .padding({ top: SPACE.s, bottom: SPACE.s })
+      .border({ width: { top: 1 }, color: { top: DARK.lineSubtle } })
+    }
+    .width('100%')
+    .height('72%')
+    .padding({ left: SPACE.l, right: SPACE.l })
+    .alignItems(HorizontalAlign.Center)
+    .backgroundColor(DARK.bgRaised)
+    .borderRadius({ topLeft: RADIUS.sheetTop, topRight: RADIUS.sheetTop })
+    .border({ width: 1, color: DARK.lineStrong })
+  }
+}

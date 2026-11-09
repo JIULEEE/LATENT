@@ -1,0 +1,510 @@
+/**
+ * 做什么：参数滑杆 = 刻度尺（设计文档 §8.1）。印相层的四支与前期层的四支共用。
+ * 依赖谁：theme/tokens、model/paramSpec（窄契约）、model/printParams（刻度吸附/读数格式）。
+ * 被谁用：PrintPanel、ShootPanel。
+ *
+ * 规格要点：
+ * - 细刻度每 `step` 一格（1vp 宽 #242427），主刻度每 `majorStep` 一根 8vp 高；
+ * - 当前值是琥珀竖线 + 上方读数（tabular-nums，数值与单位分开）；
+ * - 两端各有 44×44 的 −/+ 热区（WCAG 2.2 AA Dragging Movements）；
+ * - 双击刻度尺回到中性值；
+ * - 拖动中只回调 `onDraft`（不碰引擎），松手回调 `onCommit`（由 VM 防抖重印）。
+ * - 触感：值跨过 1/16 量程的档位时给一次轻触（services/haptics），**按档位而不是按帧**，
+ *   否则拖动时每帧都振 = 一直在嗡。
+ */
+import { DARK, FONT_FAMILY, FONT_TABULAR, RADIUS, SPACE, TYPE } from '../theme/tokens';
+import { promptAction } from '@kit.ArkUI';
+import { formatUi, parseUiInput, snapUi } from '../model/printParams';
+import { SliderSpec } from '../model/paramSpec';
+import { hapticTick } from '../services/haptics';
+
+/**
+ * 触感档位数：整条量程切成 16 档，跨档才振一次。
+ * 为什么是 16：8 档太粗（细滑时几十像素没反馈），32 档在 `step` 很小的参数上又回到「每帧都振」。
+ */
+const HAPTIC_STEPS = 16;
+
+/**
+ * 行模式（v0.44.4）：只画「− | 刻度尺 | + | 读数 | 归零」，共用一条垂直中线。
+ * 参数名与「!」已上移到页面自绘的标题行（圆钮在 v0.44.4 被否决并删除）。
+ */
+const ROW_H = 48;
+const KNOB_DIRTY_LINE = '#E8A317';
+const READOUT_NEUTRAL = '#A0A0A6';
+const READOUT_W = 38;
+
+interface TickMark {
+  index: number;
+  major: boolean;
+  zero: boolean;
+}
+
+@ComponentV2
+export struct PrintSlider {
+  @Require @Param spec: SliderSpec;
+  /** UI 单位下的当前值。 */
+  @Require @Param value: number;
+  /** UI 单位下的中性值（双击归零的目标）。 */
+  @Require @Param neutralUi: number;
+  /** 紧凑模式：嵌在底部操作区里时用（chip 已经写了参数名，标签行压到 16、无下边距）。 */
+  @Param compact: boolean = false;
+  /** 非空时覆盖 spec.label：情境滑杆用 chip 名（印相曝光/颗粒…）。 */
+  @Param labelOverride: string = '';
+  /** 非空时覆盖读数文本：情境滑杆要显示「相对中性的差」（+0.12 而不是 1.12）。 */
+  @Param valueText: string = '';
+  /**
+   * v0.44.4 行模式：只保留滑杆本体（刻度尺 / ± / 读数 / 归零），
+   * 参数名与「!」由页面自绘的标题行负责——v0.44.0–v0.44.3 的 46vp 圆钮已删除。
+   */
+  @Param rowMode: boolean = false;
+  /** v0.30.5：参数名右侧的「!」。false 时**不占位**（editorGuide 查不到文案就不显示，宁缺勿错）。 */
+  @Param showHelp: boolean = false;
+  /** 点「!」：由调用方查文案并开弹框，滑杆自己不知道任何说明文字。 */
+  @Event onHelp: () => void = () => {};
+  @Event onDraft: (ui: number) => void = () => {};
+  @Event onCommit: () => void = () => {};
+
+  @Local ticks: TickMark[] = [];
+  @Local trackW: number = 0;
+  /** v0.46.1 / FR-141：点读数弹出的数字输入面板（bindSheet FIT_CONTENT）。 */
+  @Local inputSheetOpen: boolean = false;
+  @Local inputText: string = '';
+  private dragFrom: number = 0;
+  /** 上一次触发触感的档位（-1 = 还没触发过；松手不重置，连拖两次不会重复响同一档）。 */
+  private lastHapticBucket: number = -1;
+
+  aboutToAppear(): void {
+    const count = Math.round((this.spec.max - this.spec.min) / this.spec.step);
+    const ticks: TickMark[] = [];
+    for (let i = 0; i <= count; i++) {
+      const ui = this.spec.min + i * this.spec.step;
+      const steps = (ui - this.spec.min) / this.spec.majorStep;
+      ticks.push({
+        index: i,
+        major: Math.abs(steps - Math.round(steps)) < 1e-6,
+        zero: Math.abs(ui - this.neutralUi) < 1e-6
+      });
+    }
+    this.ticks = ticks;
+  }
+
+  /** 0…1 的位置，用来放琥珀竖线。 */
+  private ratio(): number {
+    const span = this.spec.max - this.spec.min;
+    if (span <= 0) return 0;
+    return Math.min(1, Math.max(0, (this.value - this.spec.min) / span));
+  }
+
+  /**
+   * 值 → 触感档位：跨档才 `hapticTick()`。
+   * ★ 放在 emitDraft 里而不是三个手势回调里各写一遍：双击归零、单击跳点、拖动
+   *   都走同一个出口，漏一条就没有反馈。
+   */
+  private tickOnStep(ui: number): void {
+    const span = this.spec.max - this.spec.min;
+    if (!(span > 0)) return;
+    const bucket = Math.round(((ui - this.spec.min) / span) * HAPTIC_STEPS);
+    if (bucket === this.lastHapticBucket) return;
+    this.lastHapticBucket = bucket;
+    hapticTick();
+  }
+
+  /** `onDraft` 的唯一出口：先按档位振一下，再交给调用方。 */
+  private emitDraft(ui: number): void {
+    this.tickOnStep(ui);
+    this.onDraft(ui);
+  }
+
+  /** 圆钮/读数的「已改」判定：与中性值差 < 1e-6 视为中性（与调色页同一个阈值）。 */
+  private isDirty(): boolean {
+    return Math.abs(this.value - this.neutralUi) >= 1e-6;
+  }
+
+  private readoutText(): string {
+    return this.valueText.length > 0 ? this.valueText : formatUi(this.spec, this.value);
+  }
+
+  /**
+   * v0.46.1 / FR-141（104-v0.42-UX重构.md:79 挂账）：点读数弹数字输入面板。
+   * 输入值与拖动走同一条路：parseUiInput（clamp + 吸附 step）→ emitDraft → onCommit。
+   * v0.48.3：越界不再拒收（旧版 toast 后关面板，白输一次），改成夹到 min/max + 提示后照常提交；
+   * 非法输入保留面板不关，用户可以直接重输。
+   */
+  private openInputSheet(): void {
+    this.inputText = formatUi(this.spec, this.value);
+    this.inputSheetOpen = true;
+  }
+
+  private commitInput(): void {
+    const result = parseUiInput(this.spec, this.inputText);
+    if (!result.ok) {
+      promptAction.showToast({ message: result.message });
+      return;
+    }
+    if (result.clamped) promptAction.showToast({ message: result.message });
+    // v0.49.0 审查 S3：值没变就不发 draft / 不提交，避免无意义重建。
+    if (Math.abs(result.value - this.value) < 1e-9) {
+      this.inputSheetOpen = false;
+      return;
+    }
+    this.emitDraft(result.value);
+    this.onCommit();
+    this.inputSheetOpen = false;
+  }
+
+  /** 读数输入面板：TextInput + 取消 / 确认。 */
+  @Builder
+  inputSheet() {
+    Column({ space: 12 }) {
+      Text(`${this.labelOverride.length > 0 ? this.labelOverride : this.spec.label} · 输入数值`)
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.bodySize)
+        .fontColor(DARK.textPrimary)
+      Row({ space: 8 }) {
+        TextInput({ text: this.inputText })
+          // v0.49.0 审查 M7：min<0 的参数（M/Y 滤镜、曝光补偿）必须允许输入前导 `-`；
+          // NUMBER_DECIMAL 键盘没有负号，改成 Normal 才能输负数。
+          .type(this.spec.min < 0 ? InputType.Normal : InputType.NUMBER_DECIMAL)
+          .enterKeyType(EnterKeyType.Done)
+          .fontFamily(FONT_TABULAR)
+          .fontSize(TYPE.bodySize)
+          .fontColor(DARK.textPrimary)
+          .backgroundColor(DARK.bgRaised)
+          .borderRadius(RADIUS.control)
+          .layoutWeight(1)
+          .onChange((v: string) => {
+            this.inputText = v;
+          })
+          // v0.49.0 审查 S4：软键盘「完成」直接提交，不用先收键盘再点确认。
+          .onSubmit(() => {
+            this.commitInput();
+          })
+          .defaultFocus(true)
+        Text(this.spec.unit)
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.microSize)
+          .fontColor(DARK.textTertiary)
+      }
+      .alignItems(VerticalAlign.Center)
+      Row({ space: 8 }) {
+        Button('取消')
+          .layoutWeight(1)
+          .backgroundColor(DARK.bgRaised)
+          .fontColor(DARK.textSecondary)
+          .onClick(() => {
+            this.inputSheetOpen = false;
+          })
+        Button('确认')
+          .layoutWeight(1)
+          .backgroundColor(DARK.accent)
+          .fontColor(Color.White)
+          .onClick(() => {
+            this.commitInput();
+          })
+      }
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 16, bottom: 24 })
+  }
+
+  /** 点圆钮 = 归零：先按中性值走一次 draft（触感/回调同拖动），再提交一次。 */
+  private zero(): void {
+    if (Math.abs(this.value - this.neutralUi) < 1e-9) return;
+    this.emitDraft(this.neutralUi);
+    this.onCommit();
+  }
+
+  private paramLabel(): string {
+    return this.labelOverride.length > 0 ? this.labelOverride : this.spec.label;
+  }
+
+  /**
+   * 审核驳回修复「长按超过 800ms 无响应」：长按读数与点「归零」都走这里。
+   * 根因：旧版直接调 `zero()`，值已在中性值时第一行就 return，屏幕毫无变化。
+   * 现在无论改没改都 **触感 + toast**；已中性时文案不同，用户能确认手势被识别。
+   */
+  private zeroWithFeedback(): void {
+    if (Math.abs(this.value - this.neutralUi) < 1e-9) {
+      hapticTick();
+      promptAction.showToast({ message: `${this.paramLabel()}已是中性值` });
+      return;
+    }
+    this.zero();
+    promptAction.showToast({ message: `已归零 · ${this.paramLabel()}` });
+  }
+
+  private bump(direction: number): void {
+    const next = snapUi(this.spec, this.value + direction * this.spec.step);
+    if (Math.abs(next - this.value) < 1e-9) return;
+    this.emitDraft(next);
+    this.onCommit();
+  }
+
+  @Builder
+  stepZone(sign: number) {
+    Column() {
+      Text(sign > 0 ? '+' : '−')
+        .fontSize(TYPE.sectionSize)
+        .fontColor(DARK.textSecondary)
+    }
+    .width(34)
+    .height(34)
+    .justifyContent(FlexAlign.Center)
+    .borderRadius(4)
+    // 视觉 34，热区撑到 44×44（WCAG 2.5.5）：外挑 5vp，不影响同一行里的布局。
+    .responseRegion({ x: -5, y: -5, width: 44, height: 44 })
+    .onClick(() => {
+      this.bump(sign);
+    })
+  }
+
+  /** 行模式右端读数：固定宽度，读数与单位分开；中性灰、改动后琥珀（与圆钮描边同色）。 */
+  @Builder
+  readout() {
+    Row({ space: 2 }) {
+      Text(this.readoutText())
+        .fontFamily(FONT_TABULAR)
+        .fontFeature(FONT_TABULAR)
+        .fontSize(TYPE.captionSize)
+        .fontWeight(600)
+        .fontColor(this.isDirty() ? KNOB_DIRTY_LINE : READOUT_NEUTRAL)
+        .width(READOUT_W)
+        .height(18)
+        .textAlign(TextAlign.End)
+        .maxLines(1)
+        .responseRegion({ x: 0, y: -13, width: 44, height: 44 })
+        .gesture(
+          // v0.48.3 / FR-141：单击 → 数字输入；长按 → 归零。两个手势互斥，
+          // 单击再也不可能直接归零（旧版读数点击就是归零，误触代价太大）。
+          GestureGroup(GestureMode.Exclusive,
+            LongPressGesture({ repeat: false, duration: 600 })
+              .onAction(() => {
+                this.zeroWithFeedback();
+              }),
+            TapGesture({ count: 1 })
+              .onAction(() => {
+                this.openInputSheet();
+              })
+          )
+        )
+      if (this.valueText.length === 0) {
+        Text(this.spec.unit)
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.microSize)
+          .fontColor(DARK.textTertiary)
+      }
+    }
+    .alignItems(VerticalAlign.Center)
+  }
+
+  /** 「归零」：与读数同一基线；18vp 高，两侧各 4vp 内边距把热区做到 ≥28×18。 */
+  @Builder
+  zeroLabel() {
+    Text('归零')
+      .fontFamily(FONT_FAMILY)
+      .fontSize(TYPE.microSize)
+      .fontColor(DARK.textTertiary)
+      .height(18)
+      .padding({ left: 4, right: 4 })
+      .responseRegion({ x: 0, y: -13, width: 44, height: 44 })
+      .onClick(() => {
+        this.zeroWithFeedback();
+      })
+  }
+
+  @Builder
+  ruler() {
+    Stack({ alignContent: Alignment.Start }) {
+      Row() {
+        ForEach(this.ticks, (tick: TickMark) => {
+          Column()
+            .width(tick.zero ? 1.5 : 1)
+            .height(tick.zero ? 7 : (tick.major ? 7 : 2))
+            .backgroundColor(tick.zero ? DARK.textSecondary : (tick.major ? DARK.lineStrong : DARK.lineSubtle))
+        }, (tick: TickMark) => `${tick.index}`)
+      }
+      .width('100%')
+      .height(8)
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+
+      // 当前值：琥珀竖线 + 抓握点。
+      Stack({ alignContent: Alignment.Top }) {
+        Column()
+          .width(1.5)
+          .height(24)
+          .backgroundColor(DARK.accent)
+        Column()
+          .width(13)
+          .height(13)
+          .borderRadius(8)
+          .backgroundColor(DARK.bgRaised)
+          .border({ width: 1.5, color: DARK.accent })
+          .margin({ top: 8 })
+      }
+      .width(15)
+      .height(30)
+      .offset({ x: this.ratio() * this.trackW - 8 })
+    }
+    .width('100%')
+    .height(30)
+    .onAreaChange((_old: Area, now: Area) => {
+      const width = Number(now.width);
+      if (Number.isFinite(width) && width > 0) this.trackW = width;
+    })
+    .gesture(
+      GestureGroup(GestureMode.Parallel,
+        PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 1 })
+          .onActionStart(() => {
+            this.dragFrom = this.value;
+          })
+          .onActionUpdate((event: GestureEvent) => {
+            if (this.trackW <= 0) return;
+            const span = this.spec.max - this.spec.min;
+            this.emitDraft(snapUi(this.spec, this.dragFrom + (event.offsetX / this.trackW) * span));
+          })
+          .onActionEnd(() => {
+            this.onCommit();
+          })
+          .onActionCancel(() => {
+            this.onCommit();
+          }),
+        GestureGroup(GestureMode.Exclusive,
+          TapGesture({ count: 2 })
+            .onAction(() => {
+              this.emitDraft(this.neutralUi);
+              this.onCommit();
+            }),
+          TapGesture({ count: 1 })
+            .onAction((event: GestureEvent) => {
+              if (this.trackW <= 0 || event.fingerList.length === 0) return;
+              const span = this.spec.max - this.spec.min;
+              const x = event.fingerList[0].localX;
+              this.emitDraft(snapUi(this.spec, this.spec.min + (x / this.trackW) * span));
+              this.onCommit();
+            })
+        )
+      )
+    )
+  }
+
+  /**
+   * 「!」：行模式 18vp 圆 + 24×24 热区（v0.44.3 统一规格），标签行仍是 15vp（行高只有 16/20vp）。
+   * ★ 为什么不直接做成 28vp 的盒子：标签行只有 16/20vp 高，撑大盒子会把滑杆往下推。
+   */
+  @Builder
+  helpBadge(big: boolean) {
+    Column() {
+      Text('!')
+        .fontFamily(FONT_FAMILY)
+        // 审核第 1 条：有语义的图标 ≥12vp（原 10vp）。圆不放大——标签行只有 16/20vp 高。
+        .fontSize(12)
+        .fontColor(DARK.textTertiary)
+    }
+    .width(big ? 18 : 15)
+    .height(big ? 18 : 15)
+    .borderRadius(big ? 9 : 8)
+    .backgroundColor('#16FFFFFF')
+    .justifyContent(FlexAlign.Center)
+    .responseRegion(big ? { x: -3, y: -3, width: 24, height: 24 } : { x: -7, y: -7, width: 29, height: 29 })
+    .accessibilityText('参数说明')
+    .onClick(() => {
+      this.onHelp();
+    })
+  }
+
+  build() {
+    if (this.rowMode) {
+      // v0.44.4：一行装完——− | 刻度尺 | + | 读数 | 归零。
+      // 参数名与「!」不在这里：页面标题行（paramTitle）在滑杆行上方单独一行。
+      Row({ space: SPACE.s }) {
+        this.stepZone(-1)
+        Column() {
+          this.ruler()
+        }
+        .layoutWeight(1)
+        this.stepZone(1)
+        this.readout()
+        this.zeroLabel()
+      }
+      .width('100%')
+      .height(ROW_H)
+      .alignItems(VerticalAlign.Center)
+      .bindSheet(this.inputSheetOpen, this.inputSheet(), {
+        height: SheetSize.FIT_CONTENT,
+        showClose: false,
+        backgroundColor: DARK.bgSurface
+      })
+    } else {
+      Column() {
+        Row() {
+          // 「!」紧跟参数名（用户：名字的右边），不是贴到行尾的读数旁边。
+          Row({ space: 5 }) {
+            Text(this.labelOverride.length > 0 ? this.labelOverride : this.spec.label)
+              .fontFamily(FONT_FAMILY)
+              .fontSize(TYPE.captionSize)
+              .fontColor(DARK.textSecondary)
+            if (this.showHelp) {
+              this.helpBadge(false)
+            }
+          }
+          .layoutWeight(1)
+          .alignItems(VerticalAlign.Center)
+          // 曝光是倍率不是 EV：给一行灰字说明 1.00 是“相对中性”（设计文档 §4）。
+          if (this.spec.key === 'print_exposure') {
+            Text('相对中性')
+              .fontSize(TYPE.microSize)
+              .fontColor(DARK.textTertiary)
+              .margin({ right: SPACE.s })
+          }
+          Text(this.valueText.length > 0 ? this.valueText : formatUi(this.spec, this.value))
+            .fontFamily(FONT_FAMILY)
+            .fontFeature(FONT_TABULAR)
+            .fontSize(TYPE.readoutSize)
+            .fontColor(DARK.textPrimary)
+            // v0.48.3 / FR-141：非行模式的读数同样可点（弹输入）与长按（归零），
+            // 热区外扩到 44×44，与行模式一致。
+            .responseRegion({ x: -8, y: -12, width: 60, height: 44 })
+            .gesture(
+              GestureGroup(GestureMode.Exclusive,
+                LongPressGesture({ repeat: false, duration: 600 })
+                  .onAction(() => {
+                    this.zeroWithFeedback();
+                  }),
+                TapGesture({ count: 1 })
+                  .onAction(() => {
+                    this.openInputSheet();
+                  })
+              )
+            )
+          Text(this.spec.unit)
+            .fontFamily(FONT_FAMILY)
+            .fontSize(TYPE.microSize)
+            .fontColor(DARK.textTertiary)
+        }
+        .width('100%')
+        .height(this.compact ? 16 : 20)
+        .alignItems(VerticalAlign.Bottom)
+
+        Row() {
+          this.stepZone(-1)
+          Column() {
+            this.ruler()
+          }
+          .layoutWeight(1)
+          this.stepZone(1)
+        }
+        .width('100%')
+        .height(44)
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .margin({ bottom: this.compact ? 0 : 10 })
+      .bindSheet(this.inputSheetOpen, this.inputSheet(), {
+        height: SheetSize.FIT_CONTENT,
+        showClose: false,
+        backgroundColor: DARK.bgSurface
+      })
+    }
+  }
+}
