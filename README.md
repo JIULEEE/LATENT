@@ -1,5 +1,7 @@
 # LATENT · 潜影
 
+**中文** · [English](README.en.md)
+
 **SpektraLab 的 HarmonyOS NEXT 版本** —— 一台装在口袋里的胶片暗房。
 
 LATENT（中文名「潜影」）是一款基于 ArkTS / ArkUI 的鸿蒙原生影像应用，把开源项目

@@ -9,6 +9,7 @@
 !/.gitignore
 !/LICENSE
 !/README.md
+!/README.en.md
 !/docs/
 !/app/
 !/engine-ohos/
