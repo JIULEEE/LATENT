@@ -11,20 +11,6 @@ HarmonyOS 上：导入一张 RAW，选好胶片与相纸，几十秒内得到一
 - 目标平台：HarmonyOS NEXT（HarmonyOS 6.1.1 / API 24）
 - 开源协议：**GPL-3.0**
 
-> 本项目是社区移植，不是上游官方版本。渲染引擎来自
-> [andreavolpato/spektrafilm](https://github.com/andreavolpato/spektrafilm)，
-> 应用形态与参数体系沿用 [SpektraLab](https://github.com/JamesQiu2005/SpektraLab)。
-
-## 我们基于什么做的
-
-| 项目 | 地址 | 在 LATENT 里的角色 |
-|---|---|---|
-| **SpektraLab** | <https://github.com/JamesQiu2005/SpektraLab> | 上游桌面端应用：胶片/相纸 profile、参数体系与交互形态的来源 |
-| **SpektraLab_library** | <https://github.com/JamesQiu2005/SpektraLab_library> | 上游共享库：色彩、profile 与打印链路的参考实现 |
-| **spektrafilm** | <https://github.com/andreavolpato/spektrafilm> | 渲染引擎（Vulkan）：胶片模拟、颗粒、光晕、耦合的物理模型 |
-| **SpektraLab for Android** | <https://github.com/SAINTTaiYi/SpektraLab-Android> | 姊妹移植工程：Android 侧的同源实现，可对照参考 |
-| **LibRaw** | <https://github.com/LibRaw/LibRaw> | RAW 解码（LGPL-2.1，原样引入第三方目录） |
-
 ## 功能特性
 
 ### 导入与解码
@@ -154,6 +140,20 @@ python engine-ohos/scripts/check-ui-compliance.py                  # UI 合规�
 - 仅声明两个安装即授予的普通权限：
   `ohos.permission.DETECT_GESTURE`（自动握持）、`ohos.permission.VIBRATE`（触感）
 - 不收集、不上报任何个人数据；编辑、批印与导出全部在设备本地完成
+
+## 项目来源与相关仓库
+
+> 本项目是社区移植，不是上游官方版本。渲染引擎来自
+> [andreavolpato/spektrafilm](https://github.com/andreavolpato/spektrafilm)，
+> 应用形态与参数体系沿用 [SpektraLab](https://github.com/JamesQiu2005/SpektraLab)。
+
+| 项目 | 地址 | 在 LATENT 里的角色 |
+|---|---|---|
+| **SpektraLab** | <https://github.com/JamesQiu2005/SpektraLab> | 上游桌面端应用：胶片/相纸 profile、参数体系与交互形态的来源 |
+| **SpektraLab_library** | <https://github.com/JamesQiu2005/SpektraLab_library> | 上游共享库：色彩、profile 与打印链路的参考实现 |
+| **spektrafilm** | <https://github.com/andreavolpato/spektrafilm> | 渲染引擎（Vulkan）：胶片模拟、颗粒、光晕、耦合的物理模型 |
+| **SpektraLab for Android** | <https://github.com/SAINTTaiYi/SpektraLab-Android> | 姊妹移植工程：Android 侧的同源实现，可对照参考 |
+| **LibRaw** | <https://github.com/LibRaw/LibRaw> | RAW 解码（LGPL-2.1，原样引入第三方目录） |
 
 ## 许可证
 
