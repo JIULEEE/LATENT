@@ -370,6 +370,41 @@ NATIVE_ONLY = {
         "path": "io.local_adjust_ev", "type": "float", "layer": "shoot",
         "default": 0.0, "live": False, "range": [-8.0, 8.0],
     },
+    # A2 keystone (155-透视与多帧方案.md): four corners normalised to the
+    # corrected output frame, identity = tl(0,0) tr(1,0) br(1,1) bl(0,1).
+    # Native-only and SHOOT: the warp re-develops the negative.
+    "geometry_keystone_tl_x": {
+        "path": "io.geometry.keystone_tl_x", "type": "float", "layer": "shoot",
+        "default": 0.0, "live": False, "range": [-0.5, 1.5],
+    },
+    "geometry_keystone_tl_y": {
+        "path": "io.geometry.keystone_tl_y", "type": "float", "layer": "shoot",
+        "default": 0.0, "live": False, "range": [-0.5, 1.5],
+    },
+    "geometry_keystone_tr_x": {
+        "path": "io.geometry.keystone_tr_x", "type": "float", "layer": "shoot",
+        "default": 1.0, "live": False, "range": [-0.5, 1.5],
+    },
+    "geometry_keystone_tr_y": {
+        "path": "io.geometry.keystone_tr_y", "type": "float", "layer": "shoot",
+        "default": 0.0, "live": False, "range": [-0.5, 1.5],
+    },
+    "geometry_keystone_br_x": {
+        "path": "io.geometry.keystone_br_x", "type": "float", "layer": "shoot",
+        "default": 1.0, "live": False, "range": [-0.5, 1.5],
+    },
+    "geometry_keystone_br_y": {
+        "path": "io.geometry.keystone_br_y", "type": "float", "layer": "shoot",
+        "default": 1.0, "live": False, "range": [-0.5, 1.5],
+    },
+    "geometry_keystone_bl_x": {
+        "path": "io.geometry.keystone_bl_x", "type": "float", "layer": "shoot",
+        "default": 0.0, "live": False, "range": [-0.5, 1.5],
+    },
+    "geometry_keystone_bl_y": {
+        "path": "io.geometry.keystone_bl_y", "type": "float", "layer": "shoot",
+        "default": 1.0, "live": False, "range": [-0.5, 1.5],
+    },
 }
 
 

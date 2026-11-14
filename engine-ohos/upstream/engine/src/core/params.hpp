@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "json.hpp"
+#include "keystone.hpp"
 #include "profile.hpp"
 
 namespace spk {
@@ -355,10 +356,10 @@ struct EnlargerParams {
 };
 
 struct ScannerParams {
-    /// **Pixels**, and it stays that way here: `scanner_lens_blur` is on the
-    /// wire (range 0…20, print layer), so its unit is the contract's to
-    /// change, not this file's. The app never sends it, so nothing in the
-    /// product moves either way. See the note on the pixel-unit item.
+    /// **Pixels at a 1600 px long edge** (the live tier's default), scaled to
+    /// the render's long edge by `scanner_blur_sigma_px` (scanner_blur.hpp)
+    /// since v0.55.0 -- it was raw pixels at every tier, so the export was
+    /// sharper than the canvas. Range 0…20 on the wire, print layer.
     double lens_blur = 0.0;
     bool white_correction = false, black_correction = false;
     double white_level = 0.98, black_level = 0.01;
@@ -374,10 +375,14 @@ struct GeometryParams {
     double rotation_deg = 0.0;
     int quarter_turns = 0;
     bool flip_h = false, flip_v = false;
+    /// Four-corner keystone, normalised to the output frame (see
+    /// `core/keystone.hpp`). Identity is the four default corners.
+    KeystoneQuad keystone;
 
     bool is_identity() const {
         return crop_x == 0.0 && crop_y == 0.0 && crop_w == 1.0 && crop_h == 1.0 &&
-               rotation_deg == 0.0 && (quarter_turns % 4) == 0 && !flip_h && !flip_v;
+               rotation_deg == 0.0 && (quarter_turns % 4) == 0 && !flip_h && !flip_v &&
+               keystone.is_identity();
     }
 };
 
@@ -458,6 +463,13 @@ struct IOParams {
     double local_mask_length = 0.5;     ///< linear transition width / radial radius
     double local_mask_feather = 0.3;    ///< radial softness as a fraction of the radius
     double local_adjust_ev = 0.0;       ///< local exposure, EV
+    /// Masked colour, same mask and same weight as the exposure gain, applied on
+    /// the same linear plane: `temp` swings red against blue (±1 = ±0.2 stop),
+    /// `sat` moves distance from luma (−1 = mono, +1 = twice as far). Both are
+    /// exactly the identity at 0, so a request that never names them renders
+    /// bit-identically to the exposure-only kernel.
+    double local_adjust_temp = 0.0;
+    double local_adjust_sat = 0.0;
     /// The long edge of the `live` tier, i.e. the size every interactive edit
     /// renders at — the app's **preview resolution**, and a user setting.
     /// `engine.cpp` resolves the `live` row of its tier table from here, so

@@ -35,7 +35,12 @@ console.log('\n1. 前期层（SHOOT，17 键）');
 ok('shootJson 的键全部存在且都是 SHOOT 层', () => {
   const ks = keysOf(S.shootJson(S.NEUTRAL_SHOOT));
   assert.deepEqual(ks.filter((k) => !FIELDS.has(k)), [], '引擎里没有');
-  assert.deepEqual(ks.filter((k) => FIELDS.get(k).layer !== 'SHOOT'), [], '不是 SHOOT 层');
+  // v0.54.0 审计 A3：extended_dynamic_range 是 PRINT 层布尔，按 shootParams 的既有约定随前期 delta 下发；
+  // 全量同步也必须带上它，否则重建 / 批量 / 配方预览一律按「关」渲。它是唯一允许的 PRINT 乘客。
+  assert.deepEqual(ks.filter((k) => FIELDS.get(k).layer !== 'SHOOT' && k !== 'extended_dynamic_range'), [], '不是 SHOOT 层');
+  assert.ok(ks.includes('extended_dynamic_range'), 'shootJson 必须带 EDR');
+  assert.ok(ks.includes('camera_filter'), 'shootJson 必须带 camera_filter（无滤镜发空串）');
+  assert.equal(JSON.parse(S.shootJson(S.NEUTRAL_SHOOT)).camera_filter, '', '无滤镜 = 空串');
 });
 ok('shootDelta(中性,中性) === "{}"', () => assert.equal(S.shootDelta(S.NEUTRAL_SHOOT, S.NEUTRAL_SHOOT), '{}'));
 ok('每个滑杆键单独改一次，delta 只含该键且合法 JSON', () => {

@@ -1,4 +1,4 @@
-import type { SliderSpec } from './paramSpec.ts';
+import type { SliderSpec } from './paramSpec';
 
 /**
  * 做什么：调色层（第六个页签）的参数模型——6 支滑杆、LGG 九支、四通道曲线、
@@ -406,6 +406,19 @@ export function lggGroupOfLabel(label: string): LggGroup | '' {
   return '';
 }
 
+/**
+ * 调色页二级 chip 下标 → LGG 组（「分项重置」重置的是当前 chip 所在的那一组 R/G/B）。
+ * 二级 chip 就是 `LGG_SPECS` 的顺序（Lift R/G/B、Gamma R/G/B、Gain R/G/B），直接读表，
+ * 不靠「每组 3 个」的算术；越界 / 非有限数夹到首尾。
+ */
+export function lggGroupOfKnob(index: number): LggGroup {
+  const n = LGG_SPECS.length;
+  let i = Number.isFinite(index) ? Math.floor(index) : 0;
+  if (i < 0) i = 0;
+  if (i > n - 1) i = n - 1;
+  return LGG_SPECS[i].group;
+}
+
 /** 键 → 组。 */
 export function lggGroupOf(key: LggKey): LggGroup {
   if (key === 'liftR' || key === 'liftG' || key === 'liftB') return 'lift';
@@ -676,8 +689,9 @@ export function formatLggUi(key: LggKey, native: number): string {
 //   native `read_curves()` 不再强制 y0=0 / y4=1，但同样做单调修正。
 // ★ 向后兼容：老 `recipe.json` 的通道是 5 个纯 y（`[0, .25, .5, .75, 1]`）——
 //   `clampCurve()` 见到长度 5 就按 `CURVE_X` 补齐 x，读回仍是同一条曲线。
-// ★ native ABI 不变：`curveToArray()` 仍输出 20 个数（每通道固定 x=0/.25/.5/.75/1
-//   上的 y）。x 可变的曲线在 ArkTS 侧按这 5 个 x 重新采样后再下发，见函数注释。
+// ★ native ABI（v0.55.0）：`curveToArray()` 输出 40 个数——每通道 5 个控制点的 (x, y) 交错，
+//   x 原样下发，native 用与 `evalCurve()` 相同的公式求值。v0.39–v0.54 是 20 个数
+//   （固定 x 上重采样的 y），横向拖过的点两侧会偏，见函数注释；native 仍收旧的 20 个数。
 // ★ 顺序即 ABI：`curveToArray()` 是 rgb → r → g → b，与 native `read_curves()` 同序。
 
 /** 每通道的控制点数。 */
@@ -940,27 +954,33 @@ export function isMonotoneCurve(points: number[]): boolean {
   return true;
 }
 
+/** `curveToArray()` 的长度：4 通道 × 5 点 × (x, y)。native `read_curves()` 见到 ≥ 40 才按带 x 读。 */
+export const CURVE_ARRAY_LENGTH = CURVE_CHANNELS.length * CURVE_VALUES;
+
 /**
- * 唯一的 native 桥：长度 20 = rgb(5) + r(5) + g(5) + b(5)。
- * ★ x 可变的曲线在这里按 native 固定的 5 个 x（0/.25/.5/.75/1）**重新采样**：
- *   native 的 `curve_at()` 只认等距 5 点，改 x 网格要动 upstream 的 LUT，不在本轮范围。
- *   重采样后形状误差只来自「折线在 5 个采样点之间再折一次」，视觉上不可分辨；
- *   这也是不改 NAPI 参数格式的最小可行方案（20 个数，顺序不变）。
+ * 唯一的 native 桥：长度 40 = rgb / r / g / b 各 5 个控制点的 `[x0,y0,…,x4,y4]`。
+ * ★ v0.55.0：控制点**原样**下发（只过 `clampCurve()` 的夹取 / 量化），native 的 `curve_at_xy()`
+ *   与 `evalCurve()` 是同一条分段线性公式——界面上 `CurveEditor` 画的折线（`sampleCurve()` →
+ *   `evalCurve()`）就是 LUT 里的那条。
+ *   原先是「在 x = 0/.25/.5/.75/1 上重采样成 20 个 y」：native 只在这 5 点之间连直线，
+ *   横向拖过的点两侧会偏，实测最大 0.17（满幅 1.0），不是先前注释说的「不可分辨」。
+ * ★ 没横向拖过的曲线（含老配方的 5 个纯 y）：x 就是等距网格，native 走原来的等距公式，
+ *   输出与改前逐字节相同。
  * ★ 中性也照发不信（与 `gradeToArray` 同一条约定）：native 逐项判中性后短路。
  */
 export function curveToArray(params: CurvesParams): number[] {
   const out: number[] = [];
   for (let c = 0; c < CURVE_CHANNELS.length; c++) {
     const pts = clampCurve(curveOf(params, CURVE_CHANNELS[c]));
-    const ys: number[] = [];
-    for (let i = 0; i < CURVE_POINTS; i++) ys.push(evalCurve(pts, CURVE_X[i]));
-    const fixed = clampCurve(ys);
-    for (let i = 0; i < CURVE_POINTS; i++) out.push(pointY(fixed, i));
+    for (let i = 0; i < CURVE_POINTS; i++) {
+      out.push(pointX(pts, i));
+      out.push(pointY(pts, i));
+    }
   }
   return out;
 }
 
-/** 长度 20 的全中性数组（旧调用方不传 curves 时的等价物）。 */
+/** 长度 40 的全中性数组（旧调用方不传 curves 时的等价物）。 */
 export function neutralCurvesArray(): number[] {
   return curveToArray(neutralCurves());
 }

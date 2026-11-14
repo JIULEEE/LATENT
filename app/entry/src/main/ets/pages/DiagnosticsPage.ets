@@ -28,12 +28,13 @@ import {
 } from '@kit.UIDesignKit';
 import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar } from '../components/GlassTopBar';
 import {
-  closeSession, encodeJpeg444Native, engineCapabilities, engineStatus, initEngine, measureSceneLatitude, memoryReport,
-  openSession, renderDigitalIntermediate, renderSession, regradeSession, solveSession
+  closeSession, encodeJpeg444Native, engineCapabilities, engineStatusAsync, initEngine, measureSceneLatitude,
+  memoryReportAsync, openSession, renderDigitalIntermediate, renderSession, regradeSession, solveSession
 } from '../services/engineService';
-import { ensureResources } from '../services/resourceService';
+import { ensureResourcesAsync } from '../services/resourceService';
 import {
-  discardStaged, disposePrepared, prepareImage, prepareRaw, prepareTiff, PreparedImage, SAMPLE_RAWFILE,
+  discardStaged, disposePrepared, prepareImage, prepareImageAsync, prepareRaw, prepareTiff, PreparedImage,
+  SAMPLE_RAWFILE,
   scalePrepared, stageTiff
 } from '../services/imageService';
 import { extensionOf, isLibRawName } from '../model/rawGuard';
@@ -44,9 +45,66 @@ import { RenderParams } from '../model/types';
 import { InitReport, MemoryReport } from '../model/types';
 import { DARK, FONT_FAMILY, METRICS, RADIUS, SPACE, TYPE } from '../theme/tokens';
 import { pageCurve } from '../components/motion';
+import { probeSection } from '../model/probeText';
+import { regradeCacheTag } from '../model/renderLifecycle';
+import { ownRefresh, spvCountNote, statusNote, withTimeout } from '../model/asyncGuard';
+
+/**
+ * 「标签 + 值」一行。为什么不用带参数的 @Builder：ArkUI V2 下 `@Builder readout(label, value)`
+ * 只在首次 build 时取一次实参，之后 `@Local` 变了也不会重建——v0.55.0 诊断页环境块永远
+ * 「读取中…」就是这条（异步 refresh 落值晚于首帧）。子组件的 `@Param` 才会跟着父状态刷新。
+ */
+@ComponentV2
+struct DiagRow {
+  @Param label: string = '';
+  @Param value: string = '';
+  @Param warn: boolean = false;
+
+  build() {
+    Row() {
+      Text(this.label)
+        .fontSize(TYPE.microSize)
+        .fontColor(DARK.textTertiary)
+        .width(96)
+      Text(this.value)
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.microSize)
+        .fontColor(this.warn ? DARK.warnText : DARK.textPrimary)
+        .layoutWeight(1)
+        .maxLines(4)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
+    .padding({ top: 6, bottom: 6 })
+  }
+}
+
+/** 失败/缺失时的一行原因（红字），绝不空白；同样必须走子组件才会随状态刷新。 */
+@ComponentV2
+struct DiagReason {
+  @Param text: string = '';
+
+  build() {
+    Text(this.text)
+      .fontFamily(FONT_FAMILY)
+      .fontSize(TYPE.microSize)
+      .fontColor(DARK.warnText)
+      .width('100%')
+      .padding({ top: 6, bottom: 6 })
+  }
+}
 
 /** 诊断渲染统一缩到 800 长边：够看过程、又不会因为 24MP 把诊断本身跑挂。 */
 const DIAG_LONG_EDGE = 800;
+/**
+ * v0.55.0 诊断页「永远读取中」防御：每一步异步都配一次性超时。
+ * 正常路径 10ms 内全部 settle（真机实测），这些值只兜「某一步不返回」。
+ */
+const DIAG_STATUS_TIMEOUT_MS = 3000;
+const DIAG_MEM_TIMEOUT_MS = 3000;
+const DIAG_SPV_TIMEOUT_MS = 8000;
+const DIAG_LIST_TIMEOUT_MS = 3000;
 const TAG = 'diag';
 /** 色域外的兜底：设置页没写过 AppStorage 时按 sRGB 读，与 EditorVM 一致。 */
 const DEFAULT_INPUT_SPACE = 'sRGB';
@@ -102,6 +160,17 @@ struct DiagnosticsPage {
   @Local capsText: string = '';
   /** spv 计数失败时的原文，直接显示到环境块，不静默变 0。 */
   @Local spvError: string = '';
+  /**
+   * v0.55.0 leftover / 项 4：沙箱 spk/vulkan 下的 .spv 个数。-1 = 还没数完（异步，`countSpvAsync`）。
+   * 环境块在 -1 时显示「读取中…」，不闪 0、不抛。
+   */
+  @Local spvTotal: number = -1;
+  /** 引擎状态 / 内存正在 TaskPool 里查（刷新期间的占位，不清空上一次的值）。 */
+  @Local refreshing: boolean = false;
+  /** memoryReport 这条异步失败/超时的原因（正常路径为空），失败时显示「读取失败：…」。 */
+  @Local memFail: string = '';
+  /** 刷新代次：后发起的刷新先回来时，先发起那次的结果直接丢弃。 */
+  private refreshSeq: number = 0;
 
   /** 四块共用的「为什么空」一行；非空时用告警色画出来。 */
   @Local emptyReason: string = '未选择图片：点上方「选择图片」，或「选择文件」挑任意格式（含不支持的，用来复现失败）。';
@@ -140,48 +209,98 @@ struct DiagnosticsPage {
     return menu;
   }
 
-  /** 引擎没初始化过时 `engineStatus()` 会返回 ok:false —— 那不是错误，照实显示。 */
-  private refresh(): void {
+  /**
+   * 引擎没初始化过时 `engineStatus` 会返回 ok:false —— 那不是错误，照实显示。
+   *
+   * v0.55.0 leftover / 项 4：`engineStatus` / `memoryReport` 在 native 里都要拿 `g_mu`，后台预热或
+   * 预览渲染持锁时 UI 线程同步调会把页面冻到那一帧渲完；`.spv` 计数原来走同步 `ensureResources`
+   * （戳不对时会在 UI 线程同步解包 135 个文件 + fsync）。三样都改成异步：
+   * - 刷新期间 `refreshing=true`，界面保留上一次的值并标「读取中…」，不清空、不闪 0；
+   * - 后发起的刷新先回来时，先发起那次的结果作废（`refreshSeq`）；
+   * - 任何一步抛错只写对应字段的原因，不往上抛（调用方都不 await，返回值只给需要等的人用）。
+   */
+  private async refresh(): Promise<void> {
     this.copied = '';
-    try {
-      // 注意：init 跑在 taskpool worker 里，UI 线程这份 native 实例的 g_init_json
-      // 可能是「engineInit has not run」。拿到 worker 的回包（initReport）后以它为准。
-      this.status = this.initReport !== null ? this.initReport : engineStatus();
-    } catch (error) {
-      if (this.initReport === null) this.status = null;
-      this.failed = error instanceof Error ? error.message : 'engineStatus 失败';
-    }
+    const seq = ++this.refreshSeq;
+    this.refreshing = true;
+    // 环境块先按已有的 caps 填一次（spv 用上次的数 / 「读取中…」），不等任何异步。
+    this.fillEnv();
+    const statusTask: Promise<InitReport | null> = this.initReport !== null
+      ? Promise.resolve<InitReport | null>(this.initReport)
+      : withTimeout<InitReport>(engineStatusAsync(), DIAG_STATUS_TIMEOUT_MS, 'engineStatus 超时');
     // v0.47.5：渲染后已经抓过内存快照就不要覆盖——关会话后引擎池已归还，这里必然是 0。
-    if (!this.memCaptured) {
+    let memFail: string = '';
+    const memTask: Promise<MemoryReport | null> = this.memCaptured
+      ? Promise.resolve<MemoryReport | null>(this.mem)
+      : withTimeout<MemoryReport>(memoryReportAsync(), DIAG_MEM_TIMEOUT_MS, 'memoryReport 超时')
+        .catch((error: Error): MemoryReport | null => {
+          memFail = error instanceof Error ? error.message : `${error}`;
+          return null;
+        });
+    const spvTask: Promise<void> = this.countSpvAsync(seq);
+    try {
       try {
-        this.mem = memoryReport();
+        // 注意：init 跑在 taskpool worker 里，UI 线程这份 native 实例的 g_init_json
+        // 可能是「engineInit has not run」。拿到 worker 的回包（initReport）后以它为准。
+        const status = await statusTask;
+        if (ownRefresh(seq, this.refreshSeq)) {
+          // 等待期间 runPipeline 可能已经拿到 worker 的 init 回包：以它为准，不拿旧查询盖掉。
+          this.status = this.initReport !== null ? this.initReport : status;
+          this.failed = '';
+        }
       } catch (error) {
-        this.mem = null;
+        if (ownRefresh(seq, this.refreshSeq)) {
+          if (this.initReport === null) this.status = null;
+          this.failed = error instanceof Error ? error.message : 'engineStatus 失败';
+        }
+      }
+      const mem = await memTask;
+      if (ownRefresh(seq, this.refreshSeq) && !this.memCaptured) {
+        this.memFail = memFail;
+        this.mem = mem;
+      }
+      await spvTask;
+    } catch (error) {
+      if (ownRefresh(seq, this.refreshSeq)) {
+        this.failed = error instanceof Error ? error.message : `${error}`;
+      }
+    } finally {
+      // 任何退出路径都复位；且只由最新一次复位——被超车的那次不得清掉新一次的加载态。
+      if (ownRefresh(seq, this.refreshSeq)) {
+        this.refreshing = false;
+        this.fillEnv();
       }
     }
-    this.fillEnv();
   }
 
   // -------------------------------------------------------------------------
   // 环境块：全部从 `engineStatus().capabilities` 与沙箱资源目录取
   // -------------------------------------------------------------------------
 
-  /** 资源目录里的 .spv 个数（环境块的「spv 数量」）；失败把原因写进 spvError。 */
-  private spvCount(): number {
-    this.spvError = '';
+  /**
+   * 资源目录里的 .spv 个数（环境块的「spv 数量」），写进 `spvTotal`；失败把原因写进 spvError。
+   * v0.55.0 leftover / 项 4：原来是同步 `ensureResources` + `listFileSync`，在 UI 线程上；
+   * 现在走异步解包（单飞，戳相同时立即返回）+ 异步 `listFile`。过期的那次（`seq` 不是最新）不写字段。
+   */
+  private async countSpvAsync(seq: number): Promise<void> {
     try {
       const context = getContext(this) as common.UIAbilityContext;
-      // ensureResources 返回的就是 `<filesDir>/spk`，别再拼一层 spk。
-      const dir = `${ensureResources(context).dir}/vulkan`;
-      const names = fs.listFileSync(dir);
+      // ensureResourcesAsync 返回的就是 `<filesDir>/spk`，别再拼一层 spk。
+      // 两道超时：资源解包（首装可能几百 ms）与 listFile；任一步不返回都按失败收口。
+      const report = await withTimeout(ensureResourcesAsync(context), DIAG_SPV_TIMEOUT_MS, '资源解包超时');
+      const dir = `${report.dir}/vulkan`;
+      const names: string[] = await withTimeout<string[]>(fs.listFile(dir), DIAG_LIST_TIMEOUT_MS, 'listFile 超时');
       let n = 0;
       for (const name of names) {
         if (name.endsWith('.spv')) n += 1;
       }
-      return n;
+      if (!ownRefresh(seq, this.refreshSeq)) return;
+      this.spvError = '';
+      this.spvTotal = n;
     } catch (error) {
+      if (!ownRefresh(seq, this.refreshSeq)) return;
       this.spvError = error instanceof Error ? error.message : `${error}`;
-      return 0;
+      this.spvTotal = 0;
     }
   }
 
@@ -228,14 +347,21 @@ struct DiagnosticsPage {
         text = '';
       }
     }
-    const spv = this.spvCount();
-    const spvNote = this.spvError.length > 0
-      ? `读取失败：${this.spvError}`
-      : `${spv} 个（沙箱 spk/vulkan 下的 *.spv）`;
+    // v0.55.0 leftover / 项 4：只读 `countSpvAsync` 已数好的值，不在这里做 I/O。
+    const spvLine = spvCountNote(this.spvError, this.spvTotal);
+    if (text.length === 0 && this.refreshing) {
+      // 刷新中、caps 还没回来：占位，不先闪「未提供 / 未初始化」再跳成真值。
+      this.envGpu = '读取中…';
+      this.envDriver = '读取中…';
+      this.envSpv = spvLine;
+      this.envVersion = '读取中…';
+      this.envReason = '';
+      return;
+    }
     if (text.length === 0) {
       this.envGpu = '未提供';
       this.envDriver = '未提供（caps 没取到：引擎未初始化或 init 失败）';
-      this.envSpv = spvNote;
+      this.envSpv = spvLine;
       this.envVersion = '未提供';
       this.envReason = this.status === null
         ? '引擎未初始化：选图后会自动 init，环境信息要等 init 回包（本页此刻还没跑过渲染）。'
@@ -256,7 +382,7 @@ struct DiagnosticsPage {
     // 照实写原因，不伪造。
     this.envDriver = '引擎未上报（caps.backend 无 driverVersion/driverInfo；引擎只暴露 device_name，'
       + '未暴露 device 句柄，宿主无法调用 vkGetPhysicalDeviceProperties）';
-    this.envSpv = spvNote;
+    this.envSpv = spvLine;
     const version = this.capsField(text, 'version');
     const core = this.capsField(text, 'render_core');
     this.envVersion = version.length > 0
@@ -313,6 +439,10 @@ struct DiagnosticsPage {
     lines.push(`spv=${this.envSpv || '—'} engine=${this.envVersion || '—'}`);
     if (this.envReason.length > 0) lines.push(`env_reason=${this.envReason}`);
     lines.push(`memory: total=${this.memReason.length > 0 ? `未上报（${this.memReason}）` : this.mb(this.mem?.total_bytes)}`);
+    // 卡片 #5：自检逐项结果与链路异常原文也要能复制出去，否则只能导日志看失败原因。
+    for (const line of probeSection(this.probeRows, this.probeSummary, this.probeError, this.probeRunning)) {
+      lines.push(line);
+    }
     lines.push('--- capabilities ---');
     lines.push(this.capsJson());
     lines.push('--- audit ---');
@@ -465,9 +595,13 @@ struct DiagnosticsPage {
       } else {
         const file = fs.openSync(uri, fs.OpenMode.READ_ONLY);
         const buffer = new ArrayBuffer(bytes);
-        fs.readSync(file.fd, buffer);
-        fs.closeSync(file);
-        prepared = prepareImage(buffer);
+        // 审计 12a：读抛错（文件被删 / 权限收回）时也要关 fd，否则每点一次漏一个。
+        try {
+          await fs.read(file.fd, buffer);
+        } finally {
+          fs.closeSync(file);
+        }
+        prepared = await prepareImageAsync(buffer);
         this.imgDecode = 'Image Kit（RGBA8）';
       }
       LogService.append(logPath, 'diag',
@@ -515,7 +649,7 @@ struct DiagnosticsPage {
       this.imgSource = '内置样张（rawfile）';
       this.imgBytes = `${(buffer.byteLength / 1024).toFixed(1)} KB（${buffer.byteLength} B）`;
       this.imgDecode = 'Image Kit（rawfile JPEG）';
-      prepared = prepareImage(buffer);
+      prepared = await prepareImageAsync(buffer);
       await this.runPipeline(prepared, 0, 0, 'image/jpeg');
     } catch (error) {
       if (prepared !== null) {
@@ -563,7 +697,7 @@ struct DiagnosticsPage {
       this.busyLabel = '初始化引擎…';
       let resourcesDir = '';
       try {
-        resourcesDir = ensureResources(context).dir;
+        resourcesDir = (await ensureResourcesAsync(context)).dir;
       } catch (error) {
         this.envReason = `资源部署失败：${this.messageOf(error)}`;
       }
@@ -714,7 +848,7 @@ struct DiagnosticsPage {
       } catch (error) {
         // 释放失败不影响四块信息
       }
-      this.refresh();
+      await this.refresh();
       console.info(`${TAG} afterRefresh statusOk=${this.status === null ? 'null' : `${this.status.ok}`} initReport=${this.initReport === null ? 'null' : 'set'} envGpu=${this.envGpu}`);
       this.copied = `诊断完成 · ${Date.now() - started} ms`;
     }
@@ -780,7 +914,7 @@ struct DiagnosticsPage {
       const raw = context.resourceManager.getRawFileContentSync(SAMPLE_RAWFILE);
       const buffer =
         raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
-      prepared = prepareImage(buffer);
+      prepared = await prepareImageAsync(buffer);
       const small = scalePrepared(prepared, DIAG_LONG_EDGE);
 
       const film = findFilm(DEFAULT_FILM_ID);
@@ -803,7 +937,7 @@ struct DiagnosticsPage {
 
       // stage 1：资源部署 + 引擎 init。
       await this.probeStep(0, '资源部署 + 引擎 init', async () => {
-        const dir = ensureResources(context).dir;
+        const dir = (await ensureResourcesAsync(context)).dir;
         const init = await initEngine(dir);
         if (!init.ok) throw new Error(`init stage=${init.stage ?? '?'} ${init.error ?? ''}`);
         return `create ${init.create_ms?.toFixed(0) ?? '—'}ms · warm ${init.warm_up_ms?.toFixed(0) ?? '—'}ms`;
@@ -872,7 +1006,8 @@ struct DiagnosticsPage {
         const grade = [0.5, 0.5, 0.5, 0.5];
         const report = await regradeSession(token, 'live', grade, logPath);
         if (!report.ok) throw new Error(`stage=${report.stage ?? '?'} status=${report.status ?? '?'}`);
-        return `${report.grade_ms?.toFixed(1) ?? '—'}ms · cache=${report.cache ?? 'rendered'}`;
+        // 6b：regrade 回包没有 `cache` 字段，旧写法这里永远显示 `cache=rendered`。
+        return `${report.grade_ms?.toFixed(1) ?? '—'}ms · cache=${regradeCacheTag(report.ok, report.stage)}`;
       });
 
       // stage 10：场景宽容度（scene latitude）。
@@ -901,7 +1036,8 @@ struct DiagnosticsPage {
 
       // stage 13：内存审计（memoryReport）。
       await this.probeStep(12, '内存审计（memoryReport）', async () => {
-        const mem = memoryReport();
+        // v0.55.0 leftover / 项 4：TaskPool 版，不在 UI 线程等 g_mu。
+        const mem = await memoryReportAsync();
         const total = mem.total_bytes ?? 0;
         if (total <= 0) throw new Error('total_bytes=0');
         return `${(total / 1024 / 1024).toFixed(1)}MB`;
@@ -975,7 +1111,7 @@ struct DiagnosticsPage {
           .margin({ top: SPACE.s })
       }
       if (this.probeError.length > 0) {
-        this.reason(`自检链路异常：${this.probeError}`)
+        DiagReason({ text: `自检链路异常：${this.probeError}` })
       }
       if (this.probeDone || this.probeRunning) {
         ForEach(this.probeRows, (row: string, index: number) => {
@@ -997,7 +1133,7 @@ struct DiagnosticsPage {
           .padding({ top: 4, bottom: 4 })
         }, (row: string, index: number) => `${index}-${row.substring(0, 8)}`)
       } else {
-        this.reason('未运行：点上方按钮，按 stage 表逐项跑一遍引擎链路（替代探针 HAP 的应用内入口）。')
+        DiagReason({ text: '未运行：点上方按钮，按 stage 表逐项跑一遍引擎链路（替代探针 HAP 的应用内入口）。' })
       }
     }
     .width('100%')
@@ -1024,37 +1160,6 @@ struct DiagnosticsPage {
   // -------------------------------------------------------------------------
 
   @Builder
-  readout(label: string, value: string) {
-    Row() {
-      Text(label)
-        .fontSize(TYPE.microSize)
-        .fontColor(DARK.textTertiary)
-        .width(96)
-      Text(value)
-        .fontFamily(FONT_FAMILY)
-        .fontSize(TYPE.microSize)
-        .fontColor(DARK.textPrimary)
-        .layoutWeight(1)
-        .maxLines(4)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-    }
-    .width('100%')
-    .alignItems(VerticalAlign.Top)
-    .padding({ top: 6, bottom: 6 })
-  }
-
-  /** 失败/缺失时的一行原因（红字），绝不空白。 */
-  @Builder
-  reason(text: string) {
-    Text(text)
-      .fontFamily(FONT_FAMILY)
-      .fontSize(TYPE.microSize)
-      .fontColor(DARK.warnText)
-      .width('100%')
-      .padding({ top: 6, bottom: 6 })
-  }
-
-  @Builder
   card(title: string) {
     Text(title)
       .fontSize(TYPE.microSize)
@@ -1069,16 +1174,16 @@ struct DiagnosticsPage {
     this.card('图片')
     Column() {
       if (this.imgName.length === 0) {
-        this.reason(this.emptyReason)
+        DiagReason({ text: this.emptyReason })
       } else {
-        this.readout('文件名', this.imgName)
-        this.readout('尺寸', this.imgSize.length > 0 ? this.imgSize : '未提供（解码失败，见下方原因）')
-        this.readout('位深', this.imgDepth.length > 0 ? this.imgDepth : '未提供（解码失败）')
-        this.readout('色彩空间', this.imgSpace.length > 0 ? this.imgSpace : '未提供（解码失败）')
-        this.readout('文件大小', this.imgBytes.length > 0 ? this.imgBytes : '未提供（读不到文件大小）')
-        this.readout('来源', this.imgSource)
+        DiagRow({ label: '文件名', value: this.imgName })
+        DiagRow({ label: '尺寸', value: this.imgSize.length > 0 ? this.imgSize : '未提供（解码失败，见下方原因）' })
+        DiagRow({ label: '位深', value: this.imgDepth.length > 0 ? this.imgDepth : '未提供（解码失败）' })
+        DiagRow({ label: '色彩空间', value: this.imgSpace.length > 0 ? this.imgSpace : '未提供（解码失败）' })
+        DiagRow({ label: '文件大小', value: this.imgBytes.length > 0 ? this.imgBytes : '未提供（读不到文件大小）' })
+        DiagRow({ label: '来源', value: this.imgSource })
         if (this.emptyReason.length > 0) {
-          this.reason(this.emptyReason)
+          DiagReason({ text: this.emptyReason })
         }
       }
     }
@@ -1093,14 +1198,14 @@ struct DiagnosticsPage {
     this.card('会话')
     Column() {
       if (this.sesId.length === 0) {
-        this.reason(this.renReason.length > 0 ? this.renReason :
-          (this.emptyReason.length > 0 ? this.emptyReason : '无会话：选图后自动建立。'))
+        DiagReason({ text: this.renReason.length > 0 ? this.renReason :
+          (this.emptyReason.length > 0 ? this.emptyReason : '无会话：选图后自动建立。') })
       } else {
-        this.readout('会话 id', this.sesId)
-        this.readout('画幅/片基/相纸', this.sesFormat)
-        this.readout('目标档位', this.sesTier)
-        this.readout('16bit 线性', this.sesLinear)
-        this.readout('建立耗时', this.sesOpenMs)
+        DiagRow({ label: '会话 id', value: this.sesId })
+        DiagRow({ label: '画幅/片基/相纸', value: this.sesFormat })
+        DiagRow({ label: '目标档位', value: this.sesTier })
+        DiagRow({ label: '16bit 线性', value: this.sesLinear })
+        DiagRow({ label: '建立耗时', value: this.sesOpenMs })
       }
     }
     .width('100%')
@@ -1114,13 +1219,13 @@ struct DiagnosticsPage {
     this.card('渲染')
     Column() {
       if (this.renTotal.length === 0) {
-        this.reason(this.busy ? (this.busyLabel.length > 0 ? this.busyLabel : '渲染中…') :
-          (this.emptyReason.length > 0 ? this.emptyReason : '未渲染：选图后自动渲一帧。'))
+        DiagReason({ text: this.busy ? (this.busyLabel.length > 0 ? this.busyLabel : '渲染中…') :
+          (this.emptyReason.length > 0 ? this.emptyReason : '未渲染：选图后自动渲一帧。') })
       } else {
-        this.readout('总耗时', this.renTotal)
-        this.readout('阶段', this.renStages)
-        this.readout('kernel 命中', this.renKernel)
-        this.readout('输出尺寸', this.renSize)
+        DiagRow({ label: '总耗时', value: this.renTotal })
+        DiagRow({ label: '阶段', value: this.renStages })
+        DiagRow({ label: 'kernel 命中', value: this.renKernel })
+        DiagRow({ label: '输出尺寸', value: this.renSize })
         Row() {
           Text('状态')
             .fontSize(TYPE.microSize)
@@ -1138,7 +1243,7 @@ struct DiagnosticsPage {
         .alignItems(VerticalAlign.Top)
         .padding({ top: 6, bottom: 6 })
         if (this.renReason.length > 0) {
-          this.reason(this.renReason)
+          DiagReason({ text: this.renReason })
         }
       }
     }
@@ -1152,12 +1257,12 @@ struct DiagnosticsPage {
   envBlock() {
     this.card('环境')
     Column() {
-      this.readout('Vulkan 设备', this.envGpu)
-      this.readout('驱动版本', this.envDriver)
-      this.readout('spv 数量', this.envSpv)
-      this.readout('引擎版本', this.envVersion)
+      DiagRow({ label: 'Vulkan 设备', value: this.envGpu })
+      DiagRow({ label: '驱动版本', value: this.envDriver })
+      DiagRow({ label: 'spv 数量', value: this.envSpv })
+      DiagRow({ label: '引擎版本', value: this.envVersion })
       if (this.envReason.length > 0) {
-        this.reason(this.envReason)
+        DiagReason({ text: this.envReason })
       }
     }
     .width('100%')
@@ -1223,20 +1328,29 @@ struct DiagnosticsPage {
           this.envBlock()
 
           this.card('引擎')
-          this.readout('状态', this.status === null ? '未初始化' :
-            (this.status.ok ? '正常' : `失败 · ${this.status.stage ?? '?'}`))
+          DiagRow({
+            label: '状态',
+            value: statusNote(this.status === null, this.refreshing, this.failed,
+              this.status?.ok === true, this.status?.stage ?? ''),
+            warn: this.failed.length > 0
+          })
           if (this.failed.length > 0) {
-            this.readout('异常', this.failed)
+            DiagRow({ label: '异常', value: this.failed })
           }
           if (this.status?.error) {
-            this.readout('错误', this.status.error)
+            DiagRow({ label: '错误', value: this.status.error })
           }
-          this.readout('创建', this.status?.create_ms === undefined ? '—' :
-            `${this.status.create_ms.toFixed(1)} ms`)
-          this.readout('预热', this.status?.warm_up_ms === undefined ? '—' :
-            `${this.status.warm_up_ms.toFixed(1)} ms`)
-          this.readout('内存', this.memReason.length > 0
-            ? `未上报（${this.memReason}）` : this.mb(this.mem?.total_bytes))
+          DiagRow({ label: '创建', value: this.status?.create_ms === undefined ? '—' :
+            `${this.status.create_ms.toFixed(1)} ms` })
+          DiagRow({ label: '预热', value: this.status?.warm_up_ms === undefined ? '—' :
+            `${this.status.warm_up_ms.toFixed(1)} ms` })
+          DiagRow({
+            label: '内存',
+            value: this.memFail.length > 0 ? `读取失败：${this.memFail}`
+              : (this.memReason.length > 0 ? `未上报（${this.memReason}）`
+                : (this.mem === null && this.refreshing ? '读取中…' : this.mb(this.mem?.total_bytes))),
+            warn: this.memFail.length > 0
+          })
 
           this.card('能力面（原始 JSON）')
           Text(this.capsJson())

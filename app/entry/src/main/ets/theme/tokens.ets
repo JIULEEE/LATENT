@@ -19,8 +19,14 @@ export interface ColorTokens {
   warn: string;
   warnText: string;
   overlay: string;
+  /** 非模态浮层的遮罩（设计文档 §1.3：全站只允许 overlay 0.72 与 scrim 0.32 两档）。 */
+  scrim: string;
+  /** 玻璃底色（唯一一份）：胶囊 / 面板 / 徽标 / 圆钮。 */
+  glassFill: string;
+  /** 玻璃描边（唯一一份）。 */
+  glassBorder: string;
   /**
-   * 玻璃顶栏在没有官方沉浸材质时的兜底色。
+   * 玻璃顶栏在没有官方沉浸材质时的兜底色（顶栏/底栏都用它）。
    *
    * 为什么单独一个 token 而不直接写 bgBase：两者**当前同值**（#0B0B0C），但语义不同——
    * 一个是整页底色，一个是「玻璃条色板」。R10 统一时 S2Editor 的自绘顶栏也吃这一个值，
@@ -44,6 +50,9 @@ export const DARK: ColorTokens = {
   warn: '#C9584A',
   warnText: '#D26354',
   overlay: 'rgba(0,0,0,0.72)',
+  scrim: 'rgba(0,0,0,0.32)',
+  glassFill: 'rgba(20,20,22,0.34)',
+  glassBorder: 'rgba(255,255,255,0.06)',
   glassFallback: '#0B0B0C'
 };
 
@@ -133,9 +142,11 @@ export interface MotionTokens {
 }
 
 export const MOTION: MotionTokens = {
-  instant: 120,
-  quick: 160,
-  sweep: 150,
+  // 设计文档 §2：动效一律 ≥ 200ms（`quick 160` / `sweep 150` 低于门槛，v0.54 起作废）。
+  // `instant` 留给「无位移的状态色切换」，也已经抬到 200：低于 200 的时长在真机上读成闪一下。
+  instant: 200,
+  quick: 200,
+  sweep: 200,
   settle: 200,
   tab: 220
 };
@@ -148,6 +159,26 @@ export interface MetricTokens {
 export const METRICS: MetricTokens = {
   touchMin: 44,
   progressBarHeight: 56
+};
+
+/**
+ * 白色 alpha 阶梯（设计文档 §2）：页面里禁止再写 `rgba(255,255,255,...)`。
+ * 值就是这几个，别再顺手加 0.10 / 0.20 之类的新档。
+ */
+export interface WhiteScale {
+  readonly w06: string;
+  readonly w12: string;
+  readonly w18: string;
+  readonly w28: string;
+  readonly w32: string;
+}
+
+export const WHITE: WhiteScale = {
+  w06: 'rgba(255,255,255,0.06)',
+  w12: 'rgba(255,255,255,0.12)',
+  w18: 'rgba(255,255,255,0.18)',
+  w28: 'rgba(255,255,255,0.28)',
+  w32: 'rgba(255,255,255,0.32)'
 };
 
 export const FONT_FAMILY = 'HarmonyOS Sans';

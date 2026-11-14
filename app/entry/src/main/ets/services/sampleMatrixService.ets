@@ -29,15 +29,15 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
-import { closeSession, engineStatus, initEngine, openSession, renderSession } from './engineService';
-import { ensureResources } from './resourceService';
+import { closeSession, engineStatusAsync, initEngine, openSession, renderSession } from './engineService';
+import { ensureResourcesAsync } from './resourceService';
 import {
   ALL_FILMS, ALL_PAPERS, DEFAULT_FILM_ID, FilmStock, defaultPaperFor, findPaper, isCompatible
 } from '../model/materials';
 import { CAMERA_FILTERS } from '../model/cameraFilters';
 import { FRAME_FORMATS, FrameFormat } from '../model/frameParams';
 import { shootDefaultsFor } from '../model/shootParams';
-import { PreparedImage, prepareImage, scalePrepared } from './imageService';
+import { PreparedImage, prepareImageAsync, scalePrepared } from './imageService';
 import { LogService } from './logService';
 import { RenderParams } from '../model/types';
 
@@ -320,12 +320,12 @@ export class SampleMatrixService {
       // 目录已存在
     }
     try {
-      const resources = ensureResources(context);
+      const resources = await ensureResourcesAsync(context);
       this.resourcesDir = resources.dir;
     } catch (error) {
       return { ok: false, error: `资源部署: ${messageOf(error)}`, width: 0, height: 0 };
     }
-    if (!this.engineReady()) {
+    if (!(await this.engineReady())) {
       let init = await initEngine(this.resourcesDir);
       if (!init.ok) {
         return { ok: false, error: `引擎 init ${init.stage ?? '?'}: ${init.error ?? 'failed'}`,
@@ -335,7 +335,7 @@ export class SampleMatrixService {
     try {
       const raw = context.resourceManager.getRawFileContentSync(SAMPLE_RAWFILE);
       const buffer = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
-      this.small = scalePrepared(prepareImage(buffer), THUMB_LONG_EDGE);
+      this.small = scalePrepared(await prepareImageAsync(buffer), THUMB_LONG_EDGE);
     } catch (error) {
       return { ok: false, error: `测试图: ${messageOf(error)}`, width: 0, height: 0 };
     }
@@ -344,9 +344,13 @@ export class SampleMatrixService {
     return { ok: true, error: '', width: this.small.width, height: this.small.height };
   }
 
-  private engineReady(): boolean {
+  /**
+   * v0.55.0 leftover / 项 4：`engineStatus` 在 native 里要拿 `g_mu`，后台预热 / 预览渲染持锁时
+   * UI 线程同步调会卡住。改用 TaskPool 版（`engineStatusAsync`），语义不变：失败 = 未就绪。
+   */
+  private async engineReady(): Promise<boolean> {
     try {
-      return engineStatus().ok;
+      return (await engineStatusAsync()).ok;
     } catch (error) {
       return false;
     }

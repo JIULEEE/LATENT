@@ -6,7 +6,7 @@
  * 引擎键（`engine/src/core/params.cpp` 的 `kFields[]`，逐字）：
  * `local_adjust_active` / `local_mask_shape` / `local_mask_center_x` /
  * `local_mask_center_y` / `local_mask_angle` / `local_mask_length` /
- * `local_mask_feather` / `local_adjust_ev`。
+ * `local_mask_feather` / `local_adjust_ev` / `local_adjust_temp` / `local_adjust_sat`。
  *
  * 零开销约定：关闭时 `localDelta()` 只有「刚关掉」那一次发
  * `{"local_adjust_active":false}`；从未开启时返回 `'{}'`，完整会话 JSON 也返回 `'{}'`，
@@ -31,7 +31,9 @@ export type LocalAdjustKey =
   | 'angle'
   | 'length'
   | 'feather'
-  | 'ev';
+  | 'ev'
+  | 'temp'
+  | 'sat';
 
 /** 有滑杆的六个参数（形状与启用是开关/互斥 chip）。 */
 export type LocalAdjustSliderKey =
@@ -40,7 +42,9 @@ export type LocalAdjustSliderKey =
   | 'angle'
   | 'length'
   | 'feather'
-  | 'ev';
+  | 'ev'
+  | 'temp'
+  | 'sat';
 
 export interface LocalAdjustParams {
   active: boolean;
@@ -53,6 +57,10 @@ export interface LocalAdjustParams {
   length: number;
   feather: number;
   ev: number;
+  /** 局部色温：−1 冷 … +1 暖（满权重时红/蓝各 ±0.2 档），0 = 不动。 */
+  temp: number;
+  /** 局部饱和：−1 去色 … +1 加倍，0 = 不动。 */
+  sat: number;
 }
 
 export interface LocalAdjustSpec extends SliderSpec {
@@ -67,7 +75,9 @@ export const NEUTRAL_LOCAL_ADJUST: LocalAdjustParams = {
   angle: 0,
   length: 0.5,
   feather: 0.3,
-  ev: 0
+  ev: 0,
+  temp: 0,
+  sat: 0
 };
 
 /** UI 单位 = 引擎单位（0…1 直接用，读数靠 `localValueText` 转百分比）。 */
@@ -75,6 +85,14 @@ export const LOCAL_SLIDER_SPECS: LocalAdjustSpec[] = [
   {
     key: 'ev', label: '局部曝光', unit: 'EV', min: -3, max: 3, step: 0.05,
     majorStep: 0.5, decimals: 2, scale: 1
+  },
+  {
+    key: 'temp', label: '局部色温', unit: '', min: -1, max: 1, step: 0.01,
+    majorStep: 0.25, decimals: 2, scale: 1
+  },
+  {
+    key: 'sat', label: '局部饱和', unit: '', min: -1, max: 1, step: 0.01,
+    majorStep: 0.25, decimals: 2, scale: 1
   },
   {
     key: 'centerX', label: '中心 X', unit: '', min: 0, max: 1, step: 0.01,
@@ -119,10 +137,20 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+/** FR-30 的有符号轴：缺字段不能回 min（那是最强的冷/去色），必须回 0 = 不动。 */
+function signed1(value: number): number {
+  if (!isNum(value)) return 0;
+  return Math.min(1, Math.max(-1, value));
+}
+
 /** 读数：百分比 / 角度 / `+1.00 EV`（行模式 PrintSlider 的 valueText）。 */
 export function localValueText(key: LocalAdjustSliderKey, value: number): string {
   if (key === 'ev') {
     return `${value >= 0 ? '+' : ''}${value.toFixed(2)} EV`;
+  }
+  // 色温 / 饱和是有符号量：读数要能看出方向，0 也写出来（「+0%」比空着清楚）。
+  if (key === 'temp' || key === 'sat') {
+    return `${value >= 0 ? '+' : ''}${(value * 100).toFixed(0)}%`;
   }
   if (key === 'angle') return `${value.toFixed(0)}°`;
   return `${(value * 100).toFixed(0)}%`;
@@ -138,7 +166,9 @@ export function normalizeLocalAdjust(raw: LocalAdjustParams | null | undefined):
     angle: 0,
     length: 0.5,
     feather: 0.3,
-    ev: 0
+    ev: 0,
+    temp: 0,
+    sat: 0
   };
   // 旧配方把 1 写成径向；引擎新契约里 1 是线性，所以读回时统一迁成 2。
   const shape = (raw.shape === LOCAL_SHAPE_RADIAL || raw.shape === 1)
@@ -149,11 +179,15 @@ export function normalizeLocalAdjust(raw: LocalAdjustParams | null | undefined):
     centerX: clamp(raw.centerX, 0, 1),
     centerY: clamp(raw.centerY, 0, 1),
     angle: clamp(raw.angle, -180, 180),
-    // m5：与引擎 io.local_mask_length 的 [0,2] 对齐（UI 滑杆仍只走 0.02–1）。
-    length: clamp(raw.length, 0.02, 2),
+    // v0.54.0 审计 F5：夹到 UI 滑杆范围（0.02–1）。引擎允许 0–2，但超出滑杆的值
+    // 在界面上无法看到也无法拖回，读回后滑杆越界。
+    length: clamp(raw.length, 0.02, 1),
     feather: clamp(raw.feather, 0, 1),
-    // m5：与引擎 io.local_adjust_ev 的 [-8,8] 对齐（UI 滑杆仍只走 -3–3）。
-    ev: clamp(raw.ev, -8, 8)
+    // v0.54.0 审计 F5：同上，夹到滑杆的 -3…3 EV。
+    ev: clamp(raw.ev, -3, 3),
+    // FR-30：色温/饱和满量程就是引擎夹取的 ±1，缺字段（老配方）回 0 = 不动。
+    temp: signed1(raw.temp),
+    sat: signed1(raw.sat)
   };
 }
 
@@ -168,7 +202,9 @@ export function withLocalAdjust(base: LocalAdjustParams, key: LocalAdjustKey,
     angle: base.angle,
     length: base.length,
     feather: base.feather,
-    ev: base.ev
+    ev: base.ev,
+    temp: base.temp,
+    sat: base.sat
   };
   if (key === 'active') {
     next.active = value === true || value === 1;
@@ -186,6 +222,10 @@ export function withLocalAdjust(base: LocalAdjustParams, key: LocalAdjustKey,
     next.feather = clamp(Number(value), 0, 1);
   } else if (key === 'ev') {
     next.ev = clamp(Number(value), -8, 8);
+  } else if (key === 'temp') {
+    next.temp = clamp(Number(value), -1, 1);
+  } else if (key === 'sat') {
+    next.sat = clamp(Number(value), -1, 1);
   }
   return next;
 }
@@ -197,20 +237,27 @@ export function sameLocalAdjust(a: LocalAdjustParams, b: LocalAdjustParams): boo
     Math.abs(a.angle - b.angle) < 1e-6 &&
     Math.abs(a.length - b.length) < 1e-6 &&
     Math.abs(a.feather - b.feather) < 1e-6 &&
-    Math.abs(a.ev - b.ev) < 1e-6;
+    Math.abs(a.ev - b.ev) < 1e-6 &&
+    Math.abs(a.temp - b.temp) < 1e-6 &&
+    Math.abs(a.sat - b.sat) < 1e-6;
 }
 
 function f4(value: number): string {
   return value.toFixed(4);
 }
 
-/** 八个键的完整 JSON（只在启用时使用）。 */
+/**
+ * 八个键的完整 JSON（全量同步用：重建 / 批量 / 配方预览）。
+ * v0.54.0 审计 A5：关闭时原来返回 `'{}'`，复用会话撤销「打开局部」后引擎仍是 active=true。
+ * 关闭态必须显式发 `local_adjust_active:false`（其余七键不必发，引擎整段旁路）。
+ */
 export function localJson(p: LocalAdjustParams): string {
-  if (!p.active) return '{}';
+  if (!p.active) return '{"local_adjust_active":false}';
   return `{"local_adjust_active":true,"local_mask_shape":${Math.round(p.shape)},` +
     `"local_mask_center_x":${f4(p.centerX)},"local_mask_center_y":${f4(p.centerY)},` +
     `"local_mask_angle":${f4(p.angle)},"local_mask_length":${f4(p.length)},` +
-    `"local_mask_feather":${f4(p.feather)},"local_adjust_ev":${f4(p.ev)}}`;
+    `"local_mask_feather":${f4(p.feather)},"local_adjust_ev":${f4(p.ev)},` +
+    `"local_adjust_temp":${f4(p.temp)},"local_adjust_sat":${f4(p.sat)}}`;
 }
 
 /**
@@ -248,6 +295,12 @@ export function localDelta(next: LocalAdjustParams, before: LocalAdjustParams): 
   }
   if (all || Math.abs(next.ev - before.ev) >= 1e-6) {
     parts.push(`"local_adjust_ev":${f4(next.ev)}`);
+  }
+  if (all || Math.abs(next.temp - before.temp) >= 1e-6) {
+    parts.push(`"local_adjust_temp":${f4(next.temp)}`);
+  }
+  if (all || Math.abs(next.sat - before.sat) >= 1e-6) {
+    parts.push(`"local_adjust_sat":${f4(next.sat)}`);
   }
   return `{${parts.join(',')}}`;
 }

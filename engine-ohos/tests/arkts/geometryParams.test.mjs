@@ -88,9 +88,10 @@ const PARAMS_CPP = readFileSync(
   join(ROOT, 'engine-ohos/upstream/engine/src/core/params.cpp'), 'utf8');
 // 从 C++ 表里抠出 geometry 那段：{"geometry_x","io.geometry.y",F,SHOOT,true,min,max,false}
 // 列序见 params.hpp:516-524 -> name, path, type, layer, has_range, lo, hi, live
+// A2 keystone 另有 8 个 geometry_keystone_* 键，由引擎侧独立处理，不属于本模块的八键映射。
 const CPP_ROWS = [...PARAMS_CPP.matchAll(
   /\{"(geometry_[a-z_]+)",\s*"io\.geometry\.[a-z_]+",\s*([FIB]),\s*(SHOOT|PRINT),\s*(true|false),\s*(-?[\d.e-]+),\s*(-?[\d.e-]+),\s*(true|false)\}/g,
-)].map((m) => ({
+)].filter((m) => !m[1].startsWith('geometry_keystone_')).map((m) => ({
   key: m[1], type: m[2], layer: m[3],
   hasRange: m[4] === 'true', min: Number(m[5]), max: Number(m[6]), live: m[7] === 'true'
 }));

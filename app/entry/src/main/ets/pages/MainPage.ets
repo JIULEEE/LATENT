@@ -18,7 +18,7 @@ import { S6Settings } from './S6Settings';
 import { S7Market } from './S7Market';
 import { GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, safeBottomInset } from '../components/GlassTopBar';
 // v0.52.1：教程浮层移到 S2Editor 页内（OverlayManager 会吞掉洞口点击，见 B1）。
-import { prefsTourStore, setTourSeen } from '../services/tour';
+import { prefsTourStore, restartTourFlow } from '../services/tour';
 // 转场时长：按窗口宽分档（<600vp 220 / ≤840vp 250 / >840vp 300），见 model/pageMotionMath.ets。
 import { pageCurve, pageMotionDuration } from '../components/motion';
 import { hapticTick, initHaptics } from '../services/haptics';
@@ -63,6 +63,8 @@ struct MainPage {
   @Local marketCloseTick: number = 0;
   /** 存储页清完会把 AppStorage 的 storageRev 推到新值，设置页入口行据此重算数字。 */
   @Local storageRev: number = 0;
+  /** 本页是否在前台：push 到编辑器后 onPageHide，首页教程据此暂停（不写 seen）。 */
+  @Local pageVisible: boolean = true;
   private tabsCtl: HdsTabsController = new HdsTabsController();
   /** 构造时算好的转场时长（ms）：`animationDuration` 只吃一个数，宽度在进程内不会变。 */
   private tabMs: number = pageMotionDuration();
@@ -75,16 +77,25 @@ struct MainPage {
 
   /** 从编辑器 `router.back()` 回来：刷新首页卡片。 */
   onPageShow(): void {
+    this.pageVisible = true;
     this.homeToken = Date.now();
     // 从「存储与清理」返回时也走到这里：把新版本号传下去，让设置页重算「可清理 X」。
     this.storageRev = AppStorage.get<number>('storageRev') ?? 0;
+    // 教程从编辑器走到市场步骤：编辑器置位，这里负责真正切页签。
+    const goMarket = AppStorage.get<boolean>('tourGoMarket') ?? false;
+    if (goMarket) {
+      AppStorage.setOrCreate<boolean>('tourGoMarket', false);
+      this.currentTab = 1;
+    }
   }
 
-  /** 设置页「新手教程」行：重置标记后切回首页，下次进编辑器重新出现。 */
+  /** 设置页「新手教程」行：重置标记后切回首页，教程立即从 1/6 重放。 */
   private restartTour(): void {
     const context = getContext(this) as common.UIAbilityContext;
-    // 浮层在 S2Editor 内，重置后下次进编辑器自然重新排；这里只清标记。
-    setTourSeen(prefsTourStore(context), false);
+    // 教程只在首页运行；清标记后切首页，S1Home 的 active / reloadToken 会重新排期。
+    // 必须连跨页进度一起重置：教程中途退出过的话 tourFlow 里 homeDone 还是 true，
+    // 只清 seen 首页不会重放（见 services/tour.restartTourFlow）。
+    restartTourFlow(prefsTourStore(context));
     this.currentTab = 0;
     this.homeToken += 1;
   }
@@ -94,6 +105,11 @@ struct MainPage {
    * 市场页的详情/配置面板是同页覆盖层，不是路由——不拦的话系统直接退 App（v0.15.0 的 bug）。
    * 面板开着 → 让 S7Market 关掉并吞掉返回；没开 → 返回 false，交回系统照旧退。
    */
+  /** 页面被编辑器盖住：教程暂停、保留进度（不写 seen）。 */
+  onPageHide(): void {
+    this.pageVisible = false;
+  }
+
   onBackPress(): boolean {
     if (this.currentTab === 1) {
       const open = AppStorage.get<boolean>('marketPanelOpen') ?? false;
@@ -183,7 +199,7 @@ struct MainPage {
   build() {
     HdsTabs({ controller: this.tabsCtl, index: this.currentTab }) {
       TabContent() {
-        S1Home({ reloadToken: this.homeToken })
+        S1Home({ reloadToken: this.homeToken, active: this.pageVisible && this.currentTab === 0 })
       }
       .tabBar(this.tabItem(0, $r('sys.symbol.house'), $r('sys.symbol.house_fill'), '首页'))
 
@@ -193,7 +209,7 @@ struct MainPage {
       // 用户反馈「市场图标太小」。换成墨迹比 ~93% 的 square_grid_2x2（同类里 67×66），
       // 与 house/gearshape 视觉同级；选中态仍只靠颜色区分（`_fill` 变体不保证存在）。
       TabContent() {
-        S7Market({ closeTick: this.marketCloseTick })
+        S7Market({ closeTick: this.marketCloseTick, active: this.pageVisible && this.currentTab === 1 })
       }
       .tabBar(this.tabItem(1, $r('sys.symbol.square_grid_2x2'), $r('sys.symbol.square_grid_2x2'), '市场'))
 

@@ -18,8 +18,18 @@ import { image } from '@kit.ImageKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { preferences } from '@kit.ArkData';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hidebug, hilog } from '@kit.PerformanceAnalysisKit';
 import { cropRectFor, fitLongEdgeSize, fitPixelBudgetSize } from '../model/cropMath';
+import {
+  IMPORT_LIMIT_PREF_KEY,
+  IMPORT_PREFS_STORE,
+  importLimitPixels,
+  normalizeImportLimit,
+  RAM_FALLBACK_MB,
+  ramMbFromKb,
+  resolveImportLimit
+} from '../model/imageBudget';
+import type { ImportLimit } from '../model/imageBudget';
 import {
   inspectPrepared as inspectPreparedNative,
   prepareRawNative,
@@ -55,6 +65,12 @@ export interface PreparedImage {
    * 此时开会话必须走 `openSessionLinear(token)`，绝不能再用 `rgba`。
    */
   nativeToken: string;
+  /**
+   * 非空 = 这份是 16bit 源的**片门取景**：`"x,y,w,h"`（native 缓冲里的像素矩形）。
+   * `nativeToken` 仍指向那份完整的 float 缓冲（与未裁的那份共用，不另占一份），
+   * 开会话时由 native 按这个矩形裁出来送引擎；`rgba` / `width` / `height` 是裁后的预览。
+   */
+  nativeCrop?: string;
   /** `linear`（16bit 线性光）或 `sdr8`。 */
   dynamicRange: string;
   /**
@@ -114,18 +130,149 @@ export const OPEN_PIXELS_HIGH = 24_000_000;
  */
 export const BORDER_PIXELS = 12_000_000;
 
+/** 导入上限的持久化键：三档 `memory | standard | original`（v0.44.x G4）。 */
+export const IMPORT_LIMIT_KEY = IMPORT_LIMIT_PREF_KEY;
+
+/**
+ * 当前导入上限档位。
+ *
+ * 新键 `importLimit` 是唯一事实来源；老键 `importOriginal`（布尔）只在迁移时读一次。
+ * 迁移规则：老用户关过「保留原图」→ memory（12 MP），否则 standard（24 MP）。
+ */
+export function currentImportLimit(): ImportLimit {
+  const raw = AppStorage.get<string>('importLimit');
+  if (raw !== undefined) return normalizeImportLimit(raw);
+  const original = AppStorage.get<boolean>('importOriginal');
+  return original === false ? 'memory' : 'standard';
+}
+
 /**
  * 当前会话像素预算。
  *
- * 默认读「导入保留原图」（默认开）→ 24 MP；显式关掉才回 12 MP。
+ * 由三档导入上限换算：12 / 24 / 45.4 MP（按原始尺寸仍受引擎单帧上限约束）。
  * `allow24mp` 是导出档位的开关，不再兼任导入预算：导入预算只由这一项决定，
  * 否则用户为了导出打开 24 MP，会意外把每张照片的内存都翻倍。
  */
 export function openPixelBudget(): number {
-  const original = AppStorage.get<boolean>('importOriginal');
-  return original === false ? OPEN_PIXELS_DEFAULT : OPEN_PIXELS_HIGH;
+  return importLimitPixels(currentImportLimit());
 }
 
+/**
+ * 读持久化的导入上限。冷启动由 `EntryAbility.onCreate` 回填 AppStorage（同一个库、同一个键、
+ * 同一条迁移规则 `resolveImportLimit`），设置页 aboutToAppear 再读一次用于显示。
+ * 没有新键时按老布尔键迁移；`legacyOriginal` 由调用方从 debugService 读出。
+ */
+export function loadImportLimit(context: common.UIAbilityContext, legacyOriginal: boolean): ImportLimit {
+  try {
+    const prefs = preferences.getPreferencesSync(context, { name: IMPORT_STORE });
+    const stored = prefs.getSync(IMPORT_LIMIT_KEY, '') as string;
+    return resolveImportLimit(stored, legacyOriginal);
+  } catch (error) {
+    // 读不到就按迁移规则走，不影响本次会话
+  }
+  return resolveImportLimit('', legacyOriginal);
+}
+
+/** 设备物理内存（MB），进程内只读一次。0 = 还没读。 */
+let cachedRamMb = 0;
+
+/**
+ * 设备物理内存（MB）：`hidebug.getSystemMemInfo().totalMem`（/proc/meminfo 的 MemTotal，单位 KB，
+ * API 12 起可用，无需权限；已核对 SDK `@ohos.hidebug.d.ts`）。
+ * 读不到 / 读数异常时回落 `RAM_FALLBACK_MB`（4096），并且**不缓存**失败，下次再试。
+ */
+export function deviceRamMb(): number {
+  if (cachedRamMb > 0) return cachedRamMb;
+  try {
+    const totalKb = Number(hidebug.getSystemMemInfo().totalMem);
+    const mb = ramMbFromKb(totalKb);
+    hilog.info(0xD005, 'LatentM1', 'device ram totalKb=%{public}s mb=%{public}d', `${totalKb}`, mb);
+    if (totalKb > 0) cachedRamMb = mb;
+    return mb;
+  } catch (error) {
+    hilog.warn(0xD005, 'LatentM1', 'device ram unavailable, fallback %{public}d MB', RAM_FALLBACK_MB);
+    return RAM_FALLBACK_MB;
+  }
+}
+
+/** 持久化导入上限；失败不影响本次会话。 */
+export function saveImportLimit(context: common.UIAbilityContext, limit: ImportLimit): void {
+  try {
+    const prefs = preferences.getPreferencesSync(context, { name: IMPORT_STORE });
+    prefs.putSync(IMPORT_LIMIT_KEY, limit);
+    // flush 是异步的：不 catch 会变成未处理的 Promise rejection。
+    prefs.flush().catch((): void => {
+      // 落盘失败只影响下次冷启动的档位
+    });
+  } catch (error) {
+    // 存不下也不影响本次会话
+  }
+}
+
+/** 源图像素尺寸（探测失败时抛错，由调用方决定是否跳过预算）。 */
+export interface SourceDimensions {
+  width: number;
+  height: number;
+}
+
+/**
+ * 只读文件头探测源图尺寸：不解码整张图，导入前算预算用。
+ *
+ * `createImageSource(fd)` 会自己读所需的头部；RAW / TIFF 可能不支持，抛错让调用方兜底。
+ * fd 只读打开，探测完立刻关；ImageSource 也显式 release，避免大图反复选时累积。
+ */
+export async function probeDimensions(path: string): Promise<SourceDimensions> {
+  const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
+  let source: image.ImageSource | undefined;
+  try {
+    source = image.createImageSource(file.fd);
+    if (source === undefined) throw new Error('cannot create ImageSource');
+    const info = await source.getImageInfo();
+    const width = info.size.width;
+    const height = info.size.height;
+    if (width <= 0 || height <= 0) throw new Error('image size invalid');
+    return { width: width, height: height };
+  } finally {
+    if (source !== undefined) {
+      try {
+        await source.release();
+      } catch (error) {
+        // 释放失败不影响探测结果
+      }
+    }
+    try {
+      fs.closeSync(file);
+    } catch (error) {
+      // fd 已随 source 释放时忽略
+    }
+  }
+}
+
+
+/**
+ * v0.54.1 / B4：`prepareImage` 的异步版 —— **只把解码那一步挪下 UI 线程**。
+ *
+ * 为什么要单独一个：`createPixelMapSync` 在 UI 线程解一张 24 MP JPEG 要几百毫秒，
+ * 首进编辑页那一下「白屏→出图」主要就等它。`createPixelMap`（Promise 版）是同一套
+ * 解码器，只是回调式返回；后面 `fitLongEdge` / `fitPixelBudget` / `readOut` 都是
+ * 已经缩过的 PixelMap 上的小操作（几十毫秒），保持同步，调用方语义不变（仍是 await）。
+ */
+async function decodeAsync(buffer: ArrayBuffer): Promise<image.PixelMap> {
+  if (buffer.byteLength === 0) throw new Error('image buffer detached');
+  const source = image.createImageSource(buffer);
+  if (source === undefined) throw new Error('cannot create ImageSource');
+  // try/finally：`createPixelMap` reject（坏图 / 内存不足）时 ImageSource 也必须放掉，
+  // 否则它一直攥着整份压缩流，连选几张坏图就是几十 MB。
+  try {
+    const pixelMap = await source.createPixelMap({ desiredPixelFormat: image.PixelMapFormat.RGBA_8888 });
+    if (pixelMap === undefined) throw new Error('decode failed');
+    return pixelMap;
+  } finally {
+    source.release().catch(() => {
+      // 释放失败不影响已解码的 PixelMap。
+    });
+  }
+}
 
 /** 解码成 RGBA8888 的 PixelMap（原尺寸，不缩放）。 */
 function decode(buffer: ArrayBuffer): image.PixelMap {
@@ -218,6 +365,20 @@ function readOut(pixelMap: image.PixelMap, sourcePixels: number, budgetPixels: n
 export function prepareImage(buffer: ArrayBuffer, maxLongEdge: number = 0,
   maxPixels: number = openPixelBudget()): PreparedImage {
   const pixelMap = decode(buffer);
+  const source = pixelMap.getImageInfoSync();
+  const sourcePixels = source.size.width * source.size.height;
+  fitLongEdge(pixelMap, maxLongEdge);
+  const downscaled = fitPixelBudget(pixelMap, maxPixels);
+  return readOut(pixelMap, sourcePixels, maxPixels, downscaled);
+}
+
+/**
+ * v0.54.1 / B4：与 `prepareImage` 逐字节相同的产物，只是解码在 Promise 上跑。
+ * 新代码（首进编辑页、导入、批量导出、各类预览）用它；同步版留给单测与同步上下文。
+ */
+export async function prepareImageAsync(buffer: ArrayBuffer, maxLongEdge: number = 0,
+  maxPixels: number = openPixelBudget()): Promise<PreparedImage> {
+  const pixelMap = await decodeAsync(buffer);
   const source = pixelMap.getImageInfoSync();
   const sourcePixels = source.size.width * source.size.height;
   fitLongEdge(pixelMap, maxLongEdge);
@@ -827,7 +988,7 @@ export async function cropToRatio(src: image.PixelMap, ratio: number): Promise<i
 export type ImportSource = 'gallery' | 'files';
 
 /** preferences 库名与键名：只用来给选择面板打「上次」，不改变「每次都问」的行为。 */
-const IMPORT_STORE = 'latent_import';
+const IMPORT_STORE = IMPORT_PREFS_STORE;
 const IMPORT_SOURCE_KEY = 'import_source';
 
 /**

@@ -37,8 +37,13 @@ export type FrameKey =
 
 /** 孔色：白孔是印相时代常见的白边框，黑孔是扫描遮罩。 */
 export type FrameHoles = 'white' | 'black';
-/** `lcd` 是数码日期背印的点阵，`led` 是发光管的粗笔画。 */
-export type FrameStyle = 'lcd' | 'led';
+/**
+ * 背印字形。引擎只认 `lcd | dots | data`（`overscan.cpp:2227`，其它值直接报错拒绝整份 delta）。
+ * ★ 审计 K：这里原先是 `'lcd' | 'led'`，而 `'led'` 引擎根本不认——外部配方 / 老配方里带
+ *   `date_imprint_style: 'led'` 时，开背印就是「set_params 被拒、画面不动」。界面只提供 lcd，
+ *   所以类型收成与引擎一致的三种，读入时 `'led'`（以及任何未知值）归一到 `lcd`。
+ */
+export type FrameStyle = 'lcd' | 'dots' | 'data';
 /** 背印落在画面哪一角。 */
 export type FrameCorner = 'bl' | 'br' | 'tl' | 'tr';
 /** 背印落在画面内（frame）还是片边（rebate，需开边框）。 */
@@ -187,7 +192,10 @@ function asHoles(value: string): FrameHoles {
 }
 
 function asStyle(value: string): FrameStyle {
-  return value === 'led' ? 'led' : 'lcd';
+  // 引擎认识的原样放行；`led`（历史别名）与未知值一律落 `lcd`，不让非法值到达引擎。
+  if (value === 'dots') return 'dots';
+  if (value === 'data') return 'data';
+  return 'lcd';
 }
 
 function asPlacement(value: string): FramePlacement {
@@ -245,8 +253,24 @@ export function withFrame(params: FrameParams, key: FrameKey, value: number | bo
   const flag = typeof value === 'boolean' ? value : (typeof value === 'number' ? value > 0 : value.length > 0);
   const num = typeof value === 'number' ? value : (flag ? 1 : 0);
   const text = typeof value === 'string' ? value : '';
+  // ★ 2026-11-09：片边（rebate）必须与边框画布同生共死。引擎在
+  //   `overscan.active=false` 时对 placement='rebate' **整次拒绝**
+  //   （windows_unported.hpp `date_imprint_dependency_error`），于是之后每一次
+  //   字号/亮度/边距改动都失败、旧帧不动——用户看到「五个控件都没反应」，
+  //   连错三次还会掉进安全模式。这里在模型层兜住：选片边就自动开边框，
+  //   关边框就把位置收回四角。
+  // ★ v0.54.0 审计 F2：用户**主动关边框**（点「无边框」）时，旧代码因为 placement 还是 rebate
+  //   又把边框强制打开——点了没反应、出不去。注释写的是「关边框就把位置收回四角」，代码却反了。
+  //   现在：显式关边框 → 位置先退回 'frame'，再按不变式收敛。
+  const closingFrame = key === 'overscan_active' && !flag;
+  const placement = key === 'date_imprint_placement' ? asPlacement(text)
+    : (closingFrame ? 'frame' : params.date_imprint_placement);
+  const overscanActive = key === 'overscan_active' ? flag : params.overscan_active;
+  const wantRebate = placement === 'rebate';
+  const nextOverscan = wantRebate ? true : overscanActive;
+  const nextPlacement = wantRebate ? 'rebate' : (overscanActive ? placement : 'frame');
   return {
-    overscan_active: key === 'overscan_active' ? flag : params.overscan_active,
+    overscan_active: nextOverscan,
     overscan_format: key === 'overscan_format' ? text : params.overscan_format,
     // pair 只在 135_half 下合法（引擎 `overscan.cpp` 会整段拒非半格格式）；
     // 换成别的片门时顺手关掉，避免留下一个永远生效不了的 true。
@@ -269,7 +293,8 @@ export function withFrame(params: FrameParams, key: FrameKey, value: number | bo
     date_imprint_ev: key === 'date_imprint_ev' ? clampNumber(num, -2, 8) : params.date_imprint_ev,
     date_imprint_size: key === 'date_imprint_size' ? clampNumber(num, 0.4, 3.0) : params.date_imprint_size,
     date_imprint_placement:
-      key === 'date_imprint_placement' ? asPlacement(text) : params.date_imprint_placement,
+      key === 'date_imprint_placement' ? nextPlacement
+        : (nextOverscan ? placement : 'frame'),
     date_imprint_inset_x: key === 'date_imprint_inset_x'
       ? clampNumber(num, 0, 30) : params.date_imprint_inset_x,
     date_imprint_inset_y: key === 'date_imprint_inset_y'
@@ -280,8 +305,13 @@ export function withFrame(params: FrameParams, key: FrameKey, value: number | bo
 /** 旧配方没有这 19 个键（v0.7.0 之前落盘的 recipe.json）：逐字段用中性值补齐。 */
 export function normalizeFrame(raw: FrameParams): FrameParams {
   const base = NEUTRAL_FRAME;
+  // 旧配方可能落过 placement='rebate' + overscan=false 的非法组合（旧版 UI 允许），
+  // 这里按与 `withFrame` 同一条不变式收敛，避免读档后整次渲染被引擎拒绝。
+  const rawPlacement = asPlacement(raw.date_imprint_placement ?? base.date_imprint_placement);
+  const rawOverscan = raw.overscan_active ?? base.overscan_active;
+  const placement = rawPlacement === 'rebate' ? 'rebate' : (rawOverscan ? rawPlacement : 'frame');
   return {
-    overscan_active: raw.overscan_active ?? base.overscan_active,
+    overscan_active: placement === 'rebate' ? true : rawOverscan,
     overscan_format: raw.overscan_format ?? base.overscan_format,
     overscan_pair: (raw.overscan_format ?? base.overscan_format) === '135_half'
       ? (raw.overscan_pair ?? base.overscan_pair) : false,
@@ -298,8 +328,7 @@ export function normalizeFrame(raw: FrameParams): FrameParams {
     date_imprint_corner: asCorner(raw.date_imprint_corner ?? base.date_imprint_corner),
     date_imprint_ev: clampNumber(raw.date_imprint_ev ?? base.date_imprint_ev, -2, 8),
     date_imprint_size: clampNumber(raw.date_imprint_size ?? base.date_imprint_size, 0.4, 3.0),
-    date_imprint_placement:
-      asPlacement(raw.date_imprint_placement ?? base.date_imprint_placement),
+    date_imprint_placement: placement,
     date_imprint_inset_x: clampNumber(raw.date_imprint_inset_x ?? base.date_imprint_inset_x, 0, 30),
     date_imprint_inset_y: clampNumber(raw.date_imprint_inset_y ?? base.date_imprint_inset_y, 0, 30)
   };
@@ -429,7 +458,7 @@ export function frameJson(params: FrameParams): string {
     `"date_imprint_inset_y":${params.date_imprint_inset_y.toFixed(4)}}`;
 }
 
-/** 背印边距两条滑杆（v0.48.0）：引擎 0…30 mm，UI 只放到 10 mm。 */
+/** 背印边距两条滑杆（v0.48.0）：引擎 0…30 mm，UI 同样 0…30 mm（v0.54.0 起对齐）。 */
 export interface FrameParamSpec extends SliderSpec {
   key: FrameKey;
 }
@@ -440,7 +469,8 @@ export const FRAME_SPECS: FrameParamSpec[] = [
     label: '水平边距',
     unit: ' mm',
     min: 0,
-    max: 10,
+    // v0.54.0 审计 F5：与模型夹取 / 引擎 0…30 mm 一致；原来 UI 只到 10，读回 >10 的配方滑杆越界。
+    max: 30,
     step: 0.1,
     majorStep: 1,
     decimals: 1,
@@ -451,7 +481,8 @@ export const FRAME_SPECS: FrameParamSpec[] = [
     label: '垂直边距',
     unit: ' mm',
     min: 0,
-    max: 10,
+    // v0.54.0 审计 F5：与模型夹取 / 引擎 0…30 mm 一致；原来 UI 只到 10，读回 >10 的配方滑杆越界。
+    max: 30,
     step: 0.1,
     majorStep: 1,
     decimals: 1,
@@ -469,4 +500,16 @@ export function frameSpecOf(key: FrameKey): FrameParamSpec {
 export function frameNeutralUiOf(spec: FrameParamSpec): number {
   const value = getFrame(NEUTRAL_FRAME, spec.key);
   return (typeof value === 'number' ? value : 0) * spec.scale;
+}
+
+/**
+ * v0.54.0 审计 H1：设置「胶片边框与日期背印」（AppStorage `experimentalUi`）关掉时，
+ * 发给引擎的边框参数一律关闭边框与背印——原来这个开关只落盘、没有任何代码读它。
+ * 只影响**下发**给引擎的那份，不改配方本身：重新打开开关，原来的边框/背印就回来。
+ */
+export function frameForEngine(params: FrameParams, enabled: boolean): FrameParams {
+  if (enabled) return params;
+  let next = withFrame(params, 'date_imprint_active', false);
+  next = withFrame(next, 'overscan_active', false);
+  return next;
 }

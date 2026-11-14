@@ -12,6 +12,7 @@
 #include <napi/native_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -24,10 +25,13 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "colourConvert.h"
 #include "di_writer.h"
+// G7：线性 DNG（Adobe DNG 1.4 / LinearRaw）。同样是纯头文件，宿主测试直接 include。
+#include "dng_writer.h"
 // FR-104：调色层（6 支滑杆）。插在 16bit→8bit 那一趟里，纯头文件、宿主可跑
 // （A1 的逐字节断言在 engine-ohos/tests/grade_kernel/ 里直接 include 它）。
 #include "grade_kernel.h"
@@ -72,6 +76,16 @@ struct SessionSlot {
     uint32_t grade_stride = 0;
     std::string grade_tier;
 
+    // v0.54.1 / B3：live 档的 RGBA8 直接从内存交给 ArkTS，**不落盘再读回**。
+    // 为什么：旧链路是 `write_rgba8` 写 `<log>.rgba`，ArkTS 再 `fs.readSync` 整帧读回
+    // 去 `createPixelMapSync` —— 每帧多一次整帧写盘 + 一次整帧读盘（1600 档 13.6 MB，
+    // 24 MP 档 192 MB），这就是「每帧卡顿」与「导出末段卡死」的来源。
+    // 现在同一趟转换直接写进这个 vector，`takeFrame` 以 **external ArrayBuffer**
+    // （零拷贝）交出去，交出去的同时把所有权转给 ArrayBuffer 的 finalizer。
+    std::vector<unsigned char> frame8;
+    uint32_t frame_w = 0;
+    uint32_t frame_h = 0;
+
     // v0.47.5：诊断页要按阶段显示耗时。convert/open 在 openSession 里就测过，
     // 但当时只写进日志；存一份快照让 render 的返回 JSON 能带出去（不必二次测量）。
     double open_convert_ms = 0.0;
@@ -83,6 +97,70 @@ constexpr size_t kGradeCacheMaxBytes = 48u << 20;
 
 std::map<std::string, SessionSlot> g_sessions;
 uint64_t g_next_token = 0;
+
+// ---------------------------------------------------------------------------
+// v0.54.0 / B1 + B2：渲染期的**真实进度**与**取消**，都不许拿 `g_mu`。
+//
+// 为什么：`RenderSession` 从 `spk_render` 到 `write_rgba8` 全程持有 `g_mu`，ArkTS 侧
+// 之前只能靠 `setInterval` 假爬进度（`EditorVM.startCreep`），所以进度条「前面慢、
+// 后面一下跳满」。真进度必须能在渲染进行中读到 `spk_progress` 的快照；取消必须能在
+// 渲染进行中打到 `spk_cancel`（引擎侧本来就从另一线程调，见 spk_engine.h:384）。
+//
+// 锁与生命周期：
+//   · `g_active.session` / `g_active.token` 由渲染线程在**持有 g_mu 时**发布，也在
+//     持锁时清空；轮询/取消只读原子量，永不阻塞渲染。
+//   · `g_active.pollers` 是租约计数：轮询/取消先 +1、再复查指针、用完 -1。
+//     `CloseSession` 在释放 `spk_session` 之前先把指针置空，再等计数归零 ——
+//     于是「轮询拿着旧指针时会话被关掉」这个 use-after-free 被排除了。
+// ---------------------------------------------------------------------------
+struct ActiveRender {
+    std::atomic<spk_session*> session{nullptr};
+    std::atomic<uint64_t> token{0};
+    std::atomic<int> pollers{0};
+};
+ActiveRender g_active;
+
+// 拿到一份「会话还在、且不会被释放」的渲染期句柄；nullptr = 当前没有在渲染。
+spk_session* acquire_active(uint64_t token_filter) {
+    g_active.pollers.fetch_add(1, std::memory_order_acquire);
+    spk_session* s = g_active.session.load(std::memory_order_acquire);
+    if (s == nullptr ||
+        (token_filter != 0 && g_active.token.load(std::memory_order_relaxed) != token_filter)) {
+        g_active.pollers.fetch_sub(1, std::memory_order_release);
+        return nullptr;
+    }
+    return s;
+}
+
+void release_active() {
+    g_active.pollers.fetch_sub(1, std::memory_order_release);
+}
+
+// 渲染线程在持 g_mu 时调用：发布 / 撤回当前在途渲染。
+void publish_active(spk_session* s, uint64_t token) {
+    g_active.token.store(token, std::memory_order_relaxed);
+    g_active.session.store(s, std::memory_order_release);
+}
+
+void withdraw_active() {
+    g_active.session.store(nullptr, std::memory_order_release);
+    g_active.token.store(0, std::memory_order_relaxed);
+    while (g_active.pollers.load(std::memory_order_acquire) != 0) {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+}
+
+uint64_t token_number(const std::string& token) {
+    return std::strtoull(token.c_str(), nullptr, 10);
+}
+
+// 作用域租约：进入 = 发布「这个会话正在渲染」，离开 = 撤回并等轮询者放手。
+struct ActiveLease {
+    ActiveLease(spk_session* s, uint64_t token) { publish_active(s, token); }
+    ~ActiveLease() { withdraw_active(); }
+    ActiveLease(const ActiveLease&) = delete;
+    ActiveLease& operator=(const ActiveLease&) = delete;
+};
 
 double now_ms() {
     using clock = std::chrono::steady_clock;
@@ -206,6 +284,27 @@ std::string fmt_string(const char* fmt, ...) {
     std::vsnprintf(&out[0], out.size() + 1, fmt, ap);
     va_end(ap);
     return out;
+}
+
+// v0.54.0 审计 A6/A8：会话里引擎**实际**在用的 C/M/Y 中性滤镜值。
+// 开会话与换相纸都会跑 digest()，按内置滤镜表覆盖这三个值；ArkTS 原来写死 0/65/55，
+// 界面读数与引擎对不上，换相纸后用户手调的值也会被静默丢掉。这里把真值交回去。
+// 返回 `"neutral":{"c":..,"m":..,"y":..}`（不含外层花括号）；读不到时返回空串。
+std::string neutral_fragment(spk_session* session) {
+    char* params_json = nullptr;
+    if (spk_get_params(session, &params_json) != SPK_OK || params_json == nullptr) return std::string();
+    spk::Json params;
+    std::string parse_error;
+    const bool parsed = spk::Json::parse(params_json, params, parse_error);
+    spk_string_free(params_json);
+    if (!parsed || !params.has("c_filter_neutral") || !params.has("m_filter_neutral") ||
+        !params.has("y_filter_neutral")) {
+        return std::string();
+    }
+    return fmt_string("\"neutral\":{\"c\":%.4f,\"m\":%.4f,\"y\":%.4f}",
+                      params.at("c_filter_neutral").as_double(),
+                      params.at("m_filter_neutral").as_double(),
+                      params.at("y_filter_neutral").as_double());
 }
 
 bool is_tier_name(const std::string& tier) {
@@ -569,7 +668,10 @@ bool lgg_on(const latent_grade::Grade& g) {
     return false;
 }
 
-// 曲线（v0.39.0）：rgb(5) + r(5) + g(5) + b(5) = 20 个数，顺序 = `curveToArray()`。
+// 曲线：顺序 = `curveToArray()`，通道 rgb / r / g / b。两种长度都收：
+//   - ≥ 40（v0.55.0）：每通道 5 个控制点的 (x, y) 交错，共 4×10 = 40 个数。x 原样进核，
+//     `curve_at()` 按真实 x 求值，与界面画的折线是同一条。
+//   - 20…39（v0.39.0 的旧 ABI）：每通道 5 个 y，x 视为等距 0/.25/.5/.75/1。
 // 同样是对外**可选**的尾参：缺参、不足 20 个数、任何一项不是 number ⇒ 不写、保持中性，
 // 于是只传 6 / 15 个数的旧调用完全不受影响。
 // ★ 逐个通道做单调修正（y 不许逆序）：NAPI 是公共边界，不能只靠 ArkTS 夹；
@@ -583,20 +685,40 @@ bool read_curves(napi_env env, napi_value arg, latent_grade::Grade* out) {
     uint32_t n = 0;
     napi_get_array_length(env, arg, &n);
     if (n < 20) return false;
-    double v[20];
-    for (int i = 0; i < 20; ++i) v[i] = double(i % 5) * 0.25;
-    for (uint32_t i = 0; i < 20; ++i) {
+    const bool with_x = n >= 40;
+    const uint32_t count = with_x ? 40 : 20;
+    double v[40];
+    for (uint32_t i = 0; i < count; ++i) {
+        // 该位置的中性值：带 x 时 (x, y) 都是 点号×0.25；旧格式是 y = 点号×0.25。
+        const double neutral = with_x ? double((i % 10) / 2) * 0.25 : double(i % 5) * 0.25;
         napi_value item = nullptr;
         napi_valuetype type = napi_undefined;
         if (napi_get_element(env, arg, i, &item) != napi_ok || item == nullptr) return false;
         napi_typeof(env, item, &type);
         if (type != napi_number) return false;
+        v[i] = neutral;
         napi_get_value_double(env, item, &v[i]);
-        if (!(v[i] > -1e9 && v[i] < 1e9)) v[i] = double(i % 5) * 0.25;  // NaN / inf ⇒ 中性
+        if (!(v[i] > -1e9 && v[i] < 1e9)) v[i] = neutral;  // NaN / inf ⇒ 中性
     }
     for (int ch = 0; ch < 4; ++ch) {
         double* y = out->curve[ch];
-        for (int i = 0; i < 5; ++i) y[i] = std::clamp(v[ch * 5 + i], 0.0, 1.0);
+        double* x = out->curve_x[ch];
+        for (int i = 0; i < 5; ++i) {
+            if (with_x) {
+                x[i] = std::clamp(v[ch * 10 + i * 2], 0.0, 1.0);
+                y[i] = std::clamp(v[ch * 10 + i * 2 + 1], 0.0, 1.0);
+            } else {
+                x[i] = double(i) * 0.25;
+                y[i] = std::clamp(v[ch * 5 + i], 0.0, 1.0);
+            }
+        }
+        // x：首末锁定、前向不减（ArkTS `clampCurve()` 已保证严格递增；这里是公共边界的兜底，
+        // 相邻相等时 `curve_at_xy()` 的 span 保护会把那一段当成跳变，不会除零）。
+        x[0] = 0.0;
+        x[4] = 1.0;
+        for (int i = 1; i < 4; ++i) {
+            if (x[i] < x[i - 1]) x[i] = x[i - 1];
+        }
         for (int i = 1; i < 5; ++i) {
             if (y[i] < y[i - 1]) y[i] = y[i - 1];
             if (y[i] > 1.0) y[i] = 1.0;
@@ -610,7 +732,7 @@ bool read_curves(napi_env env, napi_value arg, latent_grade::Grade* out) {
 bool curves_on(const latent_grade::Grade& g) {
     for (int ch = 0; ch < 4; ++ch) {
         for (int i = 0; i < 5; ++i) {
-            if (std::fabs(g.curve[ch][i] - double(i) * 0.25) > 1e-6) return true;
+            if (std::fabs(g.curve[ch][i] - g.curve_x[ch][i]) > 1e-6) return true;
         }
     }
     return false;
@@ -660,23 +782,32 @@ bool hsl_on(const latent_grade::Grade& g) {
 // Writes the file `render` hands back to ArkTS as `rgba_path`.
 // ★ 调色就在 `latent_grade::rgba16_to_rgba8` 里、与量化同一趟；`grade` 中性时
 //   逐字节等于 v0.34.x 的历史输出（锚点 A1）。
-bool write_rgba8(const spk_result& result, const std::string& path,
-                 const latent_grade::Grade& grade, uint32_t* out_w, uint32_t* out_h,
-                 double* out_grade_ms) {
+// v0.54.1 / B3：转换（回读 + 调色 + 量化）单独一步，落盘只是一层可选的外壳。
+bool materialise_rgba8(const spk_result& result, const latent_grade::Grade& grade,
+                       std::vector<unsigned char>* out, uint32_t* out_w, uint32_t* out_h,
+                       double* out_grade_ms) {
     if (result.rgba16 == nullptr || result.width == 0 || result.height == 0) return false;
     const uint32_t rw = result.width;
     const uint32_t rh = result.height;
     const uint32_t stride = result.row_stride_px > 0 ? result.row_stride_px : rw;
-    std::vector<unsigned char> rgba8(size_t(rw) * rh * 4);
+    out->resize(size_t(rw) * rh * 4);
     const double t_grade0 = now_ms();
-    latent_grade::rgba16_to_rgba8(result.rgba16, stride, rw, rh, grade, rgba8.data());
+    latent_grade::rgba16_to_rgba8(result.rgba16, stride, rw, rh, grade, out->data());
     if (out_grade_ms) *out_grade_ms = now_ms() - t_grade0;
+    if (out_w) *out_w = rw;
+    if (out_h) *out_h = rh;
+    return true;
+}
+
+bool write_rgba8(const spk_result& result, const std::string& path,
+                 const latent_grade::Grade& grade, uint32_t* out_w, uint32_t* out_h,
+                 double* out_grade_ms) {
+    std::vector<unsigned char> rgba8;
+    if (!materialise_rgba8(result, grade, &rgba8, out_w, out_h, out_grade_ms)) return false;
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) return false;
     out.write(reinterpret_cast<const char*>(rgba8.data()), std::streamsize(rgba8.size()));
     if (!out) return false;
-    if (out_w) *out_w = rw;
-    if (out_h) *out_h = rh;
     return true;
 }
 
@@ -778,10 +909,12 @@ napi_value OpenSession(napi_env env, napi_callback_info info) {
     log_line(log, start, "openSession", "OK token=%s in %.1f ms", token.c_str(), open_ms);
     if (log) std::fclose(log);
 
+    const std::string neutral = neutral_fragment(session);
     return make_string(env, fmt_string(
                   "{\"ok\":true,\"token\":\"%s\",\"width\":%u,\"height\":%u,"
-                  "\"open_ms\":%.1f,\"caps\":%s}",
-                  token.c_str(), width, height, open_ms, capabilities.c_str()));
+                  "\"open_ms\":%.1f,%s%s\"caps\":%s}",
+                  token.c_str(), width, height, open_ms, neutral.c_str(), neutral.empty() ? "" : ",",
+                  capabilities.c_str()));
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,8 +1322,8 @@ napi_value PrepareRaw(napi_env env, napi_callback_info info) {
 }
 
 napi_value OpenSessionLinear(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value args[3] = {nullptr, nullptr, nullptr};
+    size_t argc = 4;
+    napi_value args[4] = {nullptr, nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     if (argc < 3) {
         return make_string(env,
@@ -1234,7 +1367,34 @@ napi_value OpenSessionLinear(napi_env env, napi_callback_info info) {
     log_line(log, start, "openSessionLinear", "start %ux%u bits=%u gamut=%s buffer=f32 (no 8bit hop)",
              slot.width, slot.height, unsigned(slot.file_bits), slot.gamut.c_str());
 
-    spk_image image{slot.rgb.data(), slot.width, slot.height, 3};
+    // v0.55.0 borderfix：可选第 4 参 `"x,y,w,h"`（像素）= 片门取景。引擎的片门形状闸量的是
+    // 会话输入图的形状，所以取景必须在进 `spk_open` 之前裁好。裁的是 float 缓冲本身（位深不变），
+    // 裁出的那份只活到 `spk_open` 返回——引擎在调用内把像素拷上 GPU（spk_engine.h：borrowed for
+    // the duration of the call），槽里那份完整缓冲不动，换画幅 / 关边框不用重新解码。
+    const std::string crop_arg = argc >= 4 ? get_string_arg(env, args[3]) : std::string();
+    std::vector<float> cropped;
+    const float* pixels = slot.rgb.data();
+    uint32_t open_w = slot.width;
+    uint32_t open_h = slot.height;
+    if (!crop_arg.empty()) {
+        unsigned cx = 0, cy = 0, cw = 0, ch = 0;
+        const bool parsed = std::sscanf(crop_arg.c_str(), "%u,%u,%u,%u", &cx, &cy, &cw, &ch) == 4;
+        if (!parsed || !latent_linear::crop_rect(slot.rgb, slot.width, slot.height, cx, cy, cw, ch,
+                                                 &cropped)) {
+            log_line(log, start, "openSessionLinear", "FAILED bad crop '%s' for %ux%u",
+                     crop_arg.c_str(), slot.width, slot.height);
+            if (log) std::fclose(log);
+            return make_string(env,
+                "{\"ok\":false,\"stage\":\"args\",\"error\":\"crop rect is outside the prepared image\"}");
+        }
+        pixels = cropped.data();
+        open_w = cw;
+        open_h = ch;
+        log_line(log, start, "openSessionLinear", "gate crop x=%u y=%u -> %ux%u (f32 rows copied, bits kept)",
+                 cx, cy, cw, ch);
+    }
+
+    spk_image image{pixels, open_w, open_h, 3};
     char* open_json = nullptr;
     const double t_open0 = now_ms();
     spk_session* session = spk_open(g_engine, &image, params.c_str(), &open_json);
@@ -1261,11 +1421,12 @@ napi_value OpenSessionLinear(napi_env env, napi_callback_info info) {
     log_line(log, start, "openSessionLinear", "OK token=%s in %.1f ms", token.c_str(), open_ms);
     if (log) std::fclose(log);
 
+    const std::string neutral = neutral_fragment(session);
     return make_string(env, fmt_string(
                   "{\"ok\":true,\"token\":\"%s\",\"width\":%u,\"height\":%u,\"fileBits\":%u,"
-                  "\"dynamicRange\":\"linear\",\"open_ms\":%.1f,\"caps\":%s}",
-                  token.c_str(), slot.width, slot.height, unsigned(slot.file_bits), open_ms,
-                  capabilities.c_str()));
+                  "\"dynamicRange\":\"linear\",\"open_ms\":%.1f,%s%s\"caps\":%s}",
+                  token.c_str(), open_w, open_h, unsigned(slot.file_bits), open_ms,
+                  neutral.c_str(), neutral.empty() ? "" : ",", capabilities.c_str()));
 }
 
 napi_value InspectPrepared(napi_env env, napi_callback_info info) {
@@ -1386,16 +1547,18 @@ napi_value SetParams(napi_env env, napi_callback_info info) {
              applied.c_str(), invalidated.c_str(), ms);
     if (log) std::fclose(log);
 
+    const std::string neutral = neutral_fragment(it->second.session);
     return make_string(env, fmt_string(
-                  "{\"ok\":true,\"applied\":%s,\"invalidated\":\"%s\",\"ms\":%.1f}",
-                  applied.c_str(), invalidated.c_str(), ms));
+                  "{\"ok\":true,\"applied\":%s,\"invalidated\":\"%s\",\"ms\":%.1f%s%s}",
+                  applied.c_str(), invalidated.c_str(), ms, neutral.empty() ? "" : ",", neutral.c_str()));
 }
 
 napi_value RenderSession(napi_env env, napi_callback_info info) {
     // 8 = 4 个必填 + grade/lgg/curves/hsl。少写一个的代价是**静默丢参**：napi_get_cb_info
     // 只按 argc 抄前 argc 个实参，`argc >= 8` 就永远为假，hsl 到了 JS 也进不来。
-    size_t argc = 8;
-    napi_value args[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    size_t argc = 9;
+    napi_value args[9] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     if (argc < 4) {
         return make_string(env,
@@ -1413,6 +1576,9 @@ napi_value RenderSession(napi_env env, napi_callback_info info) {
     if (argc >= 6) read_lgg(env, args[5], &grade);
     if (argc >= 7) read_curves(env, args[6], &grade);
     if (argc >= 8) read_hsl(env, args[7], &grade);
+    // 第 9 个参数（v0.54.1 / B3）：live 档把 RGBA8 留在内存里给 `takeFrame`，不落盘。
+    bool in_memory = false;
+    if (argc >= 9) napi_get_value_bool(env, args[8], &in_memory);
     if (!is_tier_name(tier)) {
         return make_string(env,
             "{\"ok\":false,\"stage\":\"args\",\"error\":\"tier must be live | preview | full\"}");
@@ -1428,6 +1594,9 @@ napi_value RenderSession(napi_env env, napi_callback_info info) {
         return make_string(env, "{\"ok\":false,\"stage\":\"session\",\"error\":\"unknown session token\"}");
     }
     SessionSlot& slot = it->second;
+    // B1/B2：从这一刻起 `renderProgress` / `cancelRender` 能看见这次渲染。
+    // 作用域覆盖 `spk_render` 与 `write_rgba8`：调色核与写盘也算在进度条的后半段。
+    ActiveLease active(slot.session, token_number(token));
     // Per-tier cache, not per-session: `live` having a negative says nothing
     // about `preview`. A cold tier is always a `spk_render`, never a hopeful
     // reprint (设计文档 01 §4.2).
@@ -1454,14 +1623,31 @@ napi_value RenderSession(napi_env env, napi_callback_info info) {
                                     ",\"error\":\"" + json_escape(error) + "\"}");
     }
 
-    const std::string rgba_path = log_path + ".rgba";
+    std::string rgba_path = log_path + ".rgba";
     uint32_t rw = 0;
     uint32_t rh = 0;
     double grade_ms = 0.0;
     // v0.47.5：materialise = 回读 + 调色核 + 写盘；grade_ms 只覆盖调色核，
     // 两者相减才是真正的「回读/写盘」时间。
     const double t_mat0 = now_ms();
-    const bool wrote = write_rgba8(result, rgba_path, grade, &rw, &rh, &grade_ms);
+    // v0.54.1 / B3：live 档且调用方要内存帧时，跳过整帧写盘 + 整帧读盘。
+    // `rgba_path` 回空串，ArkTS 侧据此知道「这一帧不在地磁盘上」。
+    const bool keep_in_memory = in_memory && tier == "live";
+    bool wrote = false;
+    if (keep_in_memory) {
+        slot.frame8.clear();
+        slot.frame_w = slot.frame_h = 0;
+        wrote = materialise_rgba8(result, grade, &slot.frame8, &rw, &rh, &grade_ms);
+        if (wrote) {
+            slot.frame_w = rw;
+            slot.frame_h = rh;
+        } else {
+            slot.frame8.clear();
+        }
+        rgba_path.clear();
+    } else {
+        wrote = write_rgba8(result, rgba_path, grade, &rw, &rh, &grade_ms);
+    }
     const double mat_wall_ms = now_ms() - t_mat0;
     const double materialise_ms = mat_wall_ms > grade_ms ? mat_wall_ms - grade_ms : 0.0;
     const double result_ms = result.elapsed_ms;
@@ -1471,6 +1657,16 @@ napi_value RenderSession(napi_env env, napi_callback_info info) {
     const spk_status pst = spk_progress(slot.session, result.progress_id, &progress_json);
     const std::string progress = (pst == SPK_OK && progress_json) ? progress_json : "{}";
     if (progress_json) spk_string_free(progress_json);
+    // v0.55.0 / N1：片门在成片画布上的位置（`spk_overscan_geometry`，RFC-032），随渲染回包带回去。
+    // 开着边框时成片比原图多一圈片基，对比视图要把原图只铺在「画面区」上才对得齐。
+    // 这里本来就在渲染线程、本来就持着 `g_mu`，多一次纯读（不渲染、只拿会话锁读布局）——
+    // 所以**不需要**单独的 NAPI 查询，UI 线程也就不会为它去等 `g_mu`。
+    // 边框关 / 引擎没给：`{"valid":false}`，ArkTS 侧按「没有画面区」走原来的整幅对齐。
+    char* overscan_json = nullptr;
+    const spk_status ost = spk_overscan_geometry(slot.session, &overscan_json);
+    const std::string overscan =
+        (ost == SPK_OK && overscan_json) ? overscan_json : "{\"valid\":false}";
+    if (overscan_json) spk_string_free(overscan_json);
     const int reprint = int(result.reprint);
     if (wrote) slot.ready_tiers.insert(tier);
 
@@ -1531,7 +1727,7 @@ napi_value RenderSession(napi_env env, napi_callback_info info) {
                   "\"timings\":{\"convert_ms\":%.1f,\"open_ms\":%.1f,"
                   "\"engine_ms\":%.1f,\"render_wall_ms\":%.1f,"
                   "\"materialise_ms\":%.1f,\"grade_ms\":%.1f,\"total_ms\":%.1f},"
-                  "\"progress\":%s,"
+                  "\"progress\":%s,\"overscan\":%s,\"in_memory\":%s,"
                   "\"rgba_path\":\"%s\",\"log_path\":\"%s\"}",
                   tier.c_str(), rw, rh, result_ms, reprint,
                   static_cast<unsigned long long>(total_bytes), grade_ms,
@@ -1539,7 +1735,7 @@ napi_value RenderSession(napi_env env, napi_callback_info info) {
                   curves_on(grade) ? "true" : "false", hsl_on(grade) ? "true" : "false",
                   slot.open_convert_ms, slot.open_ms, result_ms, wall_ms, materialise_ms,
                   grade_ms, slot.open_convert_ms + slot.open_ms + wall_ms,
-                  progress.c_str(),
+                  progress.c_str(), overscan.c_str(), keep_in_memory ? "true" : "false",
                   json_escape(rgba_path).c_str(), json_escape(log_path).c_str()));
 }
 
@@ -1553,12 +1749,12 @@ napi_value RenderSession(napi_env env, napi_callback_info info) {
 //   的事（FR-104②），A6 的判据就是「日志里没有 render 行」。
 // ---------------------------------------------------------------------------
 napi_value Regrade(napi_env env, napi_callback_info info) {
-    size_t argc = 7;
-    napi_value args[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    size_t argc = 8;
+    napi_value args[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     if (argc < 4) {
         return make_string(env,
-            "{\"ok\":false,\"stage\":\"args\",\"error\":\"regrade(token, tier, grade, logPath, lgg?, curves?, hsl?)\"}");
+            "{\"ok\":false,\"stage\":\"args\",\"error\":\"regrade(token, tier, grade, logPath, lgg?, curves?, hsl?, inMemory?)\"}");
     }
     const std::string token = get_string_arg(env, args[0]);
     const std::string tier = get_string_arg(env, args[1]);
@@ -1581,6 +1777,9 @@ napi_value Regrade(napi_env env, napi_callback_info info) {
     if (argc >= 5) read_lgg(env, args[4], &grade);
     if (argc >= 6) read_curves(env, args[5], &grade);
     if (argc >= 7) read_hsl(env, args[6], &grade);
+    // 第 8 参（v0.54.1 / B3）：live 档不落盘，帧留在内存给 `takeFrame`。
+    bool in_memory = false;
+    if (argc >= 8) napi_get_value_bool(env, args[7], &in_memory);
 
     std::lock_guard<std::mutex> lock(g_mu);
     auto it = g_sessions.find(token);
@@ -1600,9 +1799,16 @@ napi_value Regrade(napi_env env, napi_callback_info info) {
     const double t0 = now_ms();
     latent_grade::rgba16_to_rgba8(slot.grade16.data(), slot.grade_stride, rw, rh, grade,
                                   rgba8.data());
-    const std::string rgba_path = log_path + ".rgba";
+    std::string rgba_path = log_path + ".rgba";
     bool wrote = false;
-    {
+    if (in_memory && tier == "live") {
+        // B3：滑杆/撤销这条路也要去文件化 —— 它比 render 更频繁（每次松手一帧）。
+        slot.frame8 = std::move(rgba8);
+        slot.frame_w = rw;
+        slot.frame_h = rh;
+        rgba_path.clear();
+        wrote = true;
+    } else {
         std::ofstream out(rgba_path, std::ios::binary | std::ios::trunc);
         if (out) {
             out.write(reinterpret_cast<const char*>(rgba8.data()), std::streamsize(rgba8.size()));
@@ -1711,6 +1917,124 @@ napi_value GradeRgba8(napi_env env, napi_callback_info info) {
                   curves_on(grade) ? "true" : "false", hsl_on(grade) ? "true" : "false"));
 }
 
+// ---------------------------------------------------------------------------
+// v0.54.0 / B1：`renderProgress(token)` —— 渲染进行中读引擎的真实进度快照。
+//
+// 刻意**不拿 `g_mu`**（渲染全程持有它，拿了就等于等渲染结束，进度永远是 0 或 100）。
+// 引擎的 `spk_progress` 自己有一把 progress mutex，与渲染线程的写入互斥，
+// 因此这里只负责会话生命周期（见 `acquire_active`）。
+//
+// 返回：`{"ok":true,"stage":"...","pct":12.3,...}`（引擎快照原样透出）；
+// 没有在途渲染 / token 不匹配：`{"ok":false,"stage":"idle"}`。
+// ---------------------------------------------------------------------------
+napi_value RenderProgress(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    const uint64_t token = argc >= 1 ? token_number(get_string_arg(env, args[0])) : 0;
+    spk_session* s = acquire_active(token);
+    if (s == nullptr) {
+        return make_string(env, "{\"ok\":false,\"stage\":\"idle\"}");
+    }
+    char* json = nullptr;
+    const spk_status st = spk_progress(s, "", &json);
+    std::string body;
+    if (st == SPK_OK && json != nullptr) {
+        body = json;
+        spk_string_free(json);
+    } else {
+        release_active();
+        return make_string(env, fmt_string("{\"ok\":false,\"stage\":\"progress\",\"status\":%d}",
+                                           int(st)));
+    }
+    release_active();
+    // 引擎 JSON 一定以 '{' 开头：拼上 ok 直接返回，避免二次解析/二次分配。
+    if (body.size() >= 2 && body.front() == '{') body.erase(body.begin());
+    return make_string(env, "{\"ok\":true," + body);
+}
+
+// ---------------------------------------------------------------------------
+// v0.54.0 / B2：`cancelRender(token)` —— 取消在途渲染。
+//
+// 与进度同一条生命周期规则（不拿 `g_mu`，靠 `g_active` 的租约）。引擎在下一个节点
+// 边界退出并返回 `SPK_ERR_CANCELLED`，`RenderSession` 原样把失败回给 ArkTS，
+// 由 `EditorVM` 按「被超车」处理（不发布旧帧、不报错）。
+// ---------------------------------------------------------------------------
+napi_value CancelRender(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    const uint64_t token = argc >= 1 ? token_number(get_string_arg(env, args[0])) : 0;
+    spk_session* s = acquire_active(token);
+    if (s == nullptr) {
+        return make_string(env, "{\"ok\":true,\"cancelled\":false,\"stage\":\"idle\"}");
+    }
+    spk_cancel(s, "");
+    release_active();
+    return make_string(env, "{\"ok\":true,\"cancelled\":true}");
+}
+
+// ---------------------------------------------------------------------------
+// v0.54.1 / B3：`takeFrame(token)` -> ArrayBuffer | null —— 把 live 档那一帧
+// **零拷贝**交出去，替掉「写 <log>.rgba 再读回来」。
+//
+// 为什么是 external ArrayBuffer：`napi_create_external_arraybuffer` 让 JS 直接看到
+// 我们自己 malloc/vector 的那块内存，不做整帧拷贝；所有权随 finalizer 交给 ArkTS，
+// 由 GC 在 PixelMap 用完（`createPixelMapSync` 会拷进 PixelMap 的私有内存）后释放。
+// 这里把 vector **move 进堆上的一小块持有者**，所以 takeFrame 之后 slot.frame8 为空，
+// 重复调用只会拿到 null（不会把同一帧交两次）。
+static void free_owned_frame(napi_env /*env*/, void* /*data*/, void* hint) {
+    delete static_cast<std::vector<unsigned char>*>(hint);
+}
+
+napi_value TakeFrame(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) {
+        napi_throw_error(env, "5401", "takeFrame(token)");
+        return nullptr;
+    }
+    const std::string token = get_string_arg(env, args[0]);
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_sessions.find(token);
+    if (it == g_sessions.end() || it->second.frame8.empty()) {
+        napi_value nil = nullptr;
+        napi_get_null(env, &nil);
+        return nil;
+    }
+    SessionSlot& slot = it->second;
+    auto* holder = new std::vector<unsigned char>(std::move(slot.frame8));
+    slot.frame8.clear();
+    const size_t len = holder->size();
+    napi_value ab = nullptr;
+    const napi_status st = napi_create_external_arraybuffer(
+        env, holder->data(), len, free_owned_frame, holder, &ab);
+    if (st != napi_ok) {
+        delete holder;
+        napi_throw_error(env, "5402", "could not wrap the frame buffer");
+        return nullptr;
+    }
+    return ab;
+}
+
+napi_value FrameSize(napi_env env, napi_callback_info info) {
+    // `{width, height}` of the frame currently held in memory (0,0 = none).
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) return make_string(env, "{\"ok\":false,\"error\":\"frameSize(token)\"}");
+    const std::string token = get_string_arg(env, args[0]);
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_sessions.find(token);
+    if (it == g_sessions.end()) {
+        return make_string(env, "{\"ok\":false,\"stage\":\"session\"}");
+    }
+    return make_string(env, fmt_string("{\"ok\":true,\"width\":%u,\"height\":%u,\"bytes\":%zu}",
+                                       it->second.frame_w, it->second.frame_h,
+                                       it->second.frame8.size()));
+}
+
 napi_value CloseSession(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
@@ -1723,6 +2047,9 @@ napi_value CloseSession(napi_env env, napi_callback_info info) {
     if (it == g_sessions.end()) {
         return make_string(env, "{\"ok\":true,\"closed\":false}");
     }
+    // B1/B2：先撤回在途句柄再释放。轮询/取消只拿租约不拿 g_mu，所以这里必须等它们放手，
+    // 否则 `spk_progress` 会在已释放的会话上跑（use-after-free）。
+    withdraw_active();
     if (it->second.session) spk_session_release(it->second.session);
     g_sessions.erase(it);
     return make_string(env, "{\"ok\":true,\"closed\":true}");
@@ -2026,6 +2353,121 @@ napi_value RenderDI(napi_env env, napi_callback_info info) {
         tagging == latent_di::Tagging::kLinearDi ? "linear" : "srgb", engine_reply.c_str()));
 }
 
+// exportDng(token, dngPath, logPath[, meta[, mode]]) -> JSON.
+//
+// G7：把会话负片渲成 DI 帧，再落成**线性** DNG。像素来源与 renderDI 完全相同
+// （`spk_render_digital_intermediate` 的 rgba16），区别只在落盘器：
+//   * DNG 是 LinearRaw，必须装线性光，所以写盘前用 Cineon 的精确反函数解码
+//     （`dng_writer.h` / `core/digital_intermediate.hpp:56`），不做 sRGB 编码；
+//   * 16bit、未压缩、3 通道、RowsPerStrip=64 流式写（24 MP 峰值只多一个 2.3 MB 条带）。
+// `mode` 缺省 `linear`（生产路径）；`code` 把 Cineon 码原样装进 DNG，仅供对照/排查。
+napi_value ExportDng(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value args[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 3) {
+        return make_string(env,
+            "{\"ok\":false,\"stage\":\"args\",\"error\":\"exportDng(token, dngPath, logPath[, meta[, mode]])\"}");
+    }
+    const std::string token = get_string_arg(env, args[0]);
+    const std::string dng_path = get_string_arg(env, args[1]);
+    const std::string log_path = get_string_arg(env, args[2]);
+    // 与 RenderDI 同一套 10 段竖线格式（make|model|software|description|date_time|…）。
+    latent_di::Meta meta;
+    bool has_meta = false;
+    if (argc >= 4) {
+        const std::string packed = get_string_arg(env, args[3]);
+        if (!packed.empty()) {
+            std::string* slots[10] = {&meta.make, &meta.model, &meta.software, &meta.description,
+                                      &meta.date_time, &meta.exposure_time, &meta.f_number,
+                                      &meta.iso, &meta.focal_length, &meta.lens_model};
+            size_t at = 0;
+            for (int i = 0; i < 10 && at <= packed.size(); ++i) {
+                const size_t bar = packed.find('|', at);
+                const size_t end = bar == std::string::npos ? packed.size() : bar;
+                *slots[i] = packed.substr(at, end - at);
+                at = end + 1;
+            }
+            has_meta = !meta.date_time.empty();
+        }
+    }
+    if (!is_ascii_path(dng_path) || !is_ascii_path(log_path)) {
+        return make_string(env,
+            "{\"ok\":false,\"stage\":\"args\",\"error\":\"dngPath/logPath must be ASCII\"}");
+    }
+    latent_dng::Options opt;
+    opt.decode_cineon = true;
+    if (argc >= 5 && get_string_arg(env, args[4]) == "code") {
+        opt.decode_cineon = false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_sessions.find(token);
+    if (it == g_sessions.end()) {
+        return make_string(env,
+            "{\"ok\":false,\"stage\":\"session\",\"error\":\"unknown session token\"}");
+    }
+
+    std::FILE* log = std::fopen(log_path.c_str(), "a");
+    const double start = now_ms();
+    g_last_log_path = log_path;
+    log_line(log, start, "exportDng", "token=%s out=%s mode=%s", token.c_str(),
+             dng_path.c_str(), opt.decode_cineon ? "linear" : "code");
+
+    spk_result result{};
+    char* out_json = nullptr;
+    const double t0 = now_ms();
+    const spk_status st = spk_render_digital_intermediate(it->second.session, &result, &out_json);
+    const double render_ms = now_ms() - t0;
+    if (st != SPK_OK) {
+        const std::string error = engine_error(g_engine);
+        if (out_json) spk_string_free(out_json);
+        log_line(log, start, "exportDng", "FAILED status=%d in %.1f ms: %s", int(st), render_ms,
+                 error.c_str());
+        if (log) std::fclose(log);
+        return make_string(env, "{\"ok\":false,\"stage\":\"digital_intermediate\",\"status\":" +
+                                    std::to_string(int(st)) + ",\"error\":\"" + json_escape(error) +
+                                    "\"}");
+    }
+    const std::string engine_reply = out_json ? out_json : "{}";
+    if (out_json) spk_string_free(out_json);
+
+    const double t_write0 = now_ms();
+    uint64_t bytes = 0;
+    double mean_code[3] = {0.0, 0.0, 0.0};
+    std::string write_error;
+    std::string dng_log;
+    const bool wrote = latent_dng::write_dng16(
+        result.rgba16, result.width, result.height, int32_t(result.row_stride_px), dng_path, &bytes,
+        mean_code, has_meta ? &meta : nullptr, opt, &write_error, &dng_log);
+    const double write_ms = now_ms() - t_write0;
+    const uint32_t rw = result.width;
+    const uint32_t rh = result.height;
+    spk_result_free(&result);
+
+    log_line(log, start, "exportDng",
+             "%s %ux%u engine %.1f ms write %.1f ms %s mean_code=%.4f,%.4f,%.4f encoding=%s",
+             wrote ? "OK" : "WRITE FAILED", rw, rh, render_ms, write_ms,
+             dng_log.empty() ? write_error.c_str() : dng_log.c_str(), mean_code[0], mean_code[1],
+             mean_code[2], engine_reply.c_str());
+    if (log) std::fclose(log);
+    if (!wrote) {
+        return make_string(env, "{\"ok\":false,\"stage\":\"dng\",\"error\":\"" +
+                                    json_escape(write_error.empty() ? "DNG could not be written"
+                                                                    : write_error) +
+                                    "\"}");
+    }
+
+    return make_string(env, fmt_string(
+        "{\"ok\":true,\"width\":%u,\"height\":%u,\"bytes\":%llu,\"path\":\"%s\","
+        "\"elapsed_ms\":%.1f,\"mean_code\":[%.5f,%.5f,%.5f],\"linear\":%s,\"mode\":\"%s\","
+        "\"log\":\"%s\",\"engine\":%s}",
+        rw, rh, static_cast<unsigned long long>(bytes), json_escape(dng_path).c_str(), render_ms,
+        mean_code[0], mean_code[1], mean_code[2], opt.decode_cineon ? "true" : "false",
+        opt.decode_cineon ? "linear" : "code", json_escape(dng_log).c_str(),
+        engine_reply.c_str()));
+}
+
 // exportCube(printStock, cubePath) -> JSON.
 //
 // The 33^3 table the engine already bakes and validates (设计文档 §3.5), not
@@ -2133,12 +2575,20 @@ napi_value Init(napi_env env, napi_value exports) {
         {"regrade", nullptr, Regrade, nullptr, nullptr, nullptr, napi_default, nullptr},
         // mock 预览用：8bit 就地调色（展开 <<8，中性逐字节不变）
         {"gradeRgba8", nullptr, GradeRgba8, nullptr, nullptr, nullptr, napi_default, nullptr},
+        // v0.54.0 / B1 + B2：渲染期真进度与取消（都不拿 g_mu）
+        {"renderProgress", nullptr, RenderProgress, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cancelRender", nullptr, CancelRender, nullptr, nullptr, nullptr, napi_default, nullptr},
+        // v0.54.1 / B3：live 帧零拷贝回传（配合 render 的第 9 个参数 inMemory）
+        {"takeFrame", nullptr, TakeFrame, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"frameSize", nullptr, FrameSize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"closeSession", nullptr, CloseSession, nullptr, nullptr, nullptr, napi_default, nullptr},
         // v0.49.2 / P-C：离场显式归还空闲显存池（保留池策略的配套）
         {"trimPool", nullptr, TrimPool, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"solve", nullptr, SolveSession, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sceneLatitude", nullptr, SceneLatitude, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"renderDI", nullptr, RenderDI, nullptr, nullptr, nullptr, napi_default, nullptr},
+        // G7：线性 DNG（16bit、未压缩、LinearRaw）
+        {"exportDng", nullptr, ExportDng, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"encodeJpeg444", nullptr, EncodeJpeg444, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"exportCube", nullptr, ExportCube, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"memoryReport", nullptr, MemoryReport, nullptr, nullptr, nullptr, napi_default, nullptr},

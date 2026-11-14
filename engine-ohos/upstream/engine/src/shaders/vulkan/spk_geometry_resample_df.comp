@@ -73,6 +73,17 @@ vec2 df_mul_f(vec2 a, float b) {
     return quick_two_sum(p.x, lo);
 }
 
+// One Newton step past the float32 quotient, then the residual of the first
+// quotient: enough for a quotient whose error is below the pair's low word.
+vec2 df_div(vec2 a, vec2 b) {
+    precise float q1 = a.x / b.x;
+    vec2 r = df_sub(a, df_mul_f(b, q1));
+    precise float q2 = r.x / b.x;
+    r = df_sub(r, df_mul_f(b, q2));
+    precise float q3 = r.x / b.x;
+    return df_add(quick_two_sum(q1, q2), vec2(q3, 0.0));
+}
+
 vec2 pair_at(uint index) {
     return vec2(geometry.value[2u * index], geometry.value[2u * index + 1u]);
 }
@@ -100,6 +111,24 @@ void main() {
     vec2 ca = pair_at(6u), sa = pair_at(7u);
     vec2 fx = df_add(pair_at(4u), df_sub(df_mul(px, ca), df_mul(py, sa)));
     vec2 fy = df_add(pair_at(5u), df_add(df_mul(px, sa), df_mul(py, ca)));
+    // Keystone (155-透视与多帧方案.md §3): the crop mapping above already
+    // produced the output pixel's position in the uncropped frame's pixel
+    // space, so normalising it is the "dst -> crop normalised" step, and H is
+    // the output-normalised -> source-normalised homography. Pairs 8..16 are
+    // the 3x3 in row-major order. Flag off means the block is skipped entirely,
+    // so the identity render keeps the exact arithmetic it had before.
+    if (meta.value[6] != 0u) {
+        vec2 nx = df_div(df_add(fx, vec2(0.5, 0.0)), vec2(float(sw), 0.0));
+        vec2 ny = df_div(df_add(fy, vec2(0.5, 0.0)), vec2(float(sh), 0.0));
+        vec2 den = df_add(df_add(df_mul(pair_at(14u), nx), df_mul(pair_at(15u), ny)),
+                          pair_at(16u));
+        vec2 sx = df_add(df_add(df_mul(pair_at(8u), nx), df_mul(pair_at(9u), ny)),
+                         pair_at(10u));
+        vec2 sy = df_add(df_add(df_mul(pair_at(11u), nx), df_mul(pair_at(12u), ny)),
+                         pair_at(13u));
+        fx = df_sub(df_mul_f(df_div(sx, den), float(sw)), vec2(0.5, 0.0));
+        fy = df_sub(df_mul_f(df_div(sy, den), float(sh)), vec2(0.5, 0.0));
+    }
     float w1 = float(sw) - 1.0, h1 = float(sh) - 1.0;
     float x0f, y0f;
     precise float tx, ty;

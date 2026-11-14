@@ -10,20 +10,23 @@
  * - 失败**不返回空**：把内置样张原图复制成 `_fallback.jpg` 返回，卡片至少不是白块。
  * - 缓存键 = 配方正文 JSON + 样张 id + 实现版本，正文改一个字就重渲。
  */
+import { normalizeSpace } from '../model/colorSpace';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
-import { closeSession, engineStatus, initEngine, openSession, renderSession, setSessionParams } from './engineService';
+import { closeSession, engineStatusAsync, initEngine, openSession, renderSession, setSessionParams } from './engineService';
 import { DEFAULT_FILM_ID, defaultPaperFor, findFilm, isCompatible, findPaper } from '../model/materials';
 import { PreparedImage, prepareImage } from './imageService';
-import { NEUTRAL_FRAME, normalizeFrame, frameJson, FRAME_FORMATS, FrameFormat, FrameParams } from '../model/frameParams';
+import { frameForEngine, NEUTRAL_FRAME, normalizeFrame, frameJson, FRAME_FORMATS, FrameFormat, FrameParams } from '../model/frameParams';
 import { geometryJson, isNeutralGeometry, parseGeometry } from '../model/geometryParams';
 import { localJson, normalizeLocalAdjust } from '../model/localAdjust';
-import { normalizePrint, printJson } from '../model/printParams';
+import { FILTER_SHIFT_SCALE } from '../model/printParams';
+import { sessionPrintJson } from '../model/batchMath';
+import { PreviewFile, pickPresetPreview } from '../model/previewCache';
 import { NEUTRAL_SHOOT, normalizeShoot, shootJson } from '../model/shootParams';
 import { parseCurves, parseGrade, parseHsl, parseLgg, curveToArray, gradeToArray, hslToArray, lggToArray } from '../model/gradeParams';
 import { PresetBody } from '../model/preset';
-import { ensureResources } from './resourceService';
+import { ensureResourcesAsync } from './resourceService';
 import { LogService } from './logService';
 import { RenderParams } from '../model/types';
 import { beginTempWrite, endTempWrite } from './storageService';
@@ -53,6 +56,11 @@ export interface PresetPreviewResult {
   height: number;
   cached: boolean;
   error: string;
+  /**
+   * true = 这张是同一配方**旧正文**的缓存，只是占位：服务已经按当前正文入队重渲，
+   * 渲完会用新图再回调一次。UI 照常显示即可，不要把它当最终结果缓存。
+   */
+  stale?: boolean;
 }
 
 export type PresetPreviewStage = 'cache' | 'sample' | 'none';
@@ -63,6 +71,14 @@ interface PreviewTask {
   callback: (result: PresetPreviewResult) => void;
   /** m8：入队时的代际；cancel() 后旧任务不再写盘/回调。 */
   epoch: number;
+  /** 入队时已经先给 UI 显示了一张旧图：重渲失败时不再降级成样张。 */
+  hasStale: boolean;
+}
+
+/** `findOnDisk` 的结果：精确命中 + 可当占位的旧图。 */
+interface DiskLookup {
+  exact: CachedEntry | null;
+  stale: CachedEntry | null;
 }
 
 interface CachedEntry {
@@ -160,26 +176,41 @@ class PresetPreviewService {
 
     const hit = this.paths.get(key);
     if (hit !== undefined) {
-      this.logStage(key, 'cache', 'memory-hit');
-      callback(this.resultOf(key, hit, true, ''));
-      return;
+      // 内存表的键只有 id：同一配方改了正文再请求时，表里那张是旧正文的图，不能算命中。
+      if (hit.path.startsWith(`${this.dir}/${this.keyStem(key, body)}_`)) {
+        this.logStage(key, 'cache', 'memory-hit');
+        callback(this.resultOf(key, hit, true, ''));
+        return;
+      }
+      this.paths.delete(key);
     }
     const disk = this.findOnDisk(key, body);
-    if (disk !== null) {
-      this.paths.set(key, disk);
+    if (disk.exact !== null) {
+      this.paths.set(key, disk.exact);
       this.logStage(key, 'cache', 'disk-hit');
-      callback(this.resultOf(key, disk, true, ''));
+      callback(this.resultOf(key, disk.exact, true, ''));
       return;
+    }
+    // 审计 8：同一 id 的旧图（正文改过 / 实现版本变了）只当**占位**先显示——
+    // 不写内存表、照常入队按精确键重渲；渲完再回调一次新图并删掉旧文件。
+    // 原来这里把旧图当正式缓存返回，卡片永远停在旧效果上。
+    const hasStale = disk.stale !== null;
+    if (disk.stale !== null) {
+      this.logStage(key, 'cache', 'disk-stale-placeholder');
+      const placeholder = this.resultOf(key, disk.stale, true, '');
+      placeholder.stale = true;
+      callback(placeholder);
     }
 
     this.holders.set(key, callback);
     for (let i = 0; i < this.queue.length; i++) {
       if (this.queue[i].key === key) {
         this.queue[i].body = body;
+        this.queue[i].hasStale = this.queue[i].hasStale || hasStale;
         return;
       }
     }
-    this.queue.push({ key: key, body: body, callback: callback, epoch: this.epoch });
+    this.queue.push({ key: key, body: body, callback: callback, epoch: this.epoch, hasStale: hasStale });
     this.pump();
   }
 
@@ -201,6 +232,7 @@ class PresetPreviewService {
     this.raw = null;
     this.sourceError = '';
     this.paths.clear();
+    this.fallbackPath = '';
     this.dir = '';
     this.context = null;
     this.engineChecked = false;
@@ -238,12 +270,14 @@ class PresetPreviewService {
         // 已存在
       }
       const params: RenderParams = {
-        input_color_space: 'sRGB',
+        // v0.54.0 审计 A11：与编辑器 / 批量一致，按用户设置的输入色域开会话。
+        input_color_space: normalizeSpace(AppStorage.get<string>('inputSpace')),
         output_color_space: 'sRGB',
         film_stock: task.body.filmId === 'none' ? DEFAULT_FILM_ID : task.body.filmId,
         film_bypass: task.body.filmId === 'none',
         print_stock: printId,
-        preview_long_edge: PREVIEW_PARAM_LONG_EDGE
+        preview_long_edge: PREVIEW_PARAM_LONG_EDGE,
+        filter_shift_scale: FILTER_SHIFT_SCALE
       };
       const opened = await openSession(small.rgba, small.width, small.height, this.logPath, params);
       if (!opened.ok || (opened.token ?? '').length === 0) {
@@ -273,17 +307,27 @@ class PresetPreviewService {
       LogService.append(this.logPath, TAG,
         `id=${task.key} stage=cache reason=rendered wall_ms=${Date.now() - started}`);
       this.notify(task.key, this.resultOf(task.key, entry, false, ''));
+      // 新图已经交给 UI：同一 id 的旧正文缓存没用了，删掉（否则每改一次配方就多留一张）。
+      this.pruneStale(task.key, task.body);
     } catch (error) {
       if (task.epoch !== this.epoch) return;
       const msg = messageOf(error);
       console.error(`${TAG} fail key=${task.key} ${msg}`);
-      // m9：不再复制一份 `preset-previews/_fallback_*.jpg` —— UI 的 sample 分支直接用
-      // `$rawfile(PRESET_SAMPLE_RAWFILE)`，副本从未被引用，只是多一份永久文件。
-      if (this.raw !== null) {
+      if (task.hasStale) {
+        // 已经有旧图占位：重渲失败就让它继续显示，不降级成样张（下次请求还会再试）。
+        this.logStage(task.key, 'cache', `stale-kept ${msg}`);
+        this.holders.delete(task.key);
+        return;
+      }
+      // m9 的原注释（已废止）：此前失败只回 `stage=sample` + 空 path，UI 无图可画；
+      // 本设备编辑器里引擎被主会话占着时必然空白。现在三级回退**落一张真文件**：
+      // 内置样张原字节复制成 `preset-previews/_fallback.jpg`，path 非空，卡片 2 s 内可见。
+      const fallback = this.ensureFallback();
+      if (fallback.length > 0) {
         // 二级回退：样张占位 + stage=sample（UI 必须叠「示例」角标，不能冒充配方效果）。
         this.logStage(task.key, 'sample', msg);
         this.notify(task.key, {
-          key: task.key, ok: false, stage: 'sample', path: '',
+          key: task.key, ok: false, stage: 'sample', path: fallback,
           width: 0, height: 0, cached: false, error: msg
         });
       } else {
@@ -307,9 +351,11 @@ class PresetPreviewService {
 
   private async applyDelta(token: string, body: PresetBody, frame: FrameParams): Promise<void> {
     const parts: string[] = [];
-    pushObject(parts, printJson(normalizePrint(body.print)));
+    // 配方正文没有 neutralManual：套用后编辑器按「没手调」处理、中性滤镜跟引擎查表走，
+    // 预览也一样——不把正文里存的中性读数当用户值下发（与批量同一个纯函数）。
+    pushObject(parts, sessionPrintJson(body.print, false, Number.NaN, Number.NaN, Number.NaN));
     pushObject(parts, shootJson(normalizeShoot(body.shoot ?? NEUTRAL_SHOOT)));
-    pushObject(parts, frameJson(frame));
+    pushObject(parts, frameJson(frameForEngine(frame, AppStorage.get<boolean>('experimentalUi') ?? true)));
     // M5：卡片预览必须反映局部调整与几何（与「套用后」一致）；关闭/中性时零开销。
     pushObject(parts, localJson(normalizeLocalAdjust(body.localAdjust)));
     const geom = parseGeometry(body.geometry);
@@ -341,12 +387,64 @@ class PresetPreviewService {
     return this.source;
   }
 
+  /** 上一次写好的 `_fallback.jpg`（目录变了/文件被删就重写）。 */
+  private fallbackPath: string = '';
+
+  /**
+   * 二级回退：把内置样张的**原字节**复制成 `${dir}/_fallback.jpg`，返回可读路径。
+   * 与市场 `PRESET_SAMPLE_RAWFILE` 同一张图、同一口径（stage=sample + 「示例」角标）；
+   * 区别只是这里给的是文件路径，因为编辑器弹层不像市场那样能直接 `$rawfile`。
+   * 注意：**不入 `paths` 内存缓存**，下次请求还会先试真渲，渲染成功就覆盖成真图。
+   */
+  private ensureFallback(): string {
+    const raw = this.raw;
+    if (raw === null || this.dir.length === 0) return '';
+    const path = `${this.dir}/_fallback.jpg`;
+    if (this.fallbackPath === path) {
+      try {
+        if (fs.statSync(path).size > 1024) return path;
+      } catch (error) {
+        // 文件被清掉了，下面重写
+      }
+    }
+    try {
+      fs.mkdirSync(this.dir, true);
+    } catch (error) {
+      // 已存在
+    }
+    const tmp = `${path}.tmp`;
+    beginTempWrite();
+    let out: fs.File | null = null;
+    try {
+      if (raw.byteLength <= 0) throw new Error('empty sample');
+      out = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      fs.writeSync(out.fd, raw, { offset: 0, length: raw.byteLength });
+      fs.closeSync(out);
+      out = null;
+      fs.renameSync(tmp, path);
+      this.fallbackPath = path;
+      return path;
+    } catch (error) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch (inner) {
+        // tmp 可能还没建出来
+      }
+      LogService.append(this.logPath, TAG, `fallback fail ${messageOf(error)}`);
+      return '';
+    } finally {
+      if (out !== null) fs.closeSync(out);
+      endTempWrite();
+    }
+  }
+
   /** 市场页/配方页可能没进过编辑器，引擎没 init 就自己补一次。 */
   private async ensureEngine(): Promise<void> {
     if (this.engineChecked) return;
     let ready = false;
     try {
-      ready = engineStatus().ok;
+      // 审计 10b：engineStatus 要拿 native 的 g_mu，首页预热持锁约 1 s；同步调会卡 UI。
+      ready = (await engineStatusAsync()).ok;
     } catch (error) {
       ready = false;
     }
@@ -356,56 +454,81 @@ class PresetPreviewService {
     }
     const context = this.context;
     if (context === null) throw new Error('engine 未 init，且没有 context');
-    if (this.resourcesDir.length === 0) this.resourcesDir = ensureResources(context).dir;
+    if (this.resourcesDir.length === 0) this.resourcesDir = (await ensureResourcesAsync(context)).dir;
     const init = await initEngine(this.resourcesDir);
     if (!init.ok) throw new Error(`engine init ${init.stage ?? '?'}: ${init.error ?? 'failed'}`);
     this.engineChecked = true;
     LogService.append(this.logPath, TAG, `engine init resources=${this.resourcesDir}`);
   }
 
-  /** 缓存键里带配方内容指纹；正文改动后旧图自然失配。 */
-  private keyStem(key: string, body: PresetBody): string {
-    return `${safeKey(key)}_${shortHash(`${key}|${JSON.stringify(body)}|${CACHE_VERSION}`)}`;
+  /** 正文指纹：正文或实现版本改动后旧图自然失配。 */
+  private bodyHash(key: string, body: PresetBody): string {
+    return shortHash(`${key}|${JSON.stringify(body)}|${CACHE_VERSION}`);
   }
 
-  private findOnDisk(key: string, body: PresetBody): CachedEntry | null {
-    if (this.dir.length === 0) return null;
-    const prefix = `${this.keyStem(key, body)}_`;
+  /** 缓存文件名主干 = `<safeKey>_<指纹>`（解析规则见 model/previewCache.ets）。 */
+  private keyStem(key: string, body: PresetBody): string {
+    return `${safeKey(key)}_${this.bodyHash(key, body)}`;
+  }
+
+  private listDir(): string[] {
+    if (this.dir.length === 0) return [];
     try {
-      const names: string[] = fs.listFileSync(this.dir);
-      for (let i = 0; i < names.length; i++) {
-        const name = names[i];
-        if (!name.startsWith(prefix) || !name.endsWith('.jpg')) continue;
-        const mid = name.substring(prefix.length, name.length - 4);
-        const parts = mid.split('x');
-        const width = parts.length === 2 ? Number.parseInt(parts[0], 10) : 0;
-        const height = parts.length === 2 ? Number.parseInt(parts[1], 10) : 0;
-        // M6：只认像样的 JPEG（>1 KB）；写一半/0 字节的坏缓存直接删掉重渲。
-        const full = `${this.dir}/${name}`;
-        let ok = false;
-        try {
-          ok = fs.statSync(full).size > 1024;
-        } catch (error) {
-          ok = false;
-        }
-        if (!ok) {
-          try {
-            fs.unlinkSync(full);
-          } catch (error) {
-            // 删不掉就跳过
-          }
-          continue;
-        }
-        return {
-          path: full,
-          width: Number.isFinite(width) ? width : 0,
-          height: Number.isFinite(height) ? height : 0
-        };
-      }
+      return fs.listFileSync(this.dir);
     } catch (error) {
       // 目录还不存在
+      return [];
     }
-    return null;
+  }
+
+  /**
+   * 精确键命中才算缓存；同一 id 的旧正文缓存只作为占位返回（由 `preview()` 决定怎么用）。
+   * 判定是纯函数 `pickPresetPreview`：按字段拆文件名，`abc` 不会再捡到 `abc_def` 的图。
+   */
+  private findOnDisk(key: string, body: PresetBody): DiskLookup {
+    const pick = pickPresetPreview(this.listDir(), safeKey(key), this.bodyHash(key, body));
+    const exact = pick.exact !== null ? this.usable(pick.exact) : null;
+    let stale: CachedEntry | null = null;
+    if (exact === null) {
+      for (let i = 0; i < pick.stale.length && stale === null; i++) stale = this.usable(pick.stale[i]);
+    }
+    return { exact: exact, stale: stale };
+  }
+
+  /** M6：只认像样的 JPEG（>1 KB）；写一半 / 0 字节的坏缓存直接删掉。 */
+  private usable(file: PreviewFile): CachedEntry | null {
+    const full = `${this.dir}/${file.name}`;
+    let ok = false;
+    try {
+      ok = fs.statSync(full).size > 1024;
+    } catch (error) {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        fs.unlinkSync(full);
+      } catch (error) {
+        // 删不掉就跳过
+      }
+      return null;
+    }
+    return { path: full, width: file.width, height: file.height };
+  }
+
+  /** 精确键的新图已落盘后，清掉同一 id 的旧正文缓存。 */
+  private pruneStale(key: string, body: PresetBody): void {
+    const pick = pickPresetPreview(this.listDir(), safeKey(key), this.bodyHash(key, body));
+    if (pick.exact === null) return;
+    for (let i = 0; i < pick.stale.length; i++) {
+      try {
+        fs.unlinkSync(`${this.dir}/${pick.stale[i].name}`);
+      } catch (error) {
+        // 删不掉不影响显示
+      }
+    }
+    if (pick.stale.length > 0) {
+      LogService.append(this.logPath, TAG, `id=${key} pruned_stale=${pick.stale.length}`);
+    }
   }
 
   private async writeJpeg(rgbaPath: string, width: number, height: number, path: string): Promise<void> {

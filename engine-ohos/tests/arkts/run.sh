@@ -17,6 +17,9 @@ cp "${SRC}/frameParams.ets" "${BUILD}/frameParams.ts"
 cp "${SRC}/paramSpec.ets" "${BUILD}/paramSpec.ts"
 sed -i "s#from '\./paramSpec'#from './paramSpec.ts'#; s#^import { SliderSpec }#import type { SliderSpec }#" "${BUILD}/frameParams.ts"
 cp "${SRC}/cropMath.ets" "${BUILD}/cropMath.ts"
+# 导入预算（G4/G5）：纯函数，只依赖 cropMath 的 fitPixelBudgetSize。
+cp "${SRC}/imageBudget.ets" "${BUILD}/imageBudget.ts"
+sed -i "s#from '\./cropMath'#from './cropMath.ts'#" "${BUILD}/imageBudget.ts"
 cp "${SRC}/errorText.ets" "${BUILD}/errorText.ts"
 cp "${SRC}/solveMath.ets" "${BUILD}/solveMath.ts"
 cp "${SRC}/colorSpace.ets" "${BUILD}/colorSpace.ts"
@@ -37,6 +40,8 @@ cp "${SRC}/splitMath.ets" "${BUILD}/splitMath.ts"
 cp "${SRC}/pageMotionMath.ets" "${BUILD}/pageMotionMath.ts"
 # 首页多选「全选 / 全不选」三态算法：纯字符串数组运算，无 @kit import。
 cp "${SRC}/selection.ets" "${BUILD}/selection.ts"
+# 同组多帧分组（B 选片）：EXIF 时间解析 / 3 秒聚类 / 导入同小时兜底，无 @kit import。
+cp "${SRC}/photoGroups.ets" "${BUILD}/photoGroups.ts"
 # R11 渲染中断：epoch 超车 / 单飞合并 / 防抖阈值 / 重试上限，纯数字与字符串，无 @kit import。
 cp "${SRC}/renderLifecycle.ets" "${BUILD}/renderLifecycle.ts"
 # 几何九键（v0.37.0）：中性判定 / 夹取 / 序列化 / 旋转后裁切坐标换算 / sameGeometry。
@@ -45,12 +50,18 @@ cp "${SRC}/geometryParams.ets" "${BUILD}/geometryParams.ts"
 cp "${SRC}/chipKeys.ets" "${BUILD}/chipKeys.ts"
 # 导出保存位置（2026-11-09 审核）：picker 返回值 → saved/canceled/failed 三态判定。
 cp "${SRC}/saveOutcome.ets" "${BUILD}/saveOutcome.ts"
+# 卡片 #5：诊断页「复制全部」的自检段落（纯字符串，无 @kit import）。
+cp "${SRC}/probeText.ets" "${BUILD}/probeText.ts"
+# 卡片 #51：草稿判定（纯数字/字符串，无 @kit import）。
+cp "${SRC}/draftPolicy.ets" "${BUILD}/draftPolicy.ts"
 
 echo "==> node ${BUILD}/frameParams.ts"
 cd "${HERE}"
 node --experimental-strip-types --no-warnings frameParams.test.mjs
 echo "==> node ${BUILD}/cropMath.ts"
 node --experimental-strip-types --no-warnings cropMath.test.mjs
+echo "==> node ${BUILD}/imageBudget.ts"
+node --experimental-strip-types --no-warnings imageBudget.test.mjs
 echo "==> node ${BUILD}/rawGuard.ts"
 node --experimental-strip-types --no-warnings rawGuard.test.mjs
 echo "==> node ${BUILD}/splitMath.ts"
@@ -107,8 +118,18 @@ node --experimental-strip-types --no-warnings motion.test.mjs
 echo "==> node ${BUILD}/selection.ts"
 node --experimental-strip-types --no-warnings selection.test.mjs
 
+echo "==> node ${BUILD}/photoGroups.ts"
+node --experimental-strip-types --no-warnings photoGroups.test.mjs
+
 echo "==> node ${BUILD}/renderLifecycle.ts"
 node --experimental-strip-types --no-warnings renderLifecycle.test.mjs
+# v0.54.0 / A2：换胶片不生效（快路径漏发 film_stock）的回归门禁：纯函数 + EditorVM 源码接线。
+echo "==> node filmSwitch.test.mjs"
+node --experimental-strip-types --no-warnings filmSwitch.test.mjs
+echo "==> node probeText.test.mjs"
+node --experimental-strip-types --no-warnings probeText.test.mjs
+echo "==> node draft.test.mjs"
+node --experimental-strip-types --no-warnings draft.test.mjs
 
 echo "==> node ${BUILD}/geometryParams.ts"
 node --experimental-strip-types --no-warnings geometryParams.test.mjs
@@ -173,3 +194,65 @@ cp "${SRC}/../services/tour.ets" "${BUILD}/tour.ts"
 sed -i "/^import .*@kit\./d" "${BUILD}/tour.ts"
 echo "==> node ${BUILD}/tourGeometry.ts + tour.ts"
 node --experimental-strip-types --no-warnings tour.test.mjs
+
+# ---- v0.54.0 审计 8 条（A2–A7 参数到不了引擎 / B1 分屏长按 / B12 刻度复用）----
+# 放最后：依赖 localAdjust.test.mjs 生成的 .build/localAdjust.ts 与第二组的 shootParams/printParams。
+echo "==> node auditFixes.test.mjs"
+node --experimental-strip-types --no-warnings auditFixes.test.mjs
+
+# ---- v0.54.0 第二批：性能速赢 + 导出 / 首页 / 市场 / 设置 / 编辑器剩余审计项 ----
+echo "==> node round2Fixes.test.mjs"
+node --experimental-strip-types --no-warnings round2Fixes.test.mjs
+
+# ---- v0.54.1：帧去文件化 / 调色核多线程 / 预热 / 解码下线程 / 死代码 ----
+echo "==> node v0541.test.mjs"
+node --experimental-strip-types --no-warnings v0541.test.mjs
+
+# ---- v0.55.0 FR-30：局部调色（色温 / 饱和）引擎到 UI 全链 ----
+echo "==> node v0550.test.mjs"
+node --experimental-strip-types --no-warnings v0550.test.mjs
+
+# ---- v0.55.0 home/import fixes: resource stamp, prewarm ordering, cancel vs failure, tour restart ----
+cp "${SRC}/resourceStamp.ets" "${BUILD}/resourceStamp.ts"
+echo "==> node homeImportFixes.test.mjs"
+node --experimental-strip-types --no-warnings homeImportFixes.test.mjs
+
+# ---- v0.55.0 重置 = 回默认值 + 审计 E–M：默认态纯函数 / 裁切重投影 / 背印字形 / VM 接线 ----
+# 放最后：依赖前面几组生成的 .build/{materials,printParams,shootParams,frameParams,gradeParams,geometryParams,localAdjust}.ts。
+cp "${SRC}/editorDefaults.ets" "${BUILD}/editorDefaults.ts"
+sed -i -E "s#from '\./(materials|printParams|shootParams|frameParams|gradeParams|geometryParams|localAdjust)'#from './\1.ts'#" "${BUILD}/editorDefaults.ts"
+echo "==> node resetDefault.test.mjs"
+node --experimental-strip-types --no-warnings resetDefault.test.mjs
+
+# ---- v0.55.0 batch/preset fixes: source EXIF kept, gate-crop plan, export edges, neutral filters, preview cache ----
+echo "==> node batchPresetFixes.test.mjs"
+node --experimental-strip-types --no-warnings batchPresetFixes.test.mjs
+
+# ---- v0.55.0 N2：曲线控制点原样下发，ArkTS evalCurve() 与 native curve_at_xy() 对拍 ----
+# 对拍表 engine-ohos/tests/grade_kernel/curve_parity_cases.h 由本测试 --write 生成；
+# 宿主 C++ 侧拿同一张表对 native：bash engine-ohos/tests/grade_kernel/run.sh
+echo "==> node curveParity.test.mjs"
+node --experimental-strip-types --no-warnings curveParity.test.mjs
+
+# v0.55.0 / N1：带边框时对比视图对齐（片门四角 → 画面区 → 原图摆放）
+echo "==> node pictureRect.test.mjs"
+node --experimental-strip-types --no-warnings pictureRect.test.mjs
+
+# v0.55.0 borderfix：片门取景（BUG-A/C/D）、失败提示清除（BUG-B）、重置提示（项 5）、裁切层落画面区（项 6）
+echo "==> node gateFrame.test.mjs"
+node --experimental-strip-types --no-warnings gateFrame.test.mjs
+
+# v0.55.0 leftover：缩略图带对齐画面区（项 2）、16bit 旧片门裁切迁移（项 3）、诊断页异步（项 4）、
+# 死代码（项 5）、安全模式提示 / regrade 日志（项 6）
+echo "==> node leftover.test.mjs"
+node --experimental-strip-types --no-warnings leftover.test.mjs
+
+# v0.55.0 diagfix：诊断页「永远读取中」根因（V2 带参 @Builder 不重建）+ 异步超时兜底 / 刷新代次
+cp "${SRC}/asyncGuard.ets" "${BUILD}/asyncGuard.ts"
+echo "==> node ${BUILD}/asyncGuard.ts"
+node --experimental-strip-types --no-warnings diagRefresh.test.mjs
+
+# v0.56.0 关于页「版本更新记录」：纯数据契约 + 页面注册 / 入口 / 转场的源码接线
+cp "${SRC}/changelog.ets" "${BUILD}/changelog.ts"
+echo "==> node ${BUILD}/changelog.ts"
+node --experimental-strip-types --no-warnings changelog.test.mjs

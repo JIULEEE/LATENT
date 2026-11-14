@@ -393,7 +393,12 @@ function sameJson(a: Object | undefined, b: Object | undefined): boolean {
  * 规则（逐条对应验收）：
  * 1. `preset` 里为 `undefined` 的字段 → 保留 `current` 的值；
  * 2. `grade` / `lgg` / `curves` / `hsl` → **整块覆盖**，不做逐键合并；
- * 3. 项目专属字段（`sourceWidth` / `sourceHeight` / `sourceBits` / 时间戳）永远用 `current`；
+ * 3. 项目专属字段（`sourceWidth` / `sourceHeight` / `sourceBits` / 时间戳，以及
+ *    `sourceExif` / `sourceUri` / `sourceBytes` / `sourceHash`）永远用 `current`——
+ *    配方只管「怎么显影」，不管「这张照片是谁」；漏带会让批量套配方把相机 EXIF 永久抹掉；
+ * 3b. `neutralManual` 跟着印相块走、`latitudeCurve` 跟着前期块走：配方给了那一块就回到
+ *    「没手调 / 没测过」（配方正文里没有这两个键，与编辑器套用后的状态一致），
+ *    配方没给那一块（保留 `current` 的参数）就连同它的标记一起保留；
  * 4. 三个布尔分别表示：前期层（shoot）、印相层（print）、调色层（grade+lgg+curves+hsl）是否变化。
  *
  * UI 只应拿 `merged` 做一次 rebuild，**绝不**按字段逐个 set。
@@ -417,6 +422,24 @@ export function applyPlan(current: Recipe, preset: PresetBody): ApplyPlan {
     createdAt: current.createdAt,
     updatedAt: current.updatedAt
   };
+  // 可选键只在有值时才写：`merged` 会被整份 JSON 序列化 / 深比较，凭空多出
+  // `sourceExif: undefined` 这类键会让「套回原配方 = 还原」不再成立。
+  // 源图信息（规则 3）：永远是当前项目的。
+  if (current.sourceExif !== undefined) merged.sourceExif = current.sourceExif;
+  if (current.sourceUri !== undefined) merged.sourceUri = current.sourceUri;
+  if (current.sourceBytes !== undefined) merged.sourceBytes = current.sourceBytes;
+  if (current.sourceHash !== undefined) merged.sourceHash = current.sourceHash;
+  // v0.55.0 leftover / 项 3：迁移标记描述的是这个项目，不是配方。
+  if (current.gateCropMigrated !== undefined) merged.gateCropMigrated = current.gateCropMigrated;
+  // 规则 3b：标记跟着它所描述的那一块参数走。
+  if (preset.print === undefined) {
+    if (current.neutralManual !== undefined) merged.neutralManual = current.neutralManual;
+  } else if (current.neutralManual === true) {
+    merged.neutralManual = false;
+  }
+  if (preset.shoot === undefined && current.latitudeCurve !== undefined) {
+    merged.latitudeCurve = current.latitudeCurve;
+  }
   const shootChanged = !sameJson(merged.shoot, current.shoot);
   const printChanged = !sameJson(merged.print, current.print);
   const gradeChanged = !sameJson(merged.grade, current.grade) ||

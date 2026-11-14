@@ -89,6 +89,10 @@ constexpr const char* kMeterKeyFields[] = {
     "input_color_space", "input_cctf_decoding",
     "geometry_crop_x", "geometry_crop_y", "geometry_crop_w", "geometry_crop_h",
     "geometry_rotation_deg", "geometry_quarter_turns", "geometry_flip_h", "geometry_flip_v",
+    "geometry_keystone_tl_x", "geometry_keystone_tl_y",
+    "geometry_keystone_tr_x", "geometry_keystone_tr_y",
+    "geometry_keystone_br_x", "geometry_keystone_br_y",
+    "geometry_keystone_bl_x", "geometry_keystone_bl_y",
 };
 
 // The hard cap on a frame's size, as a **pixel count** rather than a

@@ -24,6 +24,8 @@ import {
   halfPairRatioError
 } from '../model/halfFrame';
 import { LogService } from './logService';
+import type { CropRect } from '../model/geometryParams';
+import { cropRgba, gatePixelRect } from '../model/gateCrop';
 
 /**
  * 拼版输出的输入像素上限：输出 = 短边² × 37/24，最坏情况（方形源）下
@@ -112,6 +114,46 @@ export async function cropPreparedToAspect(base: PreparedImage, aspect: number,
   } catch (error) {
     LogService.append(logPath, 'frame',
       `frame: gate pre-crop FAILED ${error instanceof Error ? error.message : `${error}`}`);
+    return null;
+  }
+}
+
+/**
+ * v0.55.0 borderfix：单窗片门取景——按 `planGateFrame().rect`（源帧归一化矩形）裁出送引擎的那张图。
+ * 编辑器（`EditorVM.prepareBorderFrame`）与批量（`batchExport.runOne`）共用这一份。
+ *
+ * - 16bit 源：返回的新对象与 `base` **共用** `nativeToken`（native 里那份完整 float 缓冲只有一份，
+ *   释放也只走一次），`nativeCrop` 记下像素矩形，开会话时由 native 裁 float 缓冲——位深不变。
+ *   `rgba` 是同一矩形的 8bit 预览。
+ * - 8bit 源：从内存里的 RGBA 按行拷出（不读文件）；裁完仍超过边框 12 MP 预算才过一次 PixelMap 缩小。
+ * 失败返回 null（调用方决定是保留旧图还是报错）。
+ */
+export function gatePreparedRect(base: PreparedImage, rect: CropRect,
+  logPath: string): PreparedImage | null {
+  try {
+    const px = gatePixelRect(rect, base.width, base.height);
+    const cut: PreparedImage = {
+      rgba: cropRgba(base.rgba, base.width, base.height, px),
+      width: px.w,
+      height: px.h,
+      sourcePixels: base.sourcePixels,
+      budgetPixels: base.budgetPixels,
+      downscaled: base.downscaled,
+      bits: base.bits,
+      nativeToken: base.nativeToken,
+      dynamicRange: base.dynamicRange
+    };
+    if (base.nativeToken.length > 0) {
+      cut.nativeCrop = `${px.x},${px.y},${px.w},${px.h}`;
+      return cut;
+    }
+    if (px.w * px.h <= BORDER_PIXELS) return cut;
+    const fit = fitPixelBudgetForBorder(preparedToPixelMap(cut), BORDER_PIXELS);
+    LogService.append(logPath, 'frame', 'frame: downscaled to 12 MP for overscan');
+    return preparedFromPixelMap(fit.pm, base.sourcePixels, BORDER_PIXELS, true);
+  } catch (error) {
+    LogService.append(logPath, 'frame',
+      `frame: gate crop FAILED ${error instanceof Error ? error.message : `${error}`}`);
     return null;
   }
 }

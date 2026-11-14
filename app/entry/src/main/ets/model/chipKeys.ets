@@ -60,12 +60,17 @@ export const CHIP_ROTATE = 'rotate';
 export const CHIP_CROP = 'crop';
 /** v0.49.x：印相 EDR（引擎键 extended_dynamic_range），UI 放在前期 › 光学。 */
 export const CHIP_EDR = 'edr';
+// 镜头彩色滤镜（Wratten）：deckChip 状态键，取值域见 model/cameraFilters。
+export const CHIP_CAMERA_FILTER = 'camera_filter';
 
 // ---- 局部调整（LOCAL）----
 export const CHIP_LOCAL_ACTIVE = 'local_active';
 export const CHIP_LOCAL_LINEAR = 'local_linear';
 export const CHIP_LOCAL_RADIAL = 'local_radial';
 export const CHIP_LOCAL_EV = 'local_ev';
+// FR-30：局部调色（与局部曝光同一张蒙版、同一个权重）。
+export const CHIP_LOCAL_TEMP = 'local_temp';
+export const CHIP_LOCAL_SAT = 'local_sat';
 export const CHIP_LOCAL_CENTER_X = 'local_center_x';
 export const CHIP_LOCAL_CENTER_Y = 'local_center_y';
 export const CHIP_LOCAL_ANGLE = 'local_angle';
@@ -132,11 +137,14 @@ const CHIP_ENTRIES: ChipEntry[] = [
   new ChipEntry(CHIP_ROTATE, '旋转'),
   new ChipEntry(CHIP_CROP, '裁切'),
   new ChipEntry(CHIP_EDR, '高动态范围'),
+  new ChipEntry(CHIP_CAMERA_FILTER, '滤镜'),
   // 局部调整
   new ChipEntry(CHIP_LOCAL_ACTIVE, '局部调整'),
   new ChipEntry(CHIP_LOCAL_LINEAR, '线性渐变'),
   new ChipEntry(CHIP_LOCAL_RADIAL, '圆形渐变'),
   new ChipEntry(CHIP_LOCAL_EV, '局部曝光'),
+  new ChipEntry(CHIP_LOCAL_TEMP, '局部色温'),
+  new ChipEntry(CHIP_LOCAL_SAT, '局部饱和'),
   new ChipEntry(CHIP_LOCAL_CENTER_X, '中心 X'),
   new ChipEntry(CHIP_LOCAL_CENTER_Y, '中心 Y'),
   new ChipEntry(CHIP_LOCAL_ANGLE, '局部角度'),

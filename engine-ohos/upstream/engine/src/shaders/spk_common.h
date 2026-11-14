@@ -89,6 +89,16 @@ inline df df_mul_f(df a, float b) {
 }
 inline df df_from_f(float a) { return df{a, 0.0f}; }
 inline df df_sub(df a, df b) { return df_add(a, df{-b.hi, -b.lo}); }
+// One Newton step past the float32 quotient: same algorithm as the Vulkan
+// shader's `df_div`, so the geometry warp is identical on both backends.
+inline df df_div(df a, df b) {
+    float q1 = a.hi / b.hi;
+    df r = df_sub(a, df_mul_f(b, q1));
+    float q2 = r.hi / b.hi;
+    r = df_sub(r, df_mul_f(b, q2));
+    float q3 = r.hi / b.hi;
+    return df_add(quick_two_sum(q1, q2), df{q3, 0.0f});
+}
 
 // --- the bicubic 2-D LUT sampler (Mitchell B=C=1/3) ------------------------
 inline float mitchell(float t) {

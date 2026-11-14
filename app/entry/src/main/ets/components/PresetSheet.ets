@@ -18,6 +18,7 @@ import { common } from '@kit.AbilityKit';
 import { picker } from '@kit.CoreFileKit';
 import { promptAction } from '@kit.ArkUI';
 import { DARK, FONT_FAMILY, RADIUS, SPACE, TYPE } from '../theme/tokens';
+import { GLASS_FILL, glassBlur, glassBorderColor, glassBorderWidth } from '../theme/glass';
 import { findFilm, findPaper } from '../model/materials';
 import {
   PRESET_SCHEMA, PresetBody, PresetMeta, applyPlan, normalizePresetName
@@ -30,8 +31,22 @@ import { Recipe } from '../services/projectStore';
 
 /** 热区：可点文字/按钮统一撑到 44vp（AGENTS §1.2）。 */
 const HIT = 44;
+/** 卡片右上角「⋯」的**视觉**圆直径（vp）：只画这么大，点击由外层 44vp 容器兜。 */
+const DOTS_SIZE = 26;
+/** 「⋯」字形字号（fp）。 */
+const DOTS_FONT = 14;
+/** 视觉圆距卡片右上角的内边距（vp）：不贴边、不压缩略图。 */
+const DOTS_INSET = 8;
 /** 网格卡片缩略图高：2 列时约 3:2，列表一屏能放 4 行。 */
 const THUMB_H = 96;
+/** 官方卡片图区固定高度（vp）：不随内容收缩，图片失败也保留占位。 */
+const OFFICIAL_THUMB_H = 72;
+/** 随包内置的官方配方封面（320px，构建期真渲）；首屏不等运行时渲染。 */
+const OFFICIAL_COVER_DIR = 'presets/covers';
+/** 官方卡片名字行高度（vp）。 */
+const OFFICIAL_NAME_H = 16;
+/** 官方卡片整行高度 = 图区 + 间距 + 名字行，供横向 Scroll 定高。 */
+const OFFICIAL_ROW_H = OFFICIAL_THUMB_H + 2 + OFFICIAL_NAME_H;
 
 @ComponentV2
 export struct PresetSheet {
@@ -49,6 +64,8 @@ export struct PresetSheet {
   @Local officials: OfficialPreset[] = [];
   /** 官方缩略图（320 px，复用市场那份磁盘缓存）。 */
   @Local officialThumbs: Map<string, string> = new Map<string, string>();
+  /** 官方缩略图的三级回退状态：cache / sample / none（用于「示例」角标）。 */
+  @Local officialStages: Map<string, string> = new Map<string, string>();
   @Local busy: boolean = false;
   @Local error: string = '';
   /** 缩略图读失败的那一条 id：本次会话内退灰底，不反复重试。 */
@@ -74,8 +91,19 @@ export struct PresetSheet {
     return getContext(this) as common.UIAbilityContext;
   }
 
+  /**
+   * 重读「我的配方」。`list()` 是同步逐文件读（每个配方一个 `preset.json`），
+   * 弹层每次打开都走一遍会占着 UI 线程；`listAsync` 是同一套逻辑放在 Promise 上跑。
+   * `refresh()` 保留 void 签名（十几个调用点不必都改成 await），只是不再阻塞当下这一帧。
+   */
   private refresh(): void {
-    this.items = presetService().list(this.ctx());
+    this.refreshAsync().catch((): void => {
+      // 读不到就维持上一次的列表；这与同步版 try/catch 里的行为一致。
+    });
+  }
+
+  private async refreshAsync(): Promise<void> {
+    this.items = await presetService().listAsync(this.ctx());
     this.officials = officialPresets(this.ctx());
     this.requestOfficialPreviews();
     if (this.items.length === 0) {
@@ -95,7 +123,9 @@ export struct PresetSheet {
       const preset = this.officials[i];
       presetPreviewService.preview(this.ctx(), logPath, preset.id, preset.body,
         (result: PresetPreviewResult): void => {
-          if (result.path.length === 0) return;
+          // 随包封面是首屏主图：只有真渲成功（cache）才覆盖；失败/排队不降级。
+          if (result.stage !== 'cache' || result.path.length === 0) return;
+          this.markOfficialStage(preset.id, 'cache');
           const next: Map<string, string> = new Map<string, string>();
           this.officialThumbs.forEach((value: string, key: string) => {
             next.set(key, value);
@@ -108,6 +138,31 @@ export struct PresetSheet {
 
   private officialThumbOf(id: string): string {
     return this.officialThumbs.get(id) ?? '';
+  }
+
+  private officialStageOf(id: string): string {
+    return this.officialStages.get(id) ?? '';
+  }
+
+  /** 状态必须是新 Map，否则 @Local 不触发重绘。 */
+  private markOfficialStage(id: string, stage: string): void {
+    if (this.officialStageOf(id) === stage) return;
+    const next: Map<string, string> = new Map<string, string>();
+    this.officialStages.forEach((value: string, key: string) => {
+      next.set(key, value);
+    });
+    next.set(id, stage);
+    this.officialStages = next;
+  }
+
+  /** 图片读失败：扔掉该 id 的路径（新 Map 才触发重绘），底层占位立刻露出来。 */
+  private dropOfficialThumb(id: string): void {
+    if (!this.officialThumbs.has(id)) return;
+    const next: Map<string, string> = new Map<string, string>();
+    this.officialThumbs.forEach((value: string, key: string) => {
+      if (key !== id) next.set(key, value);
+    });
+    this.officialThumbs = next;
   }
 
   /**
@@ -472,45 +527,84 @@ export struct PresetSheet {
   officialCard(preset: OfficialPreset) {
     Column() {
       Stack({ alignContent: Alignment.TopEnd }) {
-        if (this.officialThumbOf(preset.id).length > 0) {
-          Image(this.officialThumbOf(preset.id))
+        // 底层占位：**永远**先画。图片路径空 / 文件坏 / 解码失败都只退到这里，
+        // 绝不再出现「图片静默失败 → 整块空白」。
+        Text(preset.name.substring(0, 1))
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.titleSize)
+          .fontColor(DARK.textSecondary)
+          .width('100%')
+          .height(OFFICIAL_THUMB_H)
+          .textAlign(TextAlign.Center)
+          .backgroundColor(DARK.bgSurface)
+          .borderRadius(RADIUS.control)
+          .border({ width: 1, color: DARK.lineSubtle })
+
+        // 上层 1（随包）：构建期真渲的封面，一进页面就有图。
+        if (this.officialStageOf(preset.id) !== 'none') {
+          Image($rawfile(`${OFFICIAL_COVER_DIR}/${preset.id}.jpg`))
             .width('100%')
-            .height(72)
+            .height(OFFICIAL_THUMB_H)
             .objectFit(ImageFit.Cover)
             .borderRadius(RADIUS.control)
-        } else {
-          Text(preset.name.substring(0, 1))
-            .fontFamily(FONT_FAMILY)
-            .fontSize(TYPE.titleSize)
-            .fontColor(DARK.textSecondary)
-            .width('100%')
-            .height(72)
-            .textAlign(TextAlign.Center)
-            .backgroundColor(DARK.bgSurface)
-            .borderRadius(RADIUS.control)
+            .onError(() => {
+              // 内置封面缺失/损坏：露出底层占位，绝不空白。
+              this.markOfficialStage(preset.id, 'none');
+            })
         }
-        // 官方角标：文字，不涉及图标 8vp 下限。
-        Text('官方')
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.microSize)
-          .fontColor(DARK.accent)
-          .padding({ left: 2, right: 2, top: 0, bottom: 0 })
-          .backgroundColor(DARK.accentGhost)
-          .borderRadius(2)
-          .margin({ top: 2, right: 2 })
+
+        // 上层 2（运行时）：真渲成功才叠；onError 删掉该 id，自动露出内置封面/占位。
+        if (this.officialThumbOf(preset.id).length > 0) {
+          Image(`file://${this.officialThumbOf(preset.id)}`)
+            .width('100%')
+            .height(OFFICIAL_THUMB_H)
+            .objectFit(ImageFit.Cover)
+            .borderRadius(RADIUS.control)
+            .onError(() => {
+              this.dropOfficialThumb(preset.id);
+            })
+        }
+
+        // 角标竖排：官方 + （仅二级回退时）示例，避免两者叠在一起。
+        Column({ space: 2 }) {
+          Text('官方')
+            .fontFamily(FONT_FAMILY)
+            .fontSize(TYPE.microSize)
+            .fontColor(DARK.accent)
+            .padding({ left: 2, right: 2, top: 0, bottom: 0 })
+            .backgroundColor(DARK.accentGhost)
+            .borderRadius(2)
+          if (this.officialStageOf(preset.id) === 'sample') {
+            Text('示例')
+              .fontFamily(FONT_FAMILY)
+              .fontSize(TYPE.microSize)
+              .fontColor(DARK.textSecondary)
+              .padding({ left: 2, right: 2, top: 0, bottom: 0 })
+              .backgroundColor(DARK.overlay)
+              .borderRadius(2)
+          }
+        }
+        .alignItems(HorizontalAlign.End)
+        .margin({ top: 2, right: 2 })
       }
       .width('100%')
+      .height(OFFICIAL_THUMB_H)
+      .borderRadius(RADIUS.control)
+      .clip(true)
 
       Text(preset.name)
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
         .fontColor(DARK.textPrimary)
         .width('100%')
+        .height(OFFICIAL_NAME_H)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .margin({ top: 2 })
     }
-    .width(104)
+    // 106 而不是 104：104 时第 4 张卡只露出 12px，被裁成孤立「T/1」；
+    // 106 让 3 张卡占满可视区，第 4 张完全滚出（仍可横向滚动）。
+    .width(106)
     .onClick(() => {
       this.applyOfficial(preset);
     })
@@ -535,6 +629,8 @@ export struct PresetSheet {
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Off)
       .width('100%')
+      // 定高：Scroll 不写明高度时可能被内容顶成 0 或压住上方小标题。
+      .height(OFFICIAL_ROW_H)
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -618,20 +714,30 @@ export struct PresetSheet {
         })))
 
       // 「⋯」是**兄弟节点**而不是卡片的子节点：点它不会冒泡到套用。
-      Text('⋯')
-        .fontFamily(FONT_FAMILY)
-        .fontSize(TYPE.sectionSize)
-        .fontColor(DARK.textSecondary)
-        .width(HIT)
-        .height(HIT)
-        .textAlign(TextAlign.Center)
-        .backgroundColor('#99000000')
-        .borderRadius(HIT / 2)
-        .onClick(() => {
-          this.menuId = this.menuId === meta.id ? '' : meta.id;
-          this.renamingId = '';
-          this.confirmId = '';
-        })
+      // 视觉圆 26vp / 字形 14fp，磨砂半透明（AGENTS §1.1 图标尺寸、§1.2 热区）：
+      // 热区由外层 44×44 透明容器撑满，视觉圆只占 TopEnd 26vp、距边 8vp。
+      Stack({ alignContent: Alignment.TopEnd }) {
+        Text('⋯')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(DOTS_FONT)
+          .fontColor(DARK.textPrimary)
+          .width(DOTS_SIZE)
+          .height(DOTS_SIZE)
+          .textAlign(TextAlign.Center)
+          .borderRadius(DOTS_SIZE / 2)
+          // 玻璃只走 theme/glass.ets（AGENTS §5.3 / §5.4）：圆钮档的模糊、底色、描边。
+          .backgroundBlurStyle(glassBlur('roundBtn'))
+          .backgroundColor(GLASS_FILL)
+          .border({ width: glassBorderWidth('roundBtn'), color: glassBorderColor('roundBtn') })
+          .margin({ top: DOTS_INSET, right: DOTS_INSET })
+      }
+      .width(HIT)
+      .height(HIT)
+      .onClick(() => {
+        this.menuId = this.menuId === meta.id ? '' : meta.id;
+        this.renamingId = '';
+        this.confirmId = '';
+      })
     }
     .width('100%')
     .borderRadius(RADIUS.card)

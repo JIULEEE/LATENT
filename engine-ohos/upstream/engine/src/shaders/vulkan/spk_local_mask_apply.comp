@@ -7,7 +7,12 @@
 //
 // p[0] ev, p[1] angle (degrees), p[2] length, p[3] feather,
 // p[4] center_x, p[5] center_y, p[6] shape (0/1 linear, 2 radial),
-// p[7] frame width (px), p[8] frame height (px).
+// p[7] frame width (px), p[8] frame height (px),
+// p[9] warmth (−1…1: red up / blue down by 0.2 stop at full weight),
+// p[10] saturation (−1…1: 0 is the identity, −1 is luma, +1 doubles the
+// distance from luma). FR-30: colour rides the *same* mask weight as the gain,
+// and both branches are skipped when the parameter is exactly zero, so an
+// exposure-only request renders bit-identically to the pre-FR-30 kernel.
 //
 // Shapes outside {0, 1, 2} are the identity: the host does not dispatch them,
 // and the kernel keeps w = 0 as a second line of defence.
@@ -73,8 +78,28 @@ void main() {
     }
 
     float gain = exp2(ev * w);
+    float temp = parameters.value[9];
+    float sat = parameters.value[10];
     uint base = i * 3u;
-    output_data.value[base + 0u] = input_data.value[base + 0u] * gain;
-    output_data.value[base + 1u] = input_data.value[base + 1u] * gain;
-    output_data.value[base + 2u] = input_data.value[base + 2u] * gain;
+    float r = input_data.value[base + 0u] * gain;
+    float g = input_data.value[base + 1u] * gain;
+    float b = input_data.value[base + 2u] * gain;
+    // Warmth: a masked red/blue swing, zero when the parameter is zero (the
+    // multiply by exactly 1.0 below is why the neutral path is untouched).
+    if (temp != 0.0) {
+        float t = temp * w * 0.2;
+        r = r * (1.0 + t);
+        b = b * (1.0 - t);
+    }
+    // Saturation: move each channel away from luma by the masked factor.
+    if (sat != 0.0) {
+        float luma = dot(vec3(r, g, b), vec3(0.2126, 0.7152, 0.0722));
+        float k = 1.0 + sat * w;
+        r = luma + (r - luma) * k;
+        g = luma + (g - luma) * k;
+        b = luma + (b - luma) * k;
+    }
+    output_data.value[base + 0u] = r;
+    output_data.value[base + 1u] = g;
+    output_data.value[base + 2u] = b;
 }

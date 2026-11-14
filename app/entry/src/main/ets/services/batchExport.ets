@@ -13,20 +13,27 @@
 
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { BatchPhase, batchExportName } from '../model/batchMath';
-import { OUTPUT_COLOR_SPACE, normalizeSpace } from '../model/colorSpace';
 import {
+  BatchPhase,
+  batchCancelled,
+  batchExportEdges,
+  batchExportName,
+  batchShouldStop,
+  mergeBatchRecipe,
+  sessionPrintJson
+} from '../model/batchMath';
+import { OUTPUT_COLOR_SPACE, normalizeSpace } from '../model/colorSpace';
+import { frameForEngine,
   FrameParams,
   NEUTRAL_FRAME,
-  frameGateRatio,
   frameJson,
   frameLabelFor,
   normalizeFrame,
   withFrame
 } from '../model/frameParams';
-import { CropRect, GeometryParams, NEUTRAL_GEOMETRY, geometryJson } from '../model/geometryParams';
+import { parseGeometry, GeometryParams, geometryJson } from '../model/geometryParams';
 import { localJson, normalizeLocalAdjust } from '../model/localAdjust';
-import { halfGateCrop } from '../model/halfFrame';
+import { planGateCrop, planGateFrame } from '../model/gateCrop';
 import {
   curveToArray,
   gradeToArray,
@@ -39,30 +46,29 @@ import {
 } from '../model/gradeParams';
 import {
   DEFAULT_FILM_ID,
-  ensureCompatiblePaper,
   findFilm,
-  findPaper,
   isNoFilm
 } from '../model/materials';
-import { PresetBody, applyPlan } from '../model/preset';
-import { normalizePrint, printJson } from '../model/printParams';
-import { OpenReport, RenderParams, RenderReport } from '../model/types';
+import { PresetBody } from '../model/preset';
+import { normalizePrint, neutralResyncDelta, FILTER_SHIFT_SCALE } from '../model/printParams';
+import { NeutralFilters, OpenReport, RenderParams, RenderReport } from '../model/types';
 import { normalizeShoot, shootJson } from '../model/shootParams';
 import { presetService } from './presetService';
 import { ENGINE_OWNER_BATCH, engineLock } from './engineLock';
 import { ProjectMeta, Recipe, projectStore } from './projectStore';
-import { disposePrepared, prepareImage, prepareTiff, PreparedImage } from './imageService';
-import { composePairPrepared, cropPreparedToAspect } from './pairCompose';
+import { LogService } from './logService';
+import { disposePrepared, prepareImage, prepareImageAsync, prepareTiff, PreparedImage } from './imageService';
+import { composePairPrepared, cropPreparedToAspect, gatePreparedRect } from './pairCompose';
 import {
   closeSession,
-  engineStatus,
+  engineStatusAsync,
   initEngine,
   openSession,
   openSessionLinear,
   renderSession,
   setSessionParams
 } from './engineService';
-import { ensureResources } from './resourceService';
+import { ensureResourcesAsync } from './resourceService';
 import { RenderPixels, exportJpeg } from './exportService';
 import { bindSaveDialogContext, copyFileToUri, saveManyToUserLocation } from './saveDialog';
 import { loadKeepExportCopy, loadMockRender } from './debugService';
@@ -115,6 +121,11 @@ interface BatchOutput {
   id: string;
   name: string;
   path: string;
+  /**
+   * v0.54.0 审计 E3：套配方后的新配方，**文件真正落到用户位置之后**才写回项目。
+   * 原来渲染成功就写，导出失败 / 用户取消目录选择时项目也已经被改了。null = 没套配方。
+   */
+  recipe: Recipe | null;
 }
 
 /** 每项的临时状态；用类而不是对象字面量，finally 里能明确看到要释放什么。 */
@@ -161,7 +172,8 @@ export class BatchExporter {
     if (this.engineChecked) return;
     let ready = false;
     try {
-      ready = engineStatus().ok;
+      // 审计 10b：engineStatus 要拿 native 的 g_mu；首页预热持锁约 1 s，同步调会把 UI 卡住。
+      ready = (await engineStatusAsync()).ok;
     } catch (error) {
       ready = false;
     }
@@ -169,7 +181,8 @@ export class BatchExporter {
       this.engineChecked = true;
       return;
     }
-    const dir = ensureResources(this.context).dir;
+    // 首次解包要写 135 个文件约 18 MB：走异步单飞版，不在 UI 线程同步写（AGENTS §6.1）。
+    const dir = (await ensureResourcesAsync(this.context)).dir;
     const init = await initEngine(dir);
     if (!init.ok) throw new Error(`engine init ${init.stage ?? '?'}: ${init.error ?? 'failed'}`);
     this.engineChecked = true;
@@ -211,12 +224,12 @@ export class BatchExporter {
         if (preset === null) throw new Error('配方不存在或已损坏');
       }
       for (let i = 0; i < total; i++) {
-        if (this.cancelled) break;
+        if (batchShouldStop(this.cancelled)) break;
         await this.runOne(ids[i], i, total, opts, preset, result);
         processed++;
       }
       // v0.48.2 M7：最后一项期间取消时，所有项都已完成，不应再报「已取消」。
-      if (this.cancelled && processed < total) result.cancelled = true;
+      if (batchCancelled(this.cancelled, processed, total)) result.cancelled = true;
       if (result.cancelled) {
         this.cleanupOutputs();
         return result;
@@ -239,6 +252,7 @@ export class BatchExporter {
           await this.fallbackToAppExports(result);
         } else {
           for (let i = 0; i < this.outputs.length; i++) result.ok.push(saved.uris[i]);
+          await this.commitRecipes(this.outputs.map((item: BatchOutput): string => item.id));
           const first = saved.uris[0];
           const slash = first.lastIndexOf('/');
           result.dir = slash > 0 ? first.substring(0, slash) : first;
@@ -266,20 +280,20 @@ export class BatchExporter {
       const loaded = await projectStore(this.context, this.logPath).loadProject(id);
       if (loaded === null) throw new Error('项目不存在或 recipe.json 已损坏');
       const meta = loaded.meta;
+      // ★ `recipe` 既是渲染依据，也是之后 commitRecipes() 写回项目的那一份：
+      //   下面为了出片临时改的东西（清双帧、片门裁切几何）一律放在 `frame` / `geometry`
+      //   两个局部变量里，**不得**赋回 `recipe`（审计 4：原来会把临时几何写进项目）。
       let recipe = loaded.recipe;
       name = this.labelOf(meta);
       this.emit(index, total, name, 'apply');
 
       if (preset !== null) {
         // v0.48.2 M6：先在内存里合并供渲染，**渲染成功后**再落盘。
-        recipe = applyPlan(recipe, preset).merged;
-        // v0.49.0 审查 M5：配方里的胶片可能与项目相纸工艺不同。静默换相纸会让用户
-        // 以为「配方就是原样」，这里落回默认相纸并在结果清单里逐项标注。
-        const compat = ensureCompatiblePaper(recipe.filmId, recipe.paperId);
-        if (compat.changed) {
-          recipe.paperId = compat.paperId;
-          const paper = findPaper(compat.paperId);
-          result.notes.push(`${name}：相纸已改为 ${paper !== null ? paper.name : compat.paperId}`);
+        // v0.52.2：批量合并保护项目几何/裁切/局部调整，避免套配方抹掉用户构图。
+        const merge = mergeBatchRecipe(recipe, preset);
+        recipe = merge.recipe;
+        if (merge.paperNote.length > 0) {
+          result.notes.push(`${name}：${merge.paperNote}`);
         }
       }
 
@@ -292,9 +306,8 @@ export class BatchExporter {
       let effectivePair = false;
       if (pairWanted) {
         if (prepared.nativeToken.length > 0) {
-          // 16bit 源不做 8bit 拼版降级：清 pair，真按单格导出。
+          // 16bit 源不做 8bit 拼版降级：清 pair，真按单格导出（只影响本次渲染，不写回项目）。
           frame = withFrame(frame, 'overscan_pair', false);
-          recipe.frame = frame;
           result.notes.push(`${name}：16bit 源暂不支持双帧，已按单格导出`);
         } else {
           const composed = await composePairPrepared(prepared, this.logPath);
@@ -303,36 +316,55 @@ export class BatchExporter {
           effectivePair = true;
         }
       }
-      // v0.49.1 F3/F4：单窗出片前一律先按片门形状居中裁切（24:18，竖幅 18:24）。
-      // 与编辑器同一条规则：8bit 在 ArkTS 裁、16bit 用引擎原生几何裁切（不掉位深）。
-      if (!effectivePair && frame.overscan_active) {
-        const ratio = frameGateRatio(frame.overscan_format, false);
-        const gate = ratio >= 1 ? ratio : 1 / ratio;
-        const srcGate = Math.max(prepared.width, prepared.height) /
-          Math.min(prepared.width, prepared.height);
-        if (Math.abs(srcGate / gate - 1) > 0.005) {
-          if (prepared.nativeToken.length > 0) {
-            const geometry = recipe.geometry ?? NEUTRAL_GEOMETRY;
-            const turns = geometry.quarterTurns;
-            const dw = turns % 2 === 1 ? prepared.height : prepared.width;
-            const dh = turns % 2 === 1 ? prepared.width : prepared.height;
-            const rawCrop = halfGateCrop(dw, dh, ratio);
-            const crop: CropRect = { x: rawCrop.x, y: rawCrop.y, w: rawCrop.w, h: rawCrop.h };
-            const nextGeometry: GeometryParams = {
-              quarterTurns: geometry.quarterTurns,
-              rotationDeg: geometry.rotationDeg,
-              flipH: geometry.flipH,
-              flipV: geometry.flipV,
-              crop: crop,
-              lockGate: geometry.lockGate
-            };
-            recipe.geometry = nextGeometry;
-            result.notes.push(`${name}：16bit 源按片门居中裁切（引擎原生）`);
-          } else {
-            const cropped = await cropPreparedToAspect(prepared, gate, this.logPath);
+      // 单窗片门裁切：判定与编辑器 `prepareBorderFrame()` 同一套规则（model/gateCrop.ets）。
+      // - 用户动过几何 → 裁切全交给引擎，这里不再预裁（原来 8bit 会被裁两次）；
+      // - 几何中性、源图已是片门形状（5% 内）→ 不裁；
+      // - 否则 8bit 在 ArkTS 居中裁，16bit 用引擎原生几何裁切（不掉位深）。
+      let geometry: GeometryParams = parseGeometry(recipe.geometry);
+      if (!effectivePair) {
+        // v0.55.0 borderfix（真机 BUG-D）：源图不是片门形状时，引擎原生几何裁切过不了形状闸——
+        // 引擎量的是裁切**前**的画幅（overscan.cpp:2251 → :535）。与编辑器同一份判定
+        // `planGateFrame()`：把取景烘进送引擎的图（16bit 裁 native float 缓冲，位深不变），
+        // 引擎几何只留旋转 / 翻转。`frame` / `geometry` / `prepared` 都只是本次渲染的局部变量。
+        const gate = planGateFrame(frame.overscan_active, frame.overscan_format,
+          prepared.width, prepared.height, geometry);
+        if (gate.kind === 'bake') {
+          const native = prepared.nativeToken.length > 0;
+          // 8bit + 几何中性：原来就能成功的居中预裁，像素实现原样不动。
+          const baked = gate.centered && !native
+            ? await cropPreparedToAspect(prepared, gate.aspect, this.logPath)
+            : gatePreparedRect(prepared, gate.rect, this.logPath);
+          if (baked === null) throw new Error('片门预裁失败');
+          prepared = baked;
+          geometry = gate.session;
+          if (gate.refit) {
+            result.notes.push(
+              `${name}：裁切与片门比例不符，本次已在裁切内按片门比例居中收（项目里的裁切未改）`);
+          } else if (native) {
+            result.notes.push(`${name}：16bit 源按片门取景（保持 16bit，项目里的裁切未改）`);
+          }
+          LogService.append(this.logPath, 'batch',
+            `gate id=${id} kind=bake centered=${gate.centered} refit=${gate.refit} ` +
+            `aspect=${gate.aspect.toFixed(3)} native=${native ? 1 : 0} ` +
+            `src=${prepared.width}x${prepared.height}`);
+        } else {
+          // 没开边框，或源图本来就是片门形状：引擎的形状闸本来就过，沿用原判定（行为不变）。
+          const plan = planGateCrop(frame.overscan_active, frame.overscan_format,
+            prepared.width, prepared.height, geometry, prepared.nativeToken.length > 0);
+          if (plan.kind === 'prepared') {
+            const cropped = await cropPreparedToAspect(prepared, plan.aspect, this.logPath);
             if (cropped === null) throw new Error('片门预裁失败');
             prepared = cropped;
+          } else if (plan.kind === 'geometry') {
+            // 仅本次渲染用的几何：不赋回 recipe，项目里的构图不变。
+            geometry = plan.geometry;
+            result.notes.push(plan.refit
+              ? `${name}：裁切与片门比例不符，本次已按片门比例收拢（项目里的裁切未改）`
+              : `${name}：16bit 源按片门居中裁切（引擎原生，项目里的裁切未改）`);
           }
+          LogService.append(this.logPath, 'batch',
+            `gate id=${id} kind=${plan.kind} refit=${plan.refit} aspect=${plan.aspect.toFixed(3)} ` +
+            `src=${prepared.width}x${prepared.height}`);
         }
       }
       item.prepared = prepared;
@@ -356,16 +388,29 @@ export class BatchExporter {
         renderPixels = (): Promise<RenderPixels> => Promise.resolve(mockPixels);
       } else {
         const opened: OpenReport = prepared.nativeToken.length > 0
-          ? await openSessionLinear(prepared.nativeToken, this.logPath, params)
+          ? await openSessionLinear(prepared.nativeToken, this.logPath, params,
+            prepared.nativeCrop ?? '')
           : await openSession(prepared.rgba, prepared.width, prepared.height, this.logPath, params);
         if (!opened.ok || opened.token === undefined || opened.token.length === 0) {
           throw new Error(opened.error ?? '引擎会话打开失败');
         }
         item.token = opened.token;
-        const delta = this.fullDelta(recipe);
+        const delta = this.fullDelta(recipe, frame, geometry, opened.neutral);
         if (delta.length > 2) {
           const set = await setSessionParams(item.token, delta);
           if (!set.ok) throw new Error(set.error ?? '参数下发失败');
+          // 与 EditorVM.reconcileNeutral 同语义：delta 里带了光源时引擎会重跑 digest()，
+          // 手调的中性滤镜可能被表值盖掉，这里按回包补发一次；没手调过就跟引擎走。
+          const want = normalizePrint(recipe.print);
+          const now = set.neutral;
+          if (recipe.neutralManual === true && now !== undefined) {
+            const fix = neutralResyncDelta(true, want.c_filter_neutral, want.m_filter_neutral,
+              want.y_filter_neutral, now.c, now.m, now.y);
+            if (fix.length > 0) {
+              const again = await setSessionParams(item.token, fix);
+              if (!again.ok) throw new Error(again.error ?? '中性滤镜补发失败');
+            }
+          }
         }
         const tier = opts.quality === 'preview' ? 'preview' : 'full';
         const report: RenderReport = await renderSession(item.token, tier, true, this.logPath,
@@ -381,20 +426,19 @@ export class BatchExporter {
         renderPixels = (): Promise<RenderPixels> => this.pixelsOf(report);
       }
 
-      // v0.48.2 M6：渲染已成功；此时才把套用的配方写回项目。
-      // 渲染失败会在上面的分支抛错，recipe.json 保持原样。
-      if (preset !== null) {
-        await projectStore(this.context, this.logPath).saveRecipe(id, recipe);
-      }
+      // v0.54.0 审计 E3：配方**不在这里**写回。渲染成功不等于文件保存成功——后面的导出
+      // 可能失败，最后的目录选择也可能被取消。写回推迟到 commitRecipes()，只对真正保存了的项。
 
       this.emit(index, total, name, 'export');
       const tier = opts.quality === 'preview' ? 'preview' : 'full';
+      // 审计 5：预览档不放大、长边压到 1600（界面文案「预览画质 · 长边约 1600」）；
+      // 完整档仍是固定 3400（小图补到 3400，超大图压回 3400，见 设计文档 §7.4）。
+      const edges = batchExportEdges(opts.quality);
       const exported = await exportJpeg(this.context, {
         tier: tier,
         quality: 95,
-        upscaleToLongEdge: 0,
-        // 批量档位是「3400 长边 JPEG」：引擎 full 可能给到源图 5600，必须缩到 3400。
-        fitLongEdge: 3400,
+        upscaleToLongEdge: edges.upscaleToLongEdge,
+        fitLongEdge: edges.fitLongEdge,
         gallery: null,
         keepFileCopy: true,
         stagingOnly: true,
@@ -407,8 +451,11 @@ export class BatchExporter {
         paperId: recipe.paperId,
         // 与 EditorVM.exportJpeg 保持同源：画幅段也带上，EXIF 描述才逐字一致。
         frameFormat: frameLabelFor((recipe.frame ?? NEUTRAL_FRAME).overscan_format),
-        sourceUri: `${this.context.filesDir}/projects/${id}/source.jpg`,
+        // 与 EditorVM.exportJpeg 同口径：优先原图 uri，没有再回落项目里的 source.jpg。
+        sourceUri: recipe.sourceUri !== undefined && recipe.sourceUri.length > 0
+          ? recipe.sourceUri : `${this.context.filesDir}/projects/${id}/source.jpg`,
         // 源图 EXIF（导入时存进 recipe.json）：有就写真值，无则不传保持旧回落。
+        // 套配方后的 recipe 也必须带着它（applyPlan 保留 `current.sourceExif`，审计 3）。
         sourceExif: recipe.sourceExif,
         render: renderPixels
       }, this.logPath);
@@ -416,7 +463,8 @@ export class BatchExporter {
         throw new Error(exported.error ?? 'JPEG 导出失败');
       }
       // 先留在 staging；整批渲染完再统一 picker，避免逐张弹框。
-      this.outputs.push({ id: id, name: batchExportName(name, Date.now()), path: exported.path });
+      this.outputs.push({ id: id, name: batchExportName(name, Date.now()), path: exported.path,
+        recipe: preset !== null ? recipe : null });
     } catch (error) {
       result.failed.push({
         id: id,
@@ -472,7 +520,7 @@ export class BatchExporter {
     }
     const jpgPath = `${dir}/source.jpg`;
     if (!this.exists(jpgPath)) throw new Error('源图丢失');
-    return prepareImage(await this.readFile(jpgPath));
+    return await prepareImageAsync(await this.readFile(jpgPath));
   }
 
   /** 新会话的渲染参数：与 EditorVM 的 `params()` 同形，批量不读编辑器状态。 */
@@ -485,24 +533,33 @@ export class BatchExporter {
       film_stock: noFilm ? DEFAULT_FILM_ID : recipe.filmId,
       print_stock: recipe.paperId,
       film_bypass: noFilm,
-      preview_long_edge: 1600
+      preview_long_edge: 1600,
+      filter_shift_scale: FILTER_SHIFT_SCALE
     };
   }
 
   /** 全量下发配方：新会话里引擎是默认值，只发差异会留下上一张的残留。 */
-  private fullDelta(recipe: Recipe): string {
-    // v0.49.0 审查 M10：老 recipe 的 shoot/frame/print 可能缺键；这里统一补齐，
-    // 否则 printJson/shootJson 会拼出 `"overscan_pair":undefined` 这类非法 JSON。
-    const frame: FrameParams = normalizeFrame(recipe.frame ?? NEUTRAL_FRAME);
-    const geometry: GeometryParams = recipe.geometry ?? NEUTRAL_GEOMETRY;
+  private fullDelta(recipe: Recipe, frame: FrameParams, geometry: GeometryParams,
+    neutral: NeutralFilters | undefined): string {
+    // v0.49.0 审查 M10：老 recipe 的 shoot/frame/print 可能缺键；统一补齐后再序列化，
+    // 否则会拼出 `"overscan_pair":undefined` 这类非法 JSON。
+    // `frame` / `geometry` 由 runOne 传入：它们可能是「仅本次渲染」的版本（清双帧 / 片门裁切）。
     const film = findFilm(recipe.filmId);
     const noFilm = isNoFilm(film);
     const parts: string[] = [];
-    this.pushObject(parts, printJson(normalizePrint(recipe.print)));
+    // 审计 15：中性滤镜没手调过就不下发存盘的读数（跟引擎按相纸查表的值走），与编辑器一致。
+    this.pushObject(parts, sessionPrintJson(recipe.print, recipe.neutralManual === true,
+      neutral !== undefined ? neutral.c : Number.NaN,
+      neutral !== undefined ? neutral.m : Number.NaN,
+      neutral !== undefined ? neutral.y : Number.NaN));
     this.pushObject(parts, shootJson(normalizeShoot(recipe.shoot)));
-    this.pushObject(parts, frameJson(frame));
+    // v0.54.0 审计 H1：设置里关了「胶片边框与日期背印」就不下发边框/背印。
+    this.pushObject(parts, frameJson(frameForEngine(frame, AppStorage.get<boolean>('experimentalUi') ?? true)));
     this.pushObject(parts, geometryJson(geometry));
     this.pushObject(parts, localJson(normalizeLocalAdjust(recipe.localAdjust)));
+    // v0.54.0 审计 A9：测过的宽容度曲线随配方保存了，批量也要发，否则与编辑器效果不同。
+    const curve = recipe.latitudeCurve;
+    if (curve !== undefined && curve.length > 2 && curve[0] === '{') this.pushObject(parts, curve);
     parts.push(`"film_bypass":${noFilm}`);
     return `{${parts.join(',')}}`;
   }
@@ -549,11 +606,13 @@ export class BatchExporter {
     } catch (error) {
       // 目录已存在
     }
+    const savedIds: string[] = [];
     for (const item of this.outputs) {
       try {
         const target = `${dir}/${item.name}`;
         fs.copyFileSync(item.path, target);
         result.ok.push(target);
+        savedIds.push(item.id);
       } catch (error) {
         result.failed.push({
           id: item.id,
@@ -564,6 +623,21 @@ export class BatchExporter {
     }
     result.dir = dir;
     result.notes.push(`文件已回退保存到 ${dir}`);
+    await this.commitRecipes(savedIds);
+  }
+
+  /** 把套用的配方写回**已经保存成功**的那些项目（E3）。单项写失败只记一条说明，不影响别的项。 */
+  private async commitRecipes(ids: string[]): Promise<void> {
+    const store = projectStore(this.context, this.logPath);
+    for (const item of this.outputs) {
+      if (item.recipe === null || ids.indexOf(item.id) < 0) continue;
+      try {
+        await store.saveRecipe(item.id, item.recipe);
+      } catch (error) {
+        LogService.append(this.logPath, 'batch',
+          `recipe write-back FAILED id=${item.id} ${error instanceof Error ? error.message : ''}`);
+      }
+    }
   }
 
   /** 成功保存到用户位置后的调试副本；只写 files/exports，不改动 result.ok 的 URI。 */

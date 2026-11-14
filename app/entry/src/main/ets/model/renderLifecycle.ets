@@ -133,6 +133,16 @@ export function shouldAnnounceFailure(lastKey: string, key: string, lastAt: numb
   return now - lastAt >= FAIL_NOTICE_WINDOW_MS;
 }
 
+/**
+ * 渲染成功（或换项目 / 离开编辑器）后状态行该剩什么（真机 BUG-B）。
+ * `failNotice` 是 `fail()` 上次写进去的那一句：`notice` 还是它就清空；
+ * 已经被别的来源改写（换片说明、测量结果…）就原样留着——只清「失败提示」这一种来源。
+ */
+export function noticeAfterSuccess(notice: string, failNotice: string): string {
+  if (failNotice.length === 0) return notice;
+  return notice === failNotice ? '' : notice;
+}
+
 /** 引擎池峰值相对基线增长超预算了吗（连续换片的内存回归判据）。 */
 export function memoryGrowthExceeded(
   peakBytes: number,
@@ -141,4 +151,34 @@ export function memoryGrowthExceeded(
 ): boolean {
   if (peakBytes <= 0 || baselineBytes <= 0) return false;
   return peakBytes - baselineBytes > budgetBytes;
+}
+
+/**
+ * 复用会话（快路径）时要不要把 `film_stock` 带进 set_params（v0.54.0 / A2）。
+ *
+ * ★ 根因（设计文档 §2.5 A2）：快路径 `syncParams` 只靠 `buildDelta` 发 `print_stock`，
+ *   从不发 `film_stock`；引擎 `engine.cpp:1783` 只有 delta 里有 `film_stock` 才重读胶片 profile。
+ *   于是「换胶片」在复用会话上只改了颗粒/光晕默认值，色彩仍是旧胶片。
+ *
+ * 规则：要发的是**引擎侧**胶片 id（无胶片模式下是 DEFAULT_FILM_ID，旁路靠 `film_bypass`），
+ * 和会话里已提交的那支比；相同就不发——否则引擎每次都判 `stock_change` 重建整条 pipeline，
+ * 只拖一下曝光也会掉进 2.3 s 的冷渲染。
+ * 返回 `''` 或 `{"film_stock":"<id>"}`，直接喂给 mergeDelta。
+ */
+export function filmStockDelta(engineFilmId: string, committedEngineFilmId: string): string {
+  if (engineFilmId.length === 0 || engineFilmId === committedEngineFilmId) return '';
+  return `{"film_stock":"${engineFilmId}"}`;
+}
+
+/**
+ * v0.55.0 遗留项 6b：调色快路径（`regrade`）那一行 hilog 的命中标签。
+ * 改前读 `report.cache === 'cache'`，但 native `Regrade` 的回包**从来没有** `cache` 字段，
+ * 于是每一次成功的 regrade（真命中 16bit 缓存、引擎 0 ms）都被记成 `regrade:live:miss`。
+ * 判据改成 native 实际给的东西：`ok:true` ⇒ 用了缓存；`stage:'cache'` ⇒ 没缓存（调用方降级重印）；
+ * 其余失败（参数 / 会话 / 写像素）记 `error`，不和「没缓存」混在一起。
+ */
+export function regradeCacheTag(ok: boolean | undefined, stage: string | undefined): string {
+  if (ok === true) return 'hit';
+  if (stage === 'cache') return 'miss';
+  return 'error';
 }

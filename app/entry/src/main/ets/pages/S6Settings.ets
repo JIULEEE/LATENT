@@ -16,7 +16,6 @@ import {
   loadKeepExportCopy,
   loadShowStrip,
   saveAllow24mp,
-  saveImportOriginal,
   saveExperimentalUi,
   saveImmersiveFullscreen,
   saveInputSpace,
@@ -35,10 +34,12 @@ import {
 } from '../services/watermark';
 import { hapticBoundary, hapticTick, hapticsEnabled, initHaptics, setHapticsEnabled } from '../services/haptics';
 import { pageCurve } from '../components/motion';
-import { prefsTourStore, resetTour } from '../services/tour';
+import { prefsTourStore, restartTourFlow } from '../services/tour';
 import { filmPreviewService } from '../services/filmPreviewService';
 import { editorVM } from '../viewmodels/EditorVM';
 import { DARK, FONT_FAMILY, RADIUS, SPACE, TYPE } from '../theme/tokens';
+import type { ImportLimit } from '../model/imageBudget';
+import { loadImportLimit, saveImportLimit } from '../services/imageService';
 import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar } from '../components/GlassTopBar';
 import { EdgeFadeBottom, EdgeFadeTop } from '../components/EdgeFade';
 import { GlassBottomTail } from '../components/GlassBottomTail';
@@ -141,17 +142,14 @@ export struct S6Settings {
   @Local spaceOpen: boolean = false;
   /** 本次进页面后切过档：行副标题改写成「返回编辑器将自动重建」，否则用户会以为「没反应」。 */
   @Local spaceChanged: boolean = false;
-  /** 导入保留原图（默认开）：关掉后按 12 MP 处理，省内存。 */
-  @Local importOriginal: boolean = true;
+  /** 导入上限三档（v0.44.x G4）：省内存 12MP / 标准 24MP / 按原始尺寸（危险）。 */
+  @Local importLimit: ImportLimit = 'standard';
+  /** 「按原始尺寸」二次确认面板是否展开。 */
+  @Local limitConfirmOpen: boolean = false;
+  /** 待确认的档位：用户点「按原始尺寸」后先存这里，确认才落盘。 */
+  @Local pendingLimit: ImportLimit = 'standard';
   /** 存储与清理入口行：可清理字节数（明细在二级页里逐项列出）。 */
   @Local storageBytes: number = 0;
-  /**
-   * 导出格式自检（v0.33.0，只读）：显示最近一次导出成片的 `EXIF/PIL 可读 · 子采样 4:4:4 ·
-   * ICC sRGB`；有一项不合格就换成红字原因。值由 exportService 写进 AppStorage，
-   * 因为导出发生在编辑器里，设置页只是被压栈重建后的读客。
-   */
-  @Local exportCheck: string = '';
-  @Local exportCheckOk: boolean = true;
   /** 「实验性功能」总开关：关着时前期面板不渲染边框/背印两组（不是置灰）。 */
   @Local experimentalUi: boolean = true;
   /** 「沉浸全屏」：打开后系统栏（状态栏 + 底部导航条）真的不画。默认关。 */
@@ -214,11 +212,12 @@ export struct S6Settings {
     const storedCopy = AppStorage.get<boolean>('keepExportCopy') ?? loadKeepExportCopy(context);
     AppStorage.setOrCreate<boolean>('keepExportCopy', storedCopy);
     this.keepCopy = storedCopy;
-    this.exportCheck = AppStorage.get<string>('exportInspectText') ?? '';
-    this.exportCheckOk = AppStorage.get<boolean>('exportInspectOk') ?? true;
-    const storedOriginal = AppStorage.get<boolean>('importOriginal') ?? loadImportOriginal(context);
-    AppStorage.setOrCreate<boolean>('importOriginal', storedOriginal);
-    this.importOriginal = storedOriginal;
+    // v0.44.x：三档导入上限是唯一事实来源；老布尔键只在首次迁移时读一次。
+    const legacyOriginal = AppStorage.get<boolean>('importOriginal') ?? loadImportOriginal(context);
+    const storedLimit = loadImportLimit(context, legacyOriginal);
+    AppStorage.setOrCreate<string>('importLimit', storedLimit);
+    AppStorage.setOrCreate<boolean>('importOriginal', storedLimit !== 'memory');
+    this.importLimit = storedLimit;
     // v0.48.0：实验性开关默认开（边框/日期背印是产品卖点）；用户手动关才落 preferences。
     this.experimentalUi = AppStorage.get<boolean>('experimentalUi') ?? true;
     // 「沉浸全屏」同理：EntryAbility 冷启动已回填，这里只在直接进入本页（热重启）时兜底读 preferences。
@@ -322,11 +321,23 @@ export struct S6Settings {
     this.keepCopy = enabled;
   }
 
-  /** 导入保留原图：下一张导入生效（已导入的照片不会被重解码）。 */
-  private setImportOriginal(enabled: boolean): void {
-    AppStorage.setOrCreate<boolean>('importOriginal', enabled);
-    saveImportOriginal(getContext(this) as common.UIAbilityContext, enabled);
-    this.importOriginal = enabled;
+  /** 导入上限：下一张导入生效（已导入的照片不会被重解码）。 */
+  private setImportLimit(limit: ImportLimit): void {
+    AppStorage.setOrCreate<string>('importLimit', limit);
+    // 同步老键，给仍在读 importOriginal 的旧路径兜底（不重复开开关）。
+    AppStorage.setOrCreate<boolean>('importOriginal', limit !== 'memory');
+    saveImportLimit(getContext(this) as common.UIAbilityContext, limit);
+    this.importLimit = limit;
+  }
+
+  /** 点「按原始尺寸」先弹二次确认；其它两档直接生效。 */
+  private chooseImportLimit(limit: ImportLimit): void {
+    if (limit === 'original' && this.importLimit !== 'original') {
+      this.pendingLimit = limit;
+      this.limitConfirmOpen = true;
+      return;
+    }
+    this.setImportLimit(limit);
   }
 
   /**
@@ -455,6 +466,75 @@ export struct S6Settings {
     .padding({ left: SPACE.l, right: SPACE.l, top: SPACE.m, bottom: SPACE.l })
   }
 
+  /** 三档上限的单选药丸；选中态用强调色实心，未选中留描边。 */
+  @Builder
+  limitOption(limit: ImportLimit, label: string, note: string) {
+    Column({ space: 1 }) {
+      Text(label)
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.microSize)
+        .fontColor(this.importLimit === limit ? DARK.bgBase : DARK.textPrimary)
+      Text(note)
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.microSize)
+        .fontColor(this.importLimit === limit ? DARK.bgBase : DARK.textTertiary)
+    }
+    .layoutWeight(1)
+    .height(52)
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor(this.importLimit === limit ? DARK.accent : DARK.bgBase)
+    .borderRadius(10)
+    .border({
+      width: 1,
+      color: this.importLimit === limit ? DARK.accent : DARK.lineSubtle
+    })
+    .onClick(() => {
+      this.chooseImportLimit(limit);
+    })
+  }
+
+  /** 「按原始尺寸」的二次确认：写明风险，默认不替用户选危险档。 */
+  @Builder
+  importLimitConfirmSheet() {
+    Column({ space: SPACE.m }) {
+      Text('按原始尺寸导入？')
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.sectionSize)
+        .fontColor(DARK.textPrimary)
+        .width('100%')
+      Text('大图可能显影失败或变慢：超过约 24 MP 的帧在部分设备上会显存不足（DEVICE_LOST），' +
+        '超过 14204×10652 或 45.4 MP 的图会被引擎直接拦下。')
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.bodySize)
+        .fontColor(DARK.textSecondary)
+        .width('100%')
+      Row({ space: SPACE.s }) {
+        Button('取消')
+          .layoutWeight(1)
+          .height(44)
+          .fontSize(TYPE.bodySize)
+          .fontColor(DARK.textPrimary)
+          .backgroundColor(DARK.bgBase)
+          .onClick(() => {
+            this.limitConfirmOpen = false;
+          })
+        Button('我了解风险，继续')
+          .layoutWeight(1)
+          .height(44)
+          .fontSize(TYPE.bodySize)
+          .fontColor(DARK.bgBase)
+          .backgroundColor(DARK.accent)
+          .onClick(() => {
+            this.setImportLimit(this.pendingLimit);
+            this.limitConfirmOpen = false;
+          })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding({ left: SPACE.l, right: SPACE.l, top: SPACE.m, bottom: SPACE.l })
+  }
+
   build() {
     // v0.27.0 按用户要求重排（用户：「把高级和诊断收进关于里面去」）：
     //   导入与显示 → 导出 → 存储与清理 → 关于（版本/构建/文档/指南/诊断/日志/实验性开关）
@@ -477,29 +557,37 @@ export struct S6Settings {
               .width('100%')
               .margin({ bottom: SPACE.s })
 
-            Row() {
+            Column({ space: SPACE.s }) {
               Column({ space: 2 }) {
-                Text('导入保留原图')
+                Text('导入上限')
                   .fontFamily(FONT_FAMILY)
                   .fontSize(TYPE.bodySize)
                   .fontColor(DARK.textPrimary)
-                Text('关闭后按 12MP 处理：更省内存，但导出永远大不了')
+                Text('省内存 12MP / 标准 24MP / 按原始尺寸（危险）')
                   .fontSize(TYPE.microSize)
                   .fontColor(DARK.textTertiary)
               }
               .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
+              .width('100%')
 
-              Toggle({ type: ToggleType.Switch, isOn: this.importOriginal })
-              .selectedColor(DARK.accent)
-              .switchPointColor(DARK.bgBase)
-              .onChange((isOn: boolean) => {
-                this.setImportOriginal(isOn);
-              })
+              Row({ space: SPACE.s }) {
+                this.limitOption('memory', '省内存', '12MP')
+                this.limitOption('standard', '标准', '24MP')
+                this.limitOption('original', '按原始尺寸', '危险')
+              }
+              .width('100%')
             }
             .width('100%')
-            .height(SETTINGS_ROW_HEIGHT)
-            .alignItems(VerticalAlign.Center)
+            .padding({ top: SPACE.s, bottom: SPACE.s })
+            .alignItems(HorizontalAlign.Start)
+            .bindSheet(this.limitConfirmOpen, this.importLimitConfirmSheet(), {
+              height: 320,
+              dragBar: true,
+              backgroundColor: DARK.bgSurface,
+              onDisappear: () => {
+                this.limitConfirmOpen = false;
+              }
+            })
 
             Row() {
               Column({ space: 2 }) {
@@ -582,19 +670,20 @@ export struct S6Settings {
             Divider().color(DARK.lineSubtle)
 
             // 交互式新手教程（v0.49.x）：与上面那份「概念说明」分工不同——
-            // 这份是遮罩 + 高亮真实控件 + 下一步/跳过的引导，第一次进编辑器自动出现。
+            // 这份是遮罩 + 高亮真实控件 + 下一步/跳过的引导，首次回到首页时自动出现；这一行让它从首页第一步重放。
             this.settingsRow({
               title: '新手教程',
-              sub: '重置后，再进一次编辑器会重新弹出六步引导',
+              sub: '重置后回到首页，从第一步重新引导',
               value: '',
               accent: false,
               chevron: true,
               dim: false,
               action: () => {
                 const context = getContext(this) as common.UIAbilityContext;
-                resetTour(prefsTourStore(context));
+                // 清 seen + 重置跨页进度（中途退出过也能重放），再由宿主切回首页。
+                restartTourFlow(prefsTourStore(context));
                 this.onRestartTour();
-                promptAction.showToast({ message: '已重置：再进一次编辑器即可看到新手教程', duration: 2200 });
+                promptAction.showToast({ message: '已重置：新手教程从首页第一步重新开始', duration: 2200 });
               }
             })
 
@@ -842,25 +931,6 @@ export struct S6Settings {
               .onChange((isOn: boolean) => {
                 this.setCardOnExport(isOn);
               })
-            }
-            .width('100%')
-            .height(SETTINGS_ROW_HEIGHT)
-            .alignItems(VerticalAlign.Center)
-
-            Divider().color(DARK.lineSubtle)
-
-            Row() {
-              Column({ space: 2 }) {
-                Text('导出格式自检')
-                  .fontFamily(FONT_FAMILY)
-                  .fontSize(TYPE.bodySize)
-                  .fontColor(DARK.textPrimary)
-                Text(this.exportCheck.length > 0 ? this.exportCheck : '还没有导出过（本次启动）')
-                  .fontSize(TYPE.microSize)
-                  .fontColor(this.exportCheckOk ? DARK.textTertiary : DARK.warnText)
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
             }
             .width('100%')
             .height(SETTINGS_ROW_HEIGHT)

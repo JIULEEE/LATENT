@@ -81,11 +81,11 @@ function withAlpha(hex: string, alpha: number): string {
 }
 
 /**
- * chip 行软底（`chipScrim()`）的高度：玻璃条呼吸 8 + chip 行 44 + 下沿间距 8。
- * 正好盖住 chip 行，并在它下面 8vp 处淡到全透明 —— 那 8vp 就是「chips 行与内容之间」的间距，
- * 与列表内让位 spacer 的 `SPACE.s` 对齐（任务书要求 8–12vp）。
+ * chip 行软底（`chipScrim()`）的高度：玻璃条呼吸 8 + chip 行 88 + 下沿间距 12。
+ * 正好盖住 chip 行，并在它下面 12vp 处淡到全透明 —— 那 12vp 就是「chips 行与内容之间」的间距
+ * （任务书要求 ≥10vp；v0.54.0 从 8 提到 12）。
  */
-const CHIP_SCRIM_H = GLASS_BAR_BREATH + CHIP_BAR_H + SPACE.s;
+const CHIP_SCRIM_H = GLASS_BAR_BREATH + CHIP_BAR_H + SPACE.m;
 /** 软底三档：条下沿处接近页面底色（标题/胶囊仍然压得住卡片），下沿归零。 */
 const CHIP_SCRIM_SOLID = withAlpha(DARK.bgBase, 0.94);
 const CHIP_SCRIM_SOFT = withAlpha(DARK.bgBase, 0.58);
@@ -181,6 +181,7 @@ struct EditorGuidePage {
     .border({ width: 1, color: 'rgba(255,255,255,0.28)' })
     .shadow({ radius: 6, color: 'rgba(0,0,0,0.45)', offsetY: 1 })
     .responseRegion({ x: -3, y: -3, width: 24, height: 24 })
+    .flexShrink(0)
     .accessibilityText(`这一组干什么：${title}`)
     .onClick(() => {
       this.openGroupHelp(title);
@@ -249,6 +250,9 @@ struct EditorGuidePage {
                   .fontFamily(FONT_FAMILY)
                   .fontSize(TYPE.captionSize)
                   .fontColor(this.groupIndex === (row === 0 ? i : CHIP_SPLIT + i) ? DARK.bgBase : DARK.textSecondary)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .flexShrink(1)
                 Text(`${group.count}`)
                   .fontFamily(FONT_FAMILY)
                   .fontSize(TYPE.microSize)
@@ -626,7 +630,8 @@ struct EditorGuidePage {
   groupIntro(group: GuideGroup) {
     Column() {
       // 玻璃条 + chip 行的让位：放在**列表内部**，滚上去时才会穿到条子底下。
-      Row().width('100%').height(glassBarInset() + CHIP_BAR_H + SPACE.s)
+      // v0.54.0：间距 8 → 12vp，chips 与第一张卡不再贴在一起。
+      Row().width('100%').height(glassBarInset() + CHIP_BAR_H + SPACE.m)
 
       Row({ space: SPACE.s }) {
         Text(group.title)

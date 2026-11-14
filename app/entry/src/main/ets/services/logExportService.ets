@@ -7,6 +7,7 @@
  * ★ 为什么从 S6Settings 搬到独立 service（v0.30.0）：这两行的入口跟着「关于」一起进了
  *   二级页，设置页不再需要那段 100 行的 fd 复制逻辑；留在页面里就是一份没人调的副本。
  */
+import { LogService } from './logService';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { exportLog } from './engineService';
@@ -104,6 +105,8 @@ async function writeToPicker(context: common.UIAbilityContext, tempPath: string,
 export async function saveEngineLog(context: common.UIAbilityContext): Promise<string> {
   const logPath = FrameStore.getLogPath() || `${context.filesDir}/latent.log`;
   const tempPath = `${context.cacheDir}/latent-export.log`;
+  // v0.54.0：LogService 改为内存缓冲批量写，导出前必须先写盘，否则拿到的是缺尾巴的文件。
+  LogService.flushAll();
   try {
     let napiSize = -1;
     try {

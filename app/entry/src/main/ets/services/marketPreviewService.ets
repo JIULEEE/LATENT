@@ -21,12 +21,13 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
-import { closeSession, engineStatus, initEngine, openSession, renderSession } from './engineService';
+import { closeSession, engineStatusAsync, initEngine, openSession, renderSession } from './engineService';
 import { DEFAULT_FILM_ID, defaultPaperFor, findFilm, findPaper, isCompatible } from '../model/materials';
 import { shootDefaultsFor } from '../model/shootParams';
 import { PreparedImage, prepareImage } from './imageService';
 import { FRAME_FORMATS, FrameFormat } from '../model/frameParams';
-import { ensureResources } from './resourceService';
+import { ensureResourcesAsync } from './resourceService';
+import { pickMarketPreview } from '../model/previewCache';
 import { LogService } from './logService';
 import { RenderParams } from '../model/types';
 
@@ -299,7 +300,8 @@ class MarketPreviewService {
     if (this.engineChecked) return;
     let ready = false;
     try {
-      ready = engineStatus().ok;
+      // 审计 10b：engineStatus 要拿 native 的 g_mu，首页预热持锁约 1 s；同步调会卡 UI。
+      ready = (await engineStatusAsync()).ok;
     } catch (error) {
       ready = false;
     }
@@ -311,7 +313,7 @@ class MarketPreviewService {
     if (context === null) throw new Error('engine 未 init，且没有 context');
     const started = Date.now();
     if (this.resourcesDir.length === 0) {
-      this.resourcesDir = ensureResources(context).dir;
+      this.resourcesDir = (await ensureResourcesAsync(context)).dir;
     }
     const init = await initEngine(this.resourcesDir);
     if (!init.ok) throw new Error(`engine init ${init.stage ?? '?'}: ${init.error ?? 'failed'}`);
@@ -373,23 +375,12 @@ class MarketPreviewService {
   /** 同一 rev 下沿用磁盘成品（文件名里带 w x h，解析回来给详情页定比例）。 */
   private findOnDisk(req: MarketPreviewRequest): CachedEntry | null {
     if (this.revOf().length === 0 || this.dir.length === 0) return null;
-    const prefix = `${req.kind}_${req.id}_`;
-    const suffix = `_${this.revOf()}.jpg`;
     try {
-      const names: string[] = fs.listFileSync(this.dir);
-      for (let i = 0; i < names.length; i++) {
-        const name = names[i];
-        if (!name.startsWith(prefix) || !name.endsWith(suffix)) continue;
-        const mid = name.substring(prefix.length, name.length - suffix.length);
-        const parts = mid.split('x');
-        const width = parts.length === 2 ? Number.parseInt(parts[0], 10) : 0;
-        const height = parts.length === 2 ? Number.parseInt(parts[1], 10) : 0;
-        return {
-          path: `${this.dir}/${name}`,
-          width: Number.isFinite(width) ? width : 0,
-          height: Number.isFinite(height) ? height : 0
-        };
-      }
+      // 判定是纯函数（model/previewCache.ets）：`<kind>_<id>_` 之后必须**恰好**是 `WxH`。
+      // 原来只做前缀匹配，`film_kodak_portra_800_` 会捡到 `…_800_push1_560x373_<rev>.jpg`，
+      // Portra 800 的详情显示成 push1 的成片。市场只认精确键，没有「旧图占位」这一档。
+      const hit = pickMarketPreview(fs.listFileSync(this.dir), req.kind, req.id, this.revOf());
+      if (hit !== null) return { path: `${this.dir}/${hit.name}`, width: hit.width, height: hit.height };
     } catch (error) {
       // 目录不存在：还没有任何成品
     }

@@ -328,6 +328,19 @@ export function recropForTurns(prev: GeometryParams, turns: number): CropRect {
   return displayCropFor(turns, src, prev.flipH, prev.flipV);
 }
 
+/**
+ * `recropForTurns` 的一般形式：旋转步进与镜像**任意一项**变了，都保持「裁的是源图上同一块」。
+ * 为什么翻转也要换算：`crop` 存的是**显示帧**坐标，引擎是「输出像素先镜像、再按 turns 反解到源帧」
+ * （`spk_geometry_resample_df.comp:100-101`，`sourceCropFor` 同序）。偏心裁切框原样保留时，
+ * 水平翻转后同一个显示框反解到的是源图的**另一侧**——用户看到的不是「刚才那块画面的镜像」，
+ * 而是换了一块画面。先还原到源帧、再按新的 turns / flip 投影回显示帧，画面内容才不变。
+ * 居中裁切（含满幅）换算前后相同，所以对没裁过的照片是恒等。
+ */
+export function recropFor(prev: GeometryParams, turns: number, flipH: boolean, flipV: boolean): CropRect {
+  const src = sourceCropFor(prev.quarterTurns, prev.crop, prev.flipH, prev.flipV);
+  return displayCropFor(turns, src, flipH, flipV);
+}
+
 /** 参数 → 引擎八键（crop 已换算到源帧；rotation_deg / quarter_turns 原样传）。 */
 export function toEngineKeys(geom: GeometryParams): GeometryKeys {
   const g = clampGeometry(geom);

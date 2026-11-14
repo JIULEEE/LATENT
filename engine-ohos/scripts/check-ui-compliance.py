@@ -134,7 +134,10 @@ def build_symbols(files):
                 depth = line.count('{') - line.count('}')
                 j = i + 1
                 while j < len(lines) and depth > 0:
-                    pm = re.match(r'\s*([A-Za-z_]\w*)\s*:\s*(-?\d+(?:\.\d+)?)\s*,?\s*$', lines[j])
+                    # v0.54.0：token 表改成 interface + `readonly x: 1` 写法（ArkTS 禁 as const），
+                    # 属性前缀 `readonly` 必须剥掉，否则 theme/layout.ets 里的数一个都收不进来。
+                    pm = re.match(r'\s*(?:readonly\s+)?([A-Za-z_]\w*)\s*:\s*(-?\d+(?:\.\d+)?)\s*,?\s*$',
+                                  lines[j])
                     if pm:
                         consts['%s.%s' % (name, pm.group(1))] = pm.group(2)
                     depth += lines[j].count('{') - lines[j].count('}')
@@ -163,7 +166,14 @@ def eval_expr(expr, consts, depth=0):
             return '(' + consts[name] + ')'
         return name
 
-    expanded = re.sub(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?', repl, s)
+    # 常量可以指向另一个常量（`const CAT_ICON = CAT.icon;`，指向 theme/layout.ets 的数值），
+    # 所以替换要迭代到不动点：只替换一遍时 `CAT_ICON` → `(CAT.icon)` 仍含字母，会被误判成"非字面量"。
+    expanded = s
+    for _ in range(8):
+        nxt = re.sub(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?', repl, expanded)
+        if nxt == expanded:
+            break
+        expanded = nxt
     if re.search(r'[A-Za-z_]', expanded):
         return None
     if not re.fullmatch(r'[\d\s.+\-*/()]+', expanded):

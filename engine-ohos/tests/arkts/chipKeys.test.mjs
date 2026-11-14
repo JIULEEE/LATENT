@@ -28,13 +28,13 @@ const KEYS = [
   'latitude', 'latitude_high', 'latitude_shadow', 'latitude_rolloff',
   'couplers', 'couplers_amount', 'lens_blur', 'format', 'metering', 'overscan_f',
   'imprint', 'rotate', 'crop',
-  'local_active', 'local_linear', 'local_radial', 'local_ev',
+  'local_active', 'local_linear', 'local_radial', 'local_ev', 'local_temp', 'local_sat',
   'local_center_x', 'local_center_y', 'local_angle', 'local_length', 'local_feather',
-  'edr'
+  'edr', 'camera_filter'
 ];
 
 console.log('1. 对照表条数与 key 唯一性');
-ok('条数 = 51', chipEntryCount() === 51);
+ok('条数 = 54', chipEntryCount() === 54);
 ok('测试清单覆盖全部条目', KEYS.length === chipEntryCount());
 const seen = new Set();
 for (const key of KEYS) {

@@ -477,15 +477,15 @@ ok('sampleCurve() 在非等距 x 上仍然单调、端点不变', () => {
   assert.equal(pts[40], 1);
   for (let i = 1; i < pts.length; i++) assert.ok(pts[i] >= pts[i - 1], `采样 ${i} 逆序`);
 });
-ok('curveToArray() 把可变 x 的曲线重采样到 native 的 5 个等距 x', () => {
-  // x1 被拖到 0.2：native 仍按 0 / .25 / .5 / .75 / 1 采样。
+ok('curveToArray() 把可变 x 的曲线原样下发（v0.55.0：不再重采样到等距 x）', () => {
+  // x1 被拖到 0.2：控制点 (0.2, 0.4) 原样进 native，由 curve_at_xy() 按真实 x 求值。
   const c = { rgb: [0, 0, 0.2, 0.4, 0.5, 0.5, 0.9, 0.9, 1, 1], r: [], g: [], b: [] };
   const a = G.curveToArray(c);
-  assert.equal(a.length, 20);
-  assert.deepEqual(a.slice(0, 5), [0, 0.417, 0.5, 0.75, 1]);
-  assert.deepEqual(a.slice(5, 10), [0, 0.25, 0.5, 0.75, 1], '缺字段按中性');
+  assert.equal(a.length, 40);
+  assert.deepEqual(a.slice(0, 10), [0, 0, 0.2, 0.4, 0.5, 0.5, 0.9, 0.9, 1, 1]);
+  assert.deepEqual(a.slice(10, 20), [0, 0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1, 1], '缺字段按中性');
 });
-ok('curveToArray() 顺序 rgb / r / g / b，共 20 个数（老格式 y 原样映射）', () => {
+ok('curveToArray() 顺序 rgb / r / g / b，共 40 个数（老格式 y 原样映射、x 补等距）', () => {
   const c = {
     rgb: [0, 0.1, 0.5, 0.9, 1],
     r: [0, 0.2, 0.5, 0.8, 1],
@@ -493,17 +493,24 @@ ok('curveToArray() 顺序 rgb / r / g / b，共 20 个数（老格式 y 原样�
     b: [0, 0.4, 0.5, 0.6, 1]
   };
   const a = G.curveToArray(c);
-  assert.equal(a.length, 20);
-  assert.deepEqual(a.slice(0, 5), c.rgb);
-  assert.deepEqual(a.slice(5, 10), c.r);
-  assert.deepEqual(a.slice(10, 15), c.g);
-  assert.deepEqual(a.slice(15, 20), c.b);
-  assert.deepEqual(G.neutralCurvesArray(), new Array(20).fill(0).map((_v, i) => (i % 5) * 0.25));
+  assert.equal(a.length, 40);
+  const ysOf = (ch) => [1, 3, 5, 7, 9].map((k) => a[ch * 10 + k]);
+  const xsOf = (ch) => [0, 2, 4, 6, 8].map((k) => a[ch * 10 + k]);
+  assert.deepEqual(ysOf(0), c.rgb);
+  assert.deepEqual(ysOf(1), c.r);
+  assert.deepEqual(ysOf(2), c.g);
+  assert.deepEqual(ysOf(3), c.b);
+  for (let ch = 0; ch < 4; ch++) assert.deepEqual(xsOf(ch), [0, 0.25, 0.5, 0.75, 1], '老格式的 x 就是等距网格');
+  assert.deepEqual(G.neutralCurvesArray(),
+    new Array(40).fill(0).map((_v, i) => Math.floor((i % 10) / 2) * 0.25));
 });
-ok('napi_init.cpp 的 `read_curves()` 与 curveToArray() 同序（ch*5+i）', () => {
+ok('napi_init.cpp 的 `read_curves()` 与 curveToArray() 同序（40 个数 ch*10+i*2；仍收旧的 20 个 ch*5+i）', () => {
   const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
   assert.equal(/if \(n < 20\) return false;/.test(cpp), true, '不足 20 个数必须当中性');
-  assert.equal(/y\[i\] = std::clamp\(v\[ch \* 5 \+ i\]/.test(cpp), true, 'ch*5+i 下标');
+  assert.equal(/const bool with_x = n >= 40;/.test(cpp), true, '≥ 40 才按带 x 读');
+  assert.equal(/x\[i\] = std::clamp\(v\[ch \* 10 \+ i \* 2\]/.test(cpp), true, 'x 下标');
+  assert.equal(/y\[i\] = std::clamp\(v\[ch \* 10 \+ i \* 2 \+ 1\]/.test(cpp), true, 'y 下标');
+  assert.equal(/y\[i\] = std::clamp\(v\[ch \* 5 \+ i\]/.test(cpp), true, '旧 ABI：ch*5+i 下标');
   assert.equal(/y\[0\] = 0\.0;/.test(cpp), false, '首点 y 不再钉 0（v0.42.0）');
   assert.equal(/y\[4\] = 1\.0;/.test(cpp), false, '末点 y 不再钉 1（v0.42.0）');
   assert.equal(/for \(int i = 1; i < 5; \+\+i\) \{/.test(cpp), true, 'native 侧单调修正覆盖末点');
@@ -512,9 +519,10 @@ ok('napi_init.cpp 的 `read_curves()` 与 curveToArray() 同序（ch*5+i）', ()
 ok('grade_kernel.h：4×5 中性默认 + curve_at 折表', () => {
   const h = readFileSync(join(ROOT, 'app/entry/src/main/cpp/grade_kernel.h'), 'utf8');
   assert.equal(/double curve\[4\]\[5\]/.test(h), true, 'Grade::curve');
-  assert.equal(/inline double curve_at\(const double y\[5\], double x\)/.test(h), true, 'curve_at');
-  assert.equal(/v = curve_at\(t\.curve\[0\], v\);/.test(h), true, '主曲线先');
-  assert.equal(/v = curve_at\(t\.curve\[ch \+ 1\], v\);/.test(h), true, '再单通道');
+  assert.equal(/inline double curve_at_grid\(const double y\[5\], double x\)/.test(h), true, '等距旧公式保留');
+  assert.equal(/inline double curve_at\(const Tap& t, int ch, double v\)/.test(h), true, 'curve_at');
+  assert.equal(/v = curve_at\(t, 0, v\);/.test(h), true, '主曲线先');
+  assert.equal(/v = curve_at\(t, ch \+ 1, v\);/.test(h), true, '再单通道');
 });
 ok('S 曲线样例：sampleCurve() 严格非递减、阴影暗 / 高光亮的形状', () => {
   const s = [0, 0.14, 0.5, 0.86, 1];
@@ -644,15 +652,29 @@ ok('入口的 argc 槽位够放下 hsl（否则 napi 静默丢参，args[6/7] �
     assert.ok(i > 0, name + ' 找不到');
     return cpp.slice(i, i + 600);
   };
-  // render: token,tier,reprint,logPath,grade,lgg,curves,hsl = 8
-  assert.equal(/size_t argc = 8;/.test(body('RenderSession')), true, 'render argc=8');
-  assert.equal(/napi_value args\[8\]/.test(body('RenderSession')), true, 'render args[8]');
-  // regrade: token,tier,grade,logPath,lgg,curves,hsl = 7
-  assert.equal(/size_t argc = 7;/.test(body('Regrade')), true, 'regrade argc=7');
-  assert.equal(/napi_value args\[7\]/.test(body('Regrade')), true, 'regrade args[7]');
+  // render: token,tier,reprint,logPath,grade,lgg,curves,hsl,inMemory = 9（v0.54.1 / B3 +1）
+  assert.equal(/size_t argc = 9;/.test(body('RenderSession')), true, 'render argc=9');
+  assert.equal(/napi_value args\[9\]/.test(body('RenderSession')), true, 'render args[9]');
+  // regrade: token,tier,grade,logPath,lgg,curves,hsl,inMemory = 8（v0.54.1 / B3 +1）
+  assert.equal(/size_t argc = 8;/.test(body('Regrade')), true, 'regrade argc=8');
+  assert.equal(/napi_value args\[8\]/.test(body('Regrade')), true, 'regrade args[8]');
   // gradeRgba8: buf,w,h,grade,lgg,curves,hsl = 7
   assert.equal(/size_t argc = 7;/.test(body('GradeRgba8')), true, 'gradeRgba8 argc=7');
   assert.equal(/napi_value args\[7\]/.test(body('GradeRgba8')), true, 'gradeRgba8 args[7]');
+});
+
+ok('B3：live 帧走内存（render/regrade 的 inMemory 形参与 takeFrame 成对存在）', () => {
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  // 提交给 JS 的入口必须真的注册，否则 ArkTS 侧 `latent.takeFrame` 是 undefined。
+  assert.equal(/\{"takeFrame", nullptr, TakeFrame,/.test(cpp), true, 'takeFrame 已注册');
+  // render：只有 live 档留在内存，其它档（导出）仍要落盘给 exportService 用。
+  assert.equal(/keep_in_memory = in_memory && tier == "live"/.test(cpp), true,
+    'render 只对 live 去文件化');
+  // 交接是零拷贝：external ArrayBuffer + 释放 finalizer，不是 memcpy 一份回去。
+  assert.equal(/napi_create_external_arraybuffer\(/.test(cpp), true, 'external ArrayBuffer');
+  assert.equal(/free_owned_frame/.test(cpp), true, '有 finalizer 释放持有者');
+  // 交出去之后同一帧不能再给第二次。
+  assert.equal(cpp.includes('std::move(slot.frame8)'), true, '取走即清空（move 进持有者）');
 });
 ok('grade_kernel.h：Grade::hsl[8][3] + apply_hsl + do_hsl 快速路径 + 带中心与 ArkTS 一致', () => {
   const h = readFileSync(join(ROOT, 'app/entry/src/main/cpp/grade_kernel.h'), 'utf8');

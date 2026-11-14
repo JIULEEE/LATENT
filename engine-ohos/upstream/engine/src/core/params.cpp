@@ -4,6 +4,7 @@
 #include "halation_psf.hpp"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -227,6 +228,26 @@ const SchemaField kFields[] = {
     {"local_mask_length",       "io.local_mask_length",                    F, SHOOT, true, 0.0, 2.0, false},
     {"local_mask_feather",      "io.local_mask_feather",                   F, SHOOT, true, 0.0, 1.0, false},
     {"local_adjust_ev",         "io.local_adjust_ev",                      F, SHOOT, true, -8.0, 8.0, false},
+    // FR-30 local colour: the same mask and weight as the gain above, applied in
+    // the same linear domain. Neutral (0) is the identity, and the kernel skips
+    // the two multiplies entirely, so exposure-only requests keep their anchors.
+    {"local_adjust_temp",       "io.local_adjust_temp",                    F, SHOOT, true, -1.0, 1.0, false},
+    {"local_adjust_sat",        "io.local_adjust_sat",                     F, SHOOT, true, -1.0, 1.0, false},
+    // A2 keystone: the four corners of the incoming frame as they sit in the
+    // corrected output, normalised to that frame. Identity is tl (0,0),
+    // tr (1,0), br (1,1), bl (0,1); the range leaves room to pull a corner
+    // slightly past the frame edge. Native-only, SHOOT, and placed before
+    // `preview_long_edge` like every native field: the warp runs on the
+    // negative's geometry, so an edit re-develops it. The resampler keeps the
+    // output size and `geometry_crop_*` removes the black corners.
+    {"geometry_keystone_tl_x",  "io.geometry.keystone_tl_x",           F, SHOOT, true, -0.5, 1.5, false},
+    {"geometry_keystone_tl_y",  "io.geometry.keystone_tl_y",           F, SHOOT, true, -0.5, 1.5, false},
+    {"geometry_keystone_tr_x",  "io.geometry.keystone_tr_x",           F, SHOOT, true, -0.5, 1.5, false},
+    {"geometry_keystone_tr_y",  "io.geometry.keystone_tr_y",           F, SHOOT, true, -0.5, 1.5, false},
+    {"geometry_keystone_br_x",  "io.geometry.keystone_br_x",           F, SHOOT, true, -0.5, 1.5, false},
+    {"geometry_keystone_br_y",  "io.geometry.keystone_br_y",           F, SHOOT, true, -0.5, 1.5, false},
+    {"geometry_keystone_bl_x",  "io.geometry.keystone_bl_x",           F, SHOOT, true, -0.5, 1.5, false},
+    {"geometry_keystone_bl_y",  "io.geometry.keystone_bl_y",           F, SHOOT, true, -0.5, 1.5, false},
     // The app's *preview resolution*: the `live` tier's long edge, and so the
     // size every interactive edit renders at. PRINT layer, because it is a
     // decision about the canvas rather than about the film -- but it is one of
@@ -260,6 +281,14 @@ double* float_slot(Params& p, const std::string& path) {
     if (path == "io.geometry.crop_w") return &p.io.geometry.crop_w;
     if (path == "io.geometry.crop_h") return &p.io.geometry.crop_h;
     if (path == "io.geometry.rotation_deg") return &p.io.geometry.rotation_deg;
+    if (path == "io.geometry.keystone_tl_x") return &p.io.geometry.keystone.tl_x;
+    if (path == "io.geometry.keystone_tl_y") return &p.io.geometry.keystone.tl_y;
+    if (path == "io.geometry.keystone_tr_x") return &p.io.geometry.keystone.tr_x;
+    if (path == "io.geometry.keystone_tr_y") return &p.io.geometry.keystone.tr_y;
+    if (path == "io.geometry.keystone_br_x") return &p.io.geometry.keystone.br_x;
+    if (path == "io.geometry.keystone_br_y") return &p.io.geometry.keystone.br_y;
+    if (path == "io.geometry.keystone_bl_x") return &p.io.geometry.keystone.bl_x;
+    if (path == "io.geometry.keystone_bl_y") return &p.io.geometry.keystone.bl_y;
     if (path == "enlarger.print_exposure") return &p.enlarger.print_exposure;
     if (path == "enlarger.m_filter_shift") return &p.enlarger.m_filter_shift;
     if (path == "enlarger.y_filter_shift") return &p.enlarger.y_filter_shift;
@@ -300,6 +329,8 @@ double* float_slot(Params& p, const std::string& path) {
     if (path == "io.local_mask_length") return &p.io.local_mask_length;
     if (path == "io.local_mask_feather") return &p.io.local_mask_feather;
     if (path == "io.local_adjust_ev") return &p.io.local_adjust_ev;
+    if (path == "io.local_adjust_temp") return &p.io.local_adjust_temp;
+    if (path == "io.local_adjust_sat") return &p.io.local_adjust_sat;
     return nullptr;
 }
 
@@ -512,15 +543,29 @@ bool delta_touches_shoot(const Json& delta) {
 }
 
 void apply_delta(Params& params, const Json& delta) {
+    bool touches_keystone = false;
     for (const auto& kv : delta.fields()) {
         const SchemaField* f = find_field(kv.first);
         if (!f) continue;
+        if (kv.first.rfind("geometry_keystone_", 0) == 0) touches_keystone = true;
         if (kv.first == "film_stock" || kv.first == "print_stock") continue;  // the caller loads profiles
         switch (f->type) {
             case FieldType::Float: if (double* s = float_slot(params, f->path)) *s = kv.second.as_double(); break;
             case FieldType::Bool: if (bool* s = bool_slot(params, f->path)) *s = kv.second.as_bool(); break;
             case FieldType::Str: if (std::string* s = str_slot(params, f->path)) *s = kv.second.as_string(); break;
             case FieldType::Int: if (int* s = int_slot(params, f->path)) *s = kv.second.as_int(); break;
+        }
+    }
+    // 155-透视与多帧方案.md §4: a quad that folds or collapses would either
+    // reflect the image or leave almost nothing after the inset crop. Reset it
+    // rather than refuse the render, and say so once.
+    if (touches_keystone) {
+        static bool warned = false;
+        if (keystone_sanitize(params.io.geometry.keystone) && !warned) {
+            warned = true;
+            std::fprintf(stderr,
+                         "spektrafilm: geometry_keystone quad is not convex or below 25%% "
+                         "of the original area; reset to identity\n");
         }
     }
 }

@@ -74,6 +74,21 @@ export struct PrintSlider {
   private lastHapticBucket: number = -1;
 
   aboutToAppear(): void {
+    this.rebuildTicks();
+  }
+
+  /**
+   * v0.54.0 审计 B12：印相页 / 调色页在**同一个分支**里只换 `spec`，ArkUI 复用组件实例，
+   * aboutToAppear 不会再跑——切到量程不同的参数（曝光 41 格 → C 中性 201 格）时刻度停在旧的。
+   * 所以 spec / neutralUi 一变就重建刻度，触感档位也从头算。
+   */
+  @Monitor('spec', 'neutralUi')
+  onSpecChanged(): void {
+    this.lastHapticBucket = -1;
+    this.rebuildTicks();
+  }
+
+  private rebuildTicks(): void {
     const count = Math.round((this.spec.max - this.spec.min) / this.spec.step);
     const ticks: TickMark[] = [];
     for (let i = 0; i <= count; i++) {
@@ -314,6 +329,9 @@ export struct PrintSlider {
 
   @Builder
   ruler() {
+    // v0.54.0：容器 30 → 34vp。原来抓握点（13vp 圆 + 24vp 竖线）与刻度同高，
+    // 圆点下沿正好压在容器底边，实机截图看起来像「下半截被切」。现在刻度行在 34vp
+    // 里垂直居中，圆点中心也落在同一条中线上，上下各留 ≥5vp 余量。
     Stack({ alignContent: Alignment.Start }) {
       Row() {
         ForEach(this.ticks, (tick: TickMark) => {
@@ -321,33 +339,36 @@ export struct PrintSlider {
             .width(tick.zero ? 1.5 : 1)
             .height(tick.zero ? 7 : (tick.major ? 7 : 2))
             .backgroundColor(tick.zero ? DARK.textSecondary : (tick.major ? DARK.lineStrong : DARK.lineSubtle))
-        }, (tick: TickMark) => `${tick.index}`)
+        }, (tick: TickMark) => `${tick.index}-${tick.major ? 1 : 0}${tick.zero ? 1 : 0}`)
       }
       .width('100%')
       .height(8)
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
 
-      // 当前值：琥珀竖线 + 抓握点。
+      // 当前值：琥珀竖线 + 抓握点。竖线 24vp 从圆点上方 8vp 起、下方露 3vp。
       Stack({ alignContent: Alignment.Top }) {
         Column()
           .width(1.5)
           .height(24)
           .backgroundColor(DARK.accent)
+          .margin({ top: 2.5 })
         Column()
           .width(13)
           .height(13)
           .borderRadius(8)
           .backgroundColor(DARK.bgRaised)
           .border({ width: 1.5, color: DARK.accent })
-          .margin({ top: 8 })
+          .margin({ top: 10.5 })
       }
       .width(15)
-      .height(30)
-      .offset({ x: this.ratio() * this.trackW - 8 })
+      .height(34)
+      // v0.54.0 回归修复：offset 以左边缘为原点，Stack 不能用 Center 对齐；
+      // 末端夹到轨道内，否则圆钮画在命中区之外，用户按不到（曝光 1.20 拖不回去）。
+      .offset({ x: this.trackW > 0 ? Math.min(this.trackW - 15, Math.max(0, this.ratio() * this.trackW - 8)) : 0 })
     }
     .width('100%')
-    .height(30)
+    .height(34)
     .onAreaChange((_old: Area, now: Area) => {
       const width = Number(now.width);
       if (Number.isFinite(width) && width > 0) this.trackW = width;

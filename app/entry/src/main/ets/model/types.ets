@@ -37,10 +37,26 @@ export interface RenderStripRun {
 }
 
 export interface RenderProgress {
+  /** v0.54.0 / B1：`latent.renderProgress` 的回包带 `ok`（false = 当前没有在途渲染）。 */
+  ok?: boolean;
   progress_id?: string;
   stage?: string;
   pct?: number;
   strips?: RenderStripRun[];
+}
+
+/**
+ * v0.55.0 / N1：引擎 `spk_overscan_geometry` 的原样回包（RFC-032）。
+ * `gates`：每个片门 8 个数 = 四角 (x,y)，已按画布宽高归一化，顺序是胶片坐标的
+ * (s0,t0) (s1,t0) (s1,t1) (s0,t1)；半格双帧是两个片门。边框关着时只有 `valid:false`。
+ */
+export interface OverscanGeometry {
+  valid?: boolean;
+  canvas_w?: number;
+  canvas_h?: number;
+  vertical?: boolean;
+  format?: string;
+  gates?: number[][];
 }
 
 export interface RenderReport {
@@ -65,6 +81,8 @@ export interface RenderReport {
   timings?: RenderTimings;
   /** v0.47.5：引擎进度快照；strips 非空即走了分段（striped）路径。 */
   progress?: RenderProgress;
+  /** v0.55.0 / N1：片门几何（只有 `render` 的回包带；`regrade` 不动画布，不带）。 */
+  overscan?: OverscanGeometry;
   error?: string;
 }
 
@@ -81,6 +99,12 @@ export interface RenderParams {
   /** v0.47：旁路负片成像（曲线/颗粒/光晕/耦合），印相/相纸/边框照常。 */
   film_bypass?: boolean;
   preview_long_edge: number;
+  /**
+   * v0.54.0 审计 A7：M/Y 滤镜滑杆标 ±40 CC，UI 用 `scale: 40` 把值除成 ±1 发给引擎；
+   * 引擎按 `neutral + shift × filter_shift_scale` 算（printing.cpp:100），默认 scale=1.0，
+   * 于是整条滑杆只有 ±1 CC。PRD（设计文档 §FR）与集成指南都写明 UI 用 40。开会话时一并下发。
+   */
+  filter_shift_scale?: number;
   // 可选：打印/冲洗层的显影参数。编辑器按每支胶片的默认值下发，
   // 预览会话也必须下发，否则 27 张缩略图共用引擎默认值 → 看起来「没什么区别」。
   grain_active?: boolean;
@@ -116,6 +140,15 @@ export interface OpenReport {
   height?: number;
   open_ms?: number;
   caps?: string;
+  /** v0.54.0 审计 A6/A8：引擎 digest() 按相纸/光源/胶片查表得到的 C/M/Y 中性值（会话真值）。 */
+  neutral?: NeutralFilters;
+}
+
+/** 引擎会话里的 C/M/Y 中性滤镜值（CC，0…200）。 */
+export interface NeutralFilters {
+  c: number;
+  m: number;
+  y: number;
 }
 
 /** setParams 的回包。`invalidated` 是引擎说的"哪一层坏了"：print | shoot。 */
@@ -126,6 +159,8 @@ export interface SetParamsReport {
   param?: string;
   applied?: string[];
   invalidated?: string;
+  /** 换相纸 / 光源后引擎重算出的中性值（v0.54.0 审计 A6）。 */
+  neutral?: NeutralFilters;
   ms?: number;
 }
 
@@ -250,6 +285,11 @@ export interface DiReport {
   elapsed_ms?: number;
   mean_code?: number[];
   engine?: DiEngineReport;
+  /** G7：DNG 导出专用——`true` = 真线性（Cineon 已解码），`false` = 码值原样容器。 */
+  linear?: boolean;
+  mode?: string;
+  /** G7：写盘器自己报的条带/峰值内存行（`dng: rows=64 peak_mb=…`）。 */
+  log?: string;
   error?: string;
 }
 

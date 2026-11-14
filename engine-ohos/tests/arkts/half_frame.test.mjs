@@ -236,9 +236,16 @@ ok('批量与编辑器同函数：composePairPrepared / cropPreparedToAspect 唯
   for (const src of [vm, batch]) {
     assert.ok(src.includes('composePairPrepared('), '缺 composePairPrepared');
   }
-  // 单窗预裁：批量走 cropPreparedToAspect；编辑器 16bit 走 halfGateCrop 原生几何裁切。
+  // 单窗预裁：批量走 cropPreparedToAspect。
+  // v0.55.0 borderfix：编辑器 16bit 不再走 halfGateCrop 原生几何裁切（引擎形状闸量的是裁切前的
+  // 画幅，那条路必败：真机 BUG-C），改为与批量共用 planGateFrame + gatePreparedRect。
   assert.ok(batch.includes('cropPreparedToAspect('), '批量缺 cropPreparedToAspect');
-  assert.ok(vm.includes('halfGateCrop('), '编辑器缺 halfGateCrop');
+  for (const src of [vm, batch]) {
+    assert.ok(src.includes('planGateFrame('), '缺 planGateFrame');
+    assert.ok(src.includes('gatePreparedRect('), '缺 gatePreparedRect');
+  }
+  assert.equal(vm.includes('halfGateCrop('), false, '编辑器不应再用 halfGateCrop 写用户几何');
+  assert.equal((compose.match(/export function gatePreparedRect\b/g) || []).length, 1);
   assert.equal((compose.match(/export async function composePairPrepared\b/g) || []).length, 1);
   assert.equal((compose.match(/export async function cropPreparedToAspect\b/g) || []).length, 1);
 });

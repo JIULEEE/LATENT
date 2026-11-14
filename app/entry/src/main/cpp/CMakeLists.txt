@@ -90,6 +90,13 @@ set_target_properties(raw PROPERTIES
 # LibRaw 源码自身有大量 -Wsign-compare/-Wunused 级别告警，逐条改是不现实的，
 # 编译告警在这里没有信号，屏蔽掉才能看见我们自己代码的告警。
 target_compile_options(raw PRIVATE -w)
+# v0.54.0 性能审计 1.1：hvigor 的 debug 模式（build-hap.sh 默认）给这两个库 -O0 -g，
+# 日常真机/模拟器验收全在 -O0 上跑：调色核、sRGB 转换、TIFF 解码、LibRaw AHD、4:4:4 JPEG 都慢数倍。
+# 引擎静态库本来就是 -O3（build-verify/arm64/CMakeCache.txt）。这里对两个库固定 -O3，
+# 放在目标级 PRIVATE 选项里，排在 CMAKE_CXX_FLAGS_<CONFIG> 之后，后出现的 -O 生效。
+# 保留 -g 不影响速度（调试符号不进代码段，HAP 打包时 strip）。
+# 不加 -ffast-math：调色锚点 A1/A6 要求与历史输出逐字节一致，重排浮点会破坏它。
+target_compile_options(raw PRIVATE -O3)
 target_link_libraries(raw PRIVATE
     # NDK sysroot 有 libz.so（jpeg_writer 用同一份），没有 libm.so（math 在 libc.so 里）
     libz.so
@@ -104,6 +111,8 @@ add_library(latent SHARED
     # FR-20b / M7：LibRaw 封装（probe / decode / 合成 CFA 测试入口）
     raw_source.cpp
 )
+
+target_compile_options(latent PRIVATE -O3)
 
 target_include_directories(latent PRIVATE
     "${ENGINE_ROOT}/include"

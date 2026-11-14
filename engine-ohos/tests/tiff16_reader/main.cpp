@@ -824,6 +824,33 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- v0.55.0 borderfix：片门取景裁切（16bit 会话输入，float 原样逐行拷贝）--------
+    {
+        const uint32_t W = 7, H = 5;
+        std::vector<float> src(size_t(W) * H * 3);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = 0.001f * float(i) + 1.0f / 65535.0f;
+        std::vector<float> cut;
+        const bool done = latent_linear::crop_rect(src, W, H, 2, 1, 4, 3, &cut);
+        check(done && cut.size() == size_t(4) * 3 * 3, "crop_rect: 4x3 输出尺寸",
+              std::to_string(cut.size()));
+        bool exact = done;
+        for (uint32_t y = 0; y < 3 && exact; ++y) {
+            for (uint32_t x = 0; x < 4 * 3; ++x) {
+                if (cut[size_t(y) * 12 + x] != src[(size_t(y + 1) * W + 2) * 3 + x]) exact = false;
+            }
+        }
+        check(exact, "crop_rect: float 逐位相等（不量化，16bit 精度保持）", "");
+        std::vector<float> whole;
+        check(latent_linear::crop_rect(src, W, H, 0, 0, W, H, &whole) && whole == src,
+              "crop_rect: 满幅 = 原样", "");
+        std::vector<float> bad;
+        check(!latent_linear::crop_rect(src, W, H, 4, 0, 4, 5, &bad), "crop_rect: 右越界拒绝", "");
+        check(!latent_linear::crop_rect(src, W, H, 0, 3, 7, 3, &bad), "crop_rect: 下越界拒绝", "");
+        check(!latent_linear::crop_rect(src, W, H, 0, 0, 0, 5, &bad), "crop_rect: 零宽拒绝", "");
+        check(!latent_linear::crop_rect(src, W + 1, H, 0, 0, 2, 2, &bad),
+              "crop_rect: 缓冲比声明的小时拒绝", "");
+    }
+
     std::printf("\n== 结果：%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

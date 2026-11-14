@@ -13,19 +13,22 @@ import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { promptAction } from '@kit.ArkUI';
 import { logOverscan, logParams, logUndo } from '../services/engineLog';
-import { ensureResources } from '../services/resourceService';
+import { ensureResourcesAsync } from '../services/resourceService';
 import {
   closeSession,
   gradeRgba8,
   initEngine,
   measureSceneLatitude,
-  memoryReport,
+  memoryReportAsync,
   openSession,
   openSessionLinear,
+  cancelRender,
   regradeSession,
+  renderProgress,
   renderSession,
   setSessionParams,
-  solveSession
+  solveSession,
+  takeLiveFrame
 } from '../services/engineService';
 import { loadAllow24mp, loadMockRender } from '../services/debugService';
 import { ENGINE_OWNER_EDITOR, engineLock } from '../services/engineLock';
@@ -44,6 +47,7 @@ import {
   encodeJpeg,
   exportCube,
   exportDiTiff,
+  exportDngLinear,
   exportJpeg as exportJpegFile,
   ExportSource,
   ExportTier,
@@ -72,7 +76,19 @@ import { ProjectStore, Recipe } from '../services/projectStore';
 import { LogService } from '../services/logService';
 import { FrameStore } from '../model/frameStore';
 import { evenUp } from '../model/cropMath';
-import { InitReport, RenderParams, RenderReport, SolveReport } from '../model/types';
+import {
+  InitReport,
+  NeutralFilters,
+  OverscanGeometry,
+  RenderParams,
+  RenderReport,
+  SolveReport
+} from '../model/types';
+import { PictureRect, pictureRectFromGates } from '../model/splitMath';
+// v0.55.0 borderfix：单窗片门取景的判定与像素矩形（纯函数，Node 单测 gateFrame.test.mjs）；
+// 像素实现在 services/pairCompose#gatePreparedRect，与批量共用。
+import { GATE_CROP_MIGRATION, planGateFrame, staleGateCrop } from '../model/gateCrop';
+import { friendlyError } from '../model/errorText';
 import { solvedFrom, latitudeFailure, latitudeRefusal, solveFailure } from '../model/solveMath';
 import {
   CropRect,
@@ -93,6 +109,7 @@ import {
   panXOf,
   panYOf,
   parseGeometry,
+  recropFor,
   sameGeometry,
   sourceCropFor,
   tightnessOf
@@ -115,20 +132,7 @@ import {
   ensureCompatiblePaper,
   strengthLabel
 } from '../model/materials';
-import {
-  NEUTRAL_PRINT,
-  PrintKey,
-  PrintParams,
-  PrintToggleKey,
-  engineOf,
-  printDelta,
-  samePrint,
-  specOf,
-  withPrint,
-  withPrintFlag,
-  withPrintIlluminant,
-  getPrintUi
-} from '../model/printParams';
+import { NEUTRAL_PRINT, PrintKey, PrintParams, PrintToggleKey, engineOf, printDelta, samePrint, specOf, withPrint, withPrintFlag, withPrintIlluminant, getPrintUi, FILTER_SHIFT_SCALE, engineBaselinePrint, neutralResyncDelta } from '../model/printParams';
 import {
   CurveChannel,
   CurvesParams,
@@ -199,7 +203,7 @@ import {
   shootJson,
   withShoot
 } from '../model/shootParams';
-import {
+import { frameForEngine,
   FrameKey,
   FrameParams,
   NEUTRAL_FRAME,
@@ -214,10 +218,10 @@ import {
   withFrame
 } from '../model/frameParams';
 // 135 半格双帧：拼版几何与像素搬运（纯函数，Node 单测覆盖）。
-import { halfGateCrop, halfPairGeometry } from '../model/halfFrame';
+import { halfPairGeometry } from '../model/halfFrame';
 import { needsSessionRebuild, sharePrepBlockReason, shouldInvalidateShare } from '../model/exportPolicy';
 // 编辑器 / 批量共用的拼版入口（12 MP 预算 + 分块让出 UI 线程）。
-import { composePairPrepared } from '../services/pairCompose';
+import { composePairPrepared, gatePreparedRect } from '../services/pairCompose';
 // R11：渲染中断这一层的判断（epoch 超车 / 单飞合并 / 防抖阈值 / 重试上限）全在纯函数里，
 // 离线单测见 engine-ohos/tests/arkts/renderLifecycle.test.mjs。
 import {
@@ -231,14 +235,18 @@ import {
   isDeveloping,
   PENDING_REBUILD_FUSE_MS,
   RENDER_WATCHDOG_MS,
+  noticeAfterSuccess,
   RenderEndReason,
   RETRY_CAP,
   retryAllowed,
   shouldAnnounceFailure,
   shouldCoalesce,
-  watchdogExpired
+  watchdogExpired,
+  filmStockDelta
 } from '../model/renderLifecycle';
+import { LATITUDE_DEFAULT_CURVE_DELTA, defaultEditState, isLatitudeCurve, latitudeCurveOr } from '../model/editorDefaults';
 import { formatBytes, formatDimension, formatMs } from '../util/format';
+import { DRAFT_DEBOUNCE_MS, draftChanged } from '../model/draftPolicy';
 
 export type PhaseState = 'pending' | 'running' | 'done' | 'failed' | 'blocked';
 /** idle 没在跑；open 在开负片；render 在重建；reprint 在重印；full 完成；failed 报错；
@@ -359,6 +367,19 @@ export interface Snapshot {
    * ★ 进快照的理由同 `grade`：撤销是按快照整体回退，漏一项 → 撤印相时几何被一起吃掉。
    */
   geometry: GeometryParams;
+  /**
+   * 宽容度「解算键」四项的 JSON 片段（v0.55.0 重置修复）。
+   * ★ 原先不在快照里：撤销「宽容度测量」只把界面四项带回来，knee / norm 仍是测量后的值，
+   *   而 `syncParams()` 每次重建都会把 `this.latitudeCurve` 整份发给引擎 → 画面与撤销前不同。
+   *   老 history.json 没有这一项：`sanitizeHistory()` 补当前工程的曲线，不抛。
+   */
+  latitudeCurve: string;
+  /**
+   * 用户是否手调过 C/M/Y 中性滤镜（v0.55.0 重置修复）。
+   * false = 界面读数跟随引擎按「相纸 × 光源 × 胶片」查表的值；重置 / 撤销必须把它一起带回来，
+   * 否则「重置」后中性滤镜仍被当成手调值，换相纸时会把旧值补发回去。
+   */
+  neutralManual: boolean;
 }
 
 export interface HistoryEntry {
@@ -381,10 +402,19 @@ export interface BootSession {
 }
 
 const LIVE_EDGE = 1600;
+/**
+ * B5：冷渲染的「快帧」长边。开一张 24 MP 的图，1600 档首帧要 1.1 s 左右，
+ * 这段时间画布是空的。先用 800 长边出一帧（约四分之一像素量）让画面先有内容，
+ * 再照常渲 1600 档把它换掉。
+ * 引擎侧 `io.preview_long_edge` 一改就会丢掉 live 档的负片缓存（engine.cpp:1842），
+ * 所以第二帧是一次**完整重渲**，总耗时比原来多约四分之一 —— 换来的是首帧提前约 0.8 s。
+ */
+const QUICK_EDGE = 800;
 const HISTORY_DEPTH = 30;
 /** 配方落盘防抖：比渲染防抖长得多，一次重建只写一次 recipe.json（FR-23）。
  *  ★ 参数防抖（`DEBOUNCE_MS`）在 R11 挪到了 `model/renderLifecycle.ets` 并且抬到 180 ms，
  *    这样它能被 Node 单测盯住（拖动期间不渲染 / 松手才渲）。 */
+const HISTORY_PERSIST_MS = 600;
 const RECIPE_DEBOUNCE_MS = 500;
 /** 直方图分箱数（与桌面版一致）。 */
 const HISTO_BINS = 64;
@@ -623,6 +653,8 @@ export class EditorVM {
     const next = endStateFor(reason, this.pixmap !== null);
     this.renderState = next as RenderState;
     if (reason !== 'full') this.stopCreep();
+    // BUG-B：渲染成功 = 上一次失败已经过去，失败提示不能再挂在副标题上。
+    if (reason === 'full') this.clearFailNotice();
     LogService.append(this.logPath, 'render', `end ${reason} -> ${next}`);
     // v0.43.0：几何预览在显影期挂起，收尾时再补建——此时右侧已是新帧，左右同几何。
     this.flushGeoSource();
@@ -698,6 +730,14 @@ export class EditorVM {
     this.degraded = false;
     this.failStreak = 0;
     this.notice = '已退出安全模式，重新显影';
+    // v0.55.0 遗留项 6a：这句是「过程提示」，生命周期与失败提示相同——下一帧成功 /
+    // 换项目 / 离开编辑器时由 `clearFailNotice()` 收走。改前它只是普通 notice，没有任何
+    // 路径会清它：重试成功后状态行一直挂着「重新显影」，且压住「正在重建负片 · N%」之后的读数。
+    // 重试再失败时 `fail()` 会覆盖它（与失败提示同一槽位），不会出现两句叠加。
+    this.failNotice = this.notice;
+    // 去重窗口重来：重试若再失败是一次新的失败，必须播报（否则同 key 8 s 内会被吞，状态行停在「重新显影」）。
+    this.lastFailKey = '';
+    this.lastFailAt = 0;
     this.rebuildShoot();
   }
 
@@ -706,6 +746,13 @@ export class EditorVM {
 
   @Trace width: number = 0;
   @Trace height: number = 0;
+  /**
+   * v0.55.0 / N1：当前这一帧成片里「画面区」的位置（归一化到成片画布）。
+   * null = 边框关着 / 引擎没给 ⇒ 对比视图按整幅对齐（与 v0.54 完全一样）。
+   * 与 `pixmap` 同一刻更新（都在渲染回包那一步），所以不会出现「新帧配旧矩形」。
+   * 调色快路径（regrade）不动画布，沿用上一帧的值。
+   */
+  @Trace pictureRect: PictureRect | null = null;
   @Trace elapsedMs: number = 0;
   @Trace totalBytes: number = 0;
   @Trace logPath: string = '';
@@ -748,6 +795,8 @@ export class EditorVM {
   @Trace cNeutral: number = 0;
   @Trace mNeutral: number = 65;
   @Trace yNeutral: number = 55;
+  /** v0.54.0 审计 A6：用户手动调过中性滤镜（否则跟随引擎按相纸查表的值）。 */
+  private neutralManual: boolean = false;
   @Trace illuminant: string = 'TH-KG3';
   @Trace glareActive: boolean = true;
   /** 有未提交/未重印的参数：画布右上角显示待处理标记，但不动画布。 */
@@ -936,18 +985,46 @@ export class EditorVM {
   private resumeAfterHide: boolean = false;
   /** 失败文案去重（同一句在窗口内只播一次）。 */
   private lastFailKey: string = '';
+  /**
+   * `fail()` 写进 `notice` 的那一句（BUG-B），以及 `retryFromDegraded()` 的「已退出安全模式」
+   * 过程提示（v0.55.0 6a）。只有它们算「一次性提示」：下一次渲染成功 / 换项目 /
+   * 离开编辑器时清掉；别的来源写的 notice（换片说明、测量结果…）不归这里管，不会被误清。
+   */
+  private failNotice: string = '';
   private lastFailAt: number = 0;
   /** 内存回归量：每次出片比较引擎 `total_bytes`，基线是本次打开的第一帧。 */
   private memBaselineBytes: number = 0;
+  /**
+   * v0.54.1 / B5：基线记在哪个长边上。快帧只有 800 长边，池子按它分配；紧接着的 1600
+   * 正式帧合法地再涨一百多 MB。基线跟着长边上移，泄漏盯梢才不会把正常增长报成超预算；
+   * 反过来，晚到的小帧报告也不许把基线改小（那是同一次打开里的旧数据）。
+   */
+  private memBaseEdge: number = 0;
   @Trace memPeakBytes: number = 0;
   @Trace memGrowthBytes: number = 0;
   @Trace rebuildCount: number = 0;
   private creepTimer: number = -1;
   private creepCap: number = 0;
+  /**
+   * v0.54.0 / B1：渲染期的**真进度**轮询器。
+   * 与 creep 的分工：creep 只覆盖「引擎还没开始干活」的 open/convert 段（那段无法测量，
+   * 只能按时间爬）；一旦 `renderSession` 在飞，就切到这个 150 ms 的轮询，
+   * 读数来自 `spk_progress`，所以「前面慢后面一下跳满」消失。
+   */
+  private realProgressTimer: number = -1;
+  /** v0.54.0 / B1：上一帧的实测渲染时长（毫秒，进程内 EMA，跨项目共用）。 */
+  private static lastRenderMs: number = 0;
+  /** B5：本会话还没出过快帧。新会话打开时置 true，用过一次就置 false。 */
+  private quickFramePending: boolean = true;
+  /** 还没测过任何一帧时的分母：真机冷首帧 2.3 s + 13% 余量。 */
+  private static readonly DEFAULT_RENDER_MS: number = 2600;
   private commitTimer: number = -1;
   private shootTimer: number = -1;
   private localTimer: number = -1;
   private recipeTimer: number = -1;
+  /** v0.54.0 / #51：草稿 `draft.json` 防抖定时器与上一次写下的内容（相同就不重写）。 */
+  private draftTimer: number = -1;
+  private lastDraftJson: string = '';
   private recipeStore: ProjectStore | null = null;
   /** 当前项目的源图拍摄参数（recipe.json 的 `sourceExif`）；老项目为 null。 */
   private sourceExif: SourceExif | null = null;
@@ -978,10 +1055,21 @@ export class EditorVM {
   /** 本会话里 live 档是否已有负片——决定能不能走 spk_reprint。 */
   private liveReady: boolean = false;
   private committedPrint: PrintParams = NEUTRAL_PRINT;
-  private committedShoot: ShootParams = defaultShoot();
+  /**
+   * 引擎里已提交的前期参数。必须 `@Trace`：`pendingShoot` 是 `shoot` 与它的比较，页面状态行
+   * （S2Editor.slotStatusText）读到 `pendingShoot === true` 就提前 return，那一次求值的依赖只有
+   * `shoot`。重置 / 撤销先改 `shoot`（提示出现），重建完再回写这里——不追踪的话回写不触发重算，
+   * 「参数已改 · 松手后重建负片」会一直挂到切页签（真机 obs-2）。只在提交点整份换引用
+   * （3 处），不逐键写，不会带来额外重渲染。
+   */
+  @Trace private committedShoot: ShootParams = defaultShoot();
   /** 引擎里当前已提交的局部调整（关闭时 delta 判断用）。 */
   private committedLocalAdjust: LocalAdjustParams = NEUTRAL_LOCAL_ADJUST;
   private committedFrame: FrameParams = NEUTRAL_FRAME;
+  /** 上次看到的「胶片边框与日期背印」设置；null = 还没读过（首读只记录，不触发提交）。 */
+  private lastFrameSetting: boolean | null = null;
+  /** committedFrame 下发给引擎时用的开关值（frameDeltaOrEmpty 按它还原「引擎里实际是什么」）。 */
+  private committedFrameOn: boolean = true;
   private frameTimer: number = -1;
   /** 裁之前那份 prepared：关边框/撤销时原样还回去，不必重新解码。 */
   private uncroppedPrepared: PreparedImage | null = null;
@@ -989,7 +1077,26 @@ export class EditorVM {
   private cropFormat: string = '';
   /** 当前 prepared 是否已经拼成 135 半格双帧（37:24）。 */
   private cropPair: boolean = false;
+  /**
+   * v0.55.0 borderfix：单窗片门取景是否已经烘进 `prepared`（见 `prepareBorderFrame()`）。
+   * true 时发给引擎的裁切是满幅（`sessionGeometry()`），用户裁切留在 `geometry` 里不动。
+   */
+  private gateBaked: boolean = false;
+  /**
+   * v0.55.0 leftover / 项 3：本项目的「16bit 旧片门裁切」迁移标记（`Recipe.gateCropMigrated`）。
+   * undefined = 还没做过；有值 = 做过（清没清都算），不再识别。随 `currentRecipe()` 落盘。
+   */
+  private gateCropMigrated: number | undefined = undefined;
+  /** 烘进去的那块取景的指纹（`planGateFrame().key`）：相同就不换图、不重开会话。 */
+  private gateKey: string = '';
+  /** 烘进去的那块取景在未裁源图显示帧里的位置（裁切页在它之内继续裁）。 */
+  private gateDisplay: CropRect = { x: 0, y: 0, w: 1, h: 1 };
   private committedPaperId: string = DEFAULT_PAPER_ID;
+  /**
+   * 会话里引擎**实际**在用的 film_stock（引擎侧 id：无胶片模式下是 DEFAULT_FILM_ID）。
+   * 空串 = 没有会话。v0.54.0 / A2：快路径靠它判断要不要把 `film_stock` 带进 set_params。
+   */
+  private committedFilmId: string = '';
   private committedGrade: GradeParams = NEUTRAL_GRADE;
   private committedLgg: LggParams = neutralLgg();
   private committedCurves: CurvesParams = neutralCurves();
@@ -1001,8 +1108,18 @@ export class EditorVM {
   private pendingSnapshot: Snapshot | null = null;
   private undoStack: HistoryEntry[] = [];
   private redoStack: HistoryEntry[] = [];
-  /** v0.46.3：打开项目时的初始快照（顶栏「重置到初始状态」的落点）。 */
-  private initialSnapshot: Snapshot | null = null;
+  /**
+   * 引擎里当前已提交的宽容度曲线；空串 = 没有会话 / 还没同步过。
+   * `canSkipRebuild()` 用它判断「撤销 / 重置只改了曲线」时不能跳过重建。
+   */
+  private committedLatitudeCurve: string = '';
+  /**
+   * 下一次 `syncParams()` 强制带上 `print_stock`，让引擎 `digest()` 按表重算 C/M/Y 中性滤镜
+   * （engine.cpp：只有 stock_change 才重跑 digest）。只由「重置」置位，同步后清零。
+   */
+  private neutralRedigest: boolean = false;
+  /** `prepared` 每换一份就 +1：几何对比图的缓存键带上它（同尺寸的两份裁切图也必须重建）。 */
+  private preparedGen: number = 0;
 
   getPixelMap(): image.PixelMap | null {
     return this.pixmap;
@@ -1219,7 +1336,7 @@ export class EditorVM {
       mShift: this.mFilter,
       yShift: this.yFilter,
       preflash: this.preflash,
-      cameraFilter: '',
+      cameraFilter: shoot.camera_filter,
       filmFormat: `${shoot.film_format_mm.toFixed(0)} mm`,
       enlarger: this.illuminant,
       filterNeutral: `${this.cNeutral.toFixed(0)}/${this.mNeutral.toFixed(0)}/${this.yNeutral.toFixed(0)}`,
@@ -1266,6 +1383,8 @@ export class EditorVM {
       clearTimeout(this.recipeTimer);
       this.recipeTimer = -1;
     }
+    this.cancelDraftTimer();
+    this.lastDraftJson = '';
     this.projectId = id;
     this.recipeStore = store;
     // 新绑定的项目先清空，避免上一个项目的 EXIF 串到这一张。
@@ -1310,6 +1429,11 @@ export class EditorVM {
     this.scanWhite = recipe.print.scanner_white_correction ?? false;
     this.scanBlack = recipe.print.scanner_black_correction ?? false;
     // v0.48.0 / Sprint C1-f：老 recipe.json 没有这五支，缺省回引擎默认值。
+    this.neutralManual = recipe.neutralManual === true;
+    // A9：读回测过的宽容度曲线；没有就回到默认曲线（也防止上一个工程的曲线带过来）。
+    this.latitudeCurve = isLatitudeCurve(recipe.latitudeCurve) ? (recipe.latitudeCurve as string)
+      : LATITUDE_DEFAULT_CURVE_DELTA;
+    this.latitudeCurvePending = '';
     this.cNeutral = recipe.print.c_filter_neutral ?? 0;
     this.mNeutral = recipe.print.m_filter_neutral ?? 65;
     this.yNeutral = recipe.print.y_filter_neutral ?? 55;
@@ -1334,7 +1458,9 @@ export class EditorVM {
     this.committedHsl = this.hsl;
     // 老 recipe.json 没有 geometry（v0.37.0 之前）：parseGeometry 补中性，不报错，也不进 set_params。
     this.geometry = parseGeometry(recipe.geometry);
-    this.committedGeometry = this.geometry;
+    this.committedGeometry = this.sessionGeometry();
+    // 迁移标记属于项目：套配方时 applyPlan 从 current 带过来，这里照读。
+    this.gateCropMigrated = recipe.gateCropMigrated;
     // 源图 EXIF（v0.49.0）：旧项目没有这两个键 → 保持 null/空串，导出时再回落实时读取。
     // 套用外部预设时 recipe 可能不带 sourceExif，不能把当前项目的源图信息冲掉。
     if (recipe.sourceExif !== undefined) this.sourceExif = recipe.sourceExif;
@@ -1344,8 +1470,6 @@ export class EditorVM {
       this.redoStack = [];
       this.pendingSnapshot = null;
       this.syncHistory();
-      // v0.46.3：重置落点 = 配方刚恢复、尚未做任何用户修改的那一刻。
-      this.initialSnapshot = this.cloneSnapshot(this.stateSnapshot());
     }
     LogService.append(this.logPath, 'recipe',
       `restored film=${this.selectedFilmId} paper=${this.selectedPaperId} ` +
@@ -1373,6 +1497,11 @@ export class EditorVM {
     this.syncHistory();
     this.persistHistory();
     this.applyRecipe(recipe, true);
+    // 审计 I：配方可能改了边框 / 画幅 / 双帧 / 几何，`prepared` 要先换成与之相符的那份
+    // （片门裁切、37:24 拼版或还原未裁图），与 `applySnapshot()` 同一个顺序：先换图、后重建。
+    // 漏了这一步 → 套「带 6×6 边框」的配方时引擎拿 3:2 的图去量 1:1 片门，报画幅比例不匹配。
+    this.markPendingRebuild();
+    await this.prepareBorderFrame();
     await this.rebuildShoot();
   }
 
@@ -1388,6 +1517,7 @@ export class EditorVM {
 
   /** 立刻写 `recipe.json`（离开编辑器时用，不等防抖）。 */
   persistRecipeNow(): void {
+    this.flushHistory();
     if (this.recipeTimer >= 0) {
       clearTimeout(this.recipeTimer);
       this.recipeTimer = -1;
@@ -1396,10 +1526,61 @@ export class EditorVM {
     const id = this.projectId;
     if (store === null || id.length === 0) return;
     const recipe = this.currentRecipe();
+    // #51：配方落盘后 store 会删 draft.json；本地缓存跟着清，下次改动重新写草稿。
+    this.cancelDraftTimer();
+    this.lastDraftJson = '';
     store.saveRecipe(id, recipe).catch((error: Error) => {
       LogService.append(this.logPath, 'project',
         `save FAILED id=${id} error=${this.messageOf(error)}`);
     });
+  }
+
+  /**
+   * v0.54.0 / #51：所有「界面值变了、引擎还没提交」的入口都走这里（原 23 处 `this.dirty = true`）。
+   * 除了置脏，还排一次草稿写盘：拖到一半被杀进程，重进能回到拖动中的值。
+   */
+  private markDirty(): void {
+    this.dirty = true;
+    this.scheduleDraftSave();
+  }
+
+  private scheduleDraftSave(): void {
+    if (this.projectId.length === 0 || this.recipeStore === null) return;
+    if (this.draftTimer >= 0) return;   // 已排期：拖动中不反复重置，保证 4 s 内至少落一次
+    this.draftTimer = setTimeout(() => {
+      this.draftTimer = -1;
+      this.persistDraftNow();
+    }, DRAFT_DEBOUNCE_MS);
+  }
+
+  /** 立刻写草稿（页面隐藏 / 离开前调用）。内容与上次相同就跳过。 */
+  persistDraftNow(): void {
+    this.cancelDraftTimer();
+    const store = this.recipeStore;
+    const id = this.projectId;
+    if (store === null || id.length === 0) return;
+    const recipe = this.currentRecipe();
+    // updatedAt 每次都变，比较内容时剔掉。
+    const probe = JSON.stringify(recipe).replace(/"updatedAt":\d+/, '"updatedAt":0');
+    if (!draftChanged(this.lastDraftJson, probe)) return;
+    this.lastDraftJson = probe;
+    store.saveDraft(id, recipe, Date.now());
+    LogService.append(this.logPath, 'draft', `save id=${id} film=${recipe.filmId}`);
+  }
+
+  /** 放弃草稿：用户选「不恢复」或已正常落盘时调用。 */
+  discardDraft(): void {
+    this.cancelDraftTimer();
+    this.lastDraftJson = '';
+    const store = this.recipeStore;
+    if (store !== null && this.projectId.length > 0) store.clearDraft(this.projectId);
+  }
+
+  private cancelDraftTimer(): void {
+    if (this.draftTimer >= 0) {
+      clearTimeout(this.draftTimer);
+      this.draftTimer = -1;
+    }
   }
 
   /**
@@ -1427,18 +1608,53 @@ export class EditorVM {
       // 几何也落盘：中性时仍写（八条引擎默认值），读回时 parseGeometry 幂等。
       // G1：落盘前再夹一次，退化裁切（w*h < MIN_CROP²）绝不进 recipe.json。
       geometry: clampGeometry(this.geometry),
+      neutralManual: this.neutralManual,
+      latitudeCurve: this.latitudeCurve !== LATITUDE_DEFAULT_CURVE_DELTA ? this.latitudeCurve : undefined,
       sourceWidth: this.imageWidth,
       sourceHeight: this.imageHeight,
       // 源图 EXIF / uri：编辑参数触发的防抖保存不能把它们冲掉（v0.49.0）。
       sourceExif: this.sourceExif !== null ? this.sourceExif : undefined,
       sourceUri: this.sourceUri.length > 0 ? this.sourceUri : undefined,
+      gateCropMigrated: this.gateCropMigrated,
       createdAt: 0,
       updatedAt: Date.now()
     };
   }
 
+  /**
+   * v0.55.0 leftover / 项 3：老版本（v0.49.1–borderfix 前）在 16bit + 边框时把居中片门裁切写进了
+   * 用户几何并存盘。打开项目时识别一次（`model/gateCrop.ets#staleGateCrop`，宁可漏清不可错清），
+   * 命中就把裁切还原成满幅；无论清没清都记下迁移标记并落盘，之后不再识别、不再改。
+   * 必须在 `prepareBorderFrame()` 之前、用**未裁**的 `prepared` 尺寸调用（旧算法就是拿它算的）。
+   * 8bit 源直接跳过：旧代码只在 16bit 分支写过几何，8bit 不标记、不写盘。
+   */
+  private migrateStaleGateCrop(prepared: PreparedImage): void {
+    if (this.mock || this.projectId.length === 0) return;
+    if (this.gateCropMigrated !== undefined) return;
+    const native = prepared.nativeToken.length > 0;
+    if (prepared.bits !== 16 || !native) return;
+    const before = this.geometry.crop;
+    const verdict = staleGateCrop(prepared.bits, native, prepared.width, prepared.height, this.geometry);
+    const cropText = `${before.x.toFixed(6)},${before.y.toFixed(6)},${before.w.toFixed(6)},${before.h.toFixed(6)}`;
+    this.gateCropMigrated = GATE_CROP_MIGRATION;
+    if (verdict.clear) {
+      this.geometry = withGeometry(this.geometry, { crop: { x: 0, y: 0, w: 1, h: 1 } });
+      this.committedGeometry = this.sessionGeometry();
+      LogService.append(this.logPath, 'migrate',
+        `stale gate crop cleared id=${this.projectId} format=${verdict.format} crop=${cropText} ` +
+        `src=${prepared.width}x${prepared.height} bits=${prepared.bits}`);
+    } else {
+      LogService.append(this.logPath, 'migrate',
+        `stale gate crop kept id=${this.projectId} reason=${verdict.reason} crop=${cropText} ` +
+        `src=${prepared.width}x${prepared.height}`);
+    }
+    // 标记必须落盘，否则下次打开会再判一次（之后新写出的同值裁切就有被误清的风险）。
+    this.scheduleRecipeSave();
+  }
+
   /** 离开编辑器：先把配方落下，再销毁会话（裁决 A-2：内存归还）。 */
   async closeSession(): Promise<void> {
+    this.flushHistory();
     this.persistRecipeNow();
     // 在飞的 native 渲染先收尾：render 与 close 共用 `g_mu`，早发只是让 UI 干等（v0.34.1 M3）。
     await this.waitRenderSettled();
@@ -1449,6 +1665,7 @@ export class EditorVM {
     this.rebuildPending = false;
     this.resumeAfterHide = false;
     this.renderState = 'idle';
+    this.clearFailNotice();
     this.stopWatchdog();
     // P0-1：离场也把排队期锁收回（VM 是单例，否则下次进编辑器可能一开始就是「显影中」）。
     this.clearPendingRebuild();
@@ -1494,6 +1711,7 @@ export class EditorVM {
     }
     // 直方图分块任务与 creep 的 interval 也必须停：否则离场后每 tick 都在跑同一个 session 的活。
     this.stopCreep();
+    this.stopRealProgress();
     if (this.histoTimer >= 0) { clearTimeout(this.histoTimer); this.histoTimer = -1; }
     this.histoJob++;
     await this.closeCurrent();
@@ -1560,11 +1778,17 @@ export class EditorVM {
     this.uncroppedPrepared = null;
     this.cropFormat = '';
     this.cropPair = false;
+    this.clearGateFrame();
+    // 项 3：迁移标记是上一个项目的，不能带到这一个（applyRecipe 会读回本项目的值）。
+    this.gateCropMigrated = undefined;
     // 配方写盘绑定也必须先断开：B 的字段不能写进 A 的 recipe.json。
     if (this.recipeTimer >= 0) {
       clearTimeout(this.recipeTimer);
       this.recipeTimer = -1;
     }
+    // #51：草稿同理，A 的草稿定时器不能在 B 上触发。
+    this.cancelDraftTimer();
+    this.lastDraftJson = '';
     this.projectId = id;
     this.sourceThumbPath = '';
     this.recipeStore = null;
@@ -1572,6 +1796,7 @@ export class EditorVM {
     this.sourceUri = '';
     this.width = 0;
     this.height = 0;
+    this.pictureRect = null;
     this.elapsedMs = 0;
     this.totalBytes = 0;
     this.frameReady = false;
@@ -1589,11 +1814,14 @@ export class EditorVM {
     this.sessionSignature = '';
     this.sessionPrepared = null;
     this.memBaselineBytes = 0;
+    this.memBaseEdge = 0;
     this.memPeakBytes = 0;
     this.memGrowthBytes = 0;
     this.rebuildCount = 0;
     this.lastFailKey = '';
     this.lastFailAt = 0;
+    // BUG-B：VM 是单例，上一个项目的失败提示不能带进这个项目。
+    this.clearFailNotice();
     this.frameState = 'running';
     this.frameDetail = '读取照片';
     this.histoR.fill(0);
@@ -1639,7 +1867,10 @@ export class EditorVM {
     this.resourceState = 'running';
     this.resourceDetail = '拷贝中';
     try {
-      const resources = ensureResources(context);
+      // AGENTS §6.1：首次解包要写 135 个文件 ≈18 MB，同步版会卡住 UI 线程；改走异步单飞版。
+      const resources = await ensureResourcesAsync(context);
+      // 等待期间用户可能已经切到别的项目 / 退回首页：这次打开不再算数，不能再往下写状态。
+      if (this.dropStale(bootJob)) return;
       resourcesReady = true;
       this.resourceState = 'done';
       this.resourceDetail = `${resources.fileCount} files · ${resources.elapsedMs} ms` +
@@ -1649,6 +1880,7 @@ export class EditorVM {
       hilog.info(0xD005, 'LatentM1', 'resources ready files=%{public}d copied=%{public}s ms=%{public}d',
         resources.fileCount, resources.copied ? 'true' : 'false', resources.elapsedMs);
     } catch (error) {
+      if (this.dropStale(bootJob)) return;
       this.fail('resource', this.messageOf(error), logPath);
       this.resourceState = 'failed';
       this.resourceDetail = this.error;
@@ -1708,13 +1940,14 @@ export class EditorVM {
     this.frameSupported = frameSupportedBy(init.capabilities);
     AppStorage.setOrCreate<boolean>('frameSupported', this.frameSupported);
     if (!this.frameSupported) {
-      LogService.append(logPath, 'frame', 'frame: engine lacks overscan/date_imprint, ui hidden');
+      LogService.append(logPath, 'frame', 'engine lacks overscan/date_imprint, ui hidden');
     }
 
     try {
       if (session !== null) this.applyRecipe(session.recipe);
       const prepared = session !== null ? session.prepared : prepareSample(context);
       this.prepared = prepared;
+      this.preparedGen++;
       if (session !== null) this.imageLabel = '我的照片';
       this.setOriginal(prepared);
       this.imageWidth = prepared.width;
@@ -1727,6 +1960,8 @@ export class EditorVM {
       LogService.append(logPath, 'image',
         `${session !== null ? 'project' : 'sample'} ${prepared.width}x${prepared.height} ` +
         `bits=${prepared.bits} ${prepared.nativeToken.length > 0 ? 'native-f32' : 'RGBA8888'}`);
+      // v0.55.0 leftover / 项 3：先清老版本残留的 16bit 片门裁切，再按边框准备底图。
+      if (session !== null) this.migrateStaleGateCrop(prepared);
       // 16bit 负片：把 native 缓冲里前几个像素的码值读回来，日志自证没有 /255 截断。
       if (prepared.nativeToken.length > 0) {
         const trace = await inspectTiffBuffer(prepared);
@@ -1740,9 +1975,6 @@ export class EditorVM {
       this.frameReady = true;
       this.frameDetail = `${formatDimension(this.width, this.height)} · ` +
         `${formatMs(this.elapsedMs)} · ${formatBytes(this.totalBytes)}`;
-      if (this.initialSnapshot === null) {
-        this.initialSnapshot = this.cloneSnapshot(this.stateSnapshot());
-      }
       this.restoreHistory();
     } catch (error) {
       if (this.dropStale(bootJob)) return;
@@ -1774,9 +2006,6 @@ export class EditorVM {
     if (this.pixmap !== null) {
       this.frameState = 'done';
       this.frameDetail = `${formatDimension(this.width, this.height)} · mock`;
-    }
-    if (this.initialSnapshot === null) {
-      this.initialSnapshot = this.cloneSnapshot(this.stateSnapshot());
     }
     this.restoreHistory();
   }
@@ -1810,6 +2039,24 @@ export class EditorVM {
     return true;
   }
 
+  /**
+   * v0.54.0 审计 H1：从设置页回来时，「胶片边框与日期背印」开关变了就补一次边框提交。
+   * 走已有的 commitFrame 增量路径（frameDeltaOrEmpty 已经按开关过滤），不必整条重开会话。
+   */
+  syncFrameSetting(): boolean {
+    const on = AppStorage.get<boolean>('experimentalUi') ?? true;
+    if (on === this.lastFrameSetting) return false;
+    const first = this.lastFrameSetting === null;
+    this.lastFrameSetting = on;
+    if (first || !this.sessionOpen || this.mock) return false;
+    LogService.append(this.logPath, 'frame', `setting experimentalUi=${on ? 1 : 0} -> recommit`);
+    // frameDeltaOrEmpty 按 committedFrameOn（旧开关）还原引擎现状、按新开关算目标，差异自然出来。
+    // 不走 commitFrame：runFrameCommit 先比快照，快照没变（只是设置变了）会早退。
+    this.markPendingRebuild();
+    this.pushShootCommit().catch(() => {});
+    return true;
+  }
+
   /** 当前会话实际用的输入色域（重建后由 `openNegative` 改写成新档）。 */
   get sessionColorSpace(): string {
     return this.sessionSpace;
@@ -1823,8 +2070,10 @@ export class EditorVM {
     this.renderError = message;
     this.frameState = 'failed';
     this.frameDetail = message;
-    this.notice = `换照片失败 · ${message}`;
     this.fail('image', message, this.logPath);
+    // 这条路有自己的说法；仍记成失败提示，下次成功 / 换项目时一并清掉。
+    this.failNotice = `换照片失败 · ${message}`;
+    this.notice = this.failNotice;
   }
 
   /**
@@ -1855,10 +2104,12 @@ export class EditorVM {
       await disposePrepared(this.prepared);
     }
     this.prepared = prepared;
+    this.preparedGen++;
     // 换图 = 新的裁切基线，旧的不裁图立刻失效。
     this.uncroppedPrepared = null;
     this.cropFormat = '';
     this.cropPair = false;
+    this.clearGateFrame();
     this.imageLabel = '我的照片';
     this.imageWidth = prepared.width;
     this.imageHeight = prepared.height;
@@ -1946,7 +2197,9 @@ export class EditorVM {
       lgg: before.lgg,
       curves: before.curves,
       hsl: before.hsl,
-      geometry: before.geometry
+      geometry: before.geometry,
+      latitudeCurve: before.latitudeCurve,
+      neutralManual: before.neutralManual
     };
     this.pushHistory({ snapshot: before, layer: 'shoot', label: '胶片' });
     await this.applySnapshot(next, 'shoot');
@@ -1984,7 +2237,9 @@ export class EditorVM {
       lgg: before.lgg,
       curves: before.curves,
       hsl: before.hsl,
-      geometry: before.geometry
+      geometry: before.geometry,
+      latitudeCurve: before.latitudeCurve,
+      neutralManual: before.neutralManual
     };
     this.pushHistory({ snapshot: before, layer: 'print', label: '相纸' });
     await this.applySnapshot(next, 'print');
@@ -2013,7 +2268,10 @@ export class EditorVM {
     this.cNeutral = next.c_filter_neutral;
     this.mNeutral = next.m_filter_neutral;
     this.yNeutral = next.y_filter_neutral;
-    this.dirty = true;
+    if (key === 'c_filter_neutral' || key === 'm_filter_neutral' || key === 'y_filter_neutral') {
+      this.neutralManual = true;
+    }
+    this.markDirty();
   }
 
   /**
@@ -2027,7 +2285,7 @@ export class EditorVM {
     this.scanWhite = next.scanner_white_correction;
     this.scanBlack = next.scanner_black_correction;
     this.glareActive = next.glare_active;
-    this.dirty = true;
+    this.markDirty();
   }
 
   /** 放大机光源（字符串枚举）：与滑杆同一条重印路径。 */
@@ -2035,14 +2293,14 @@ export class EditorVM {
     if (this.pendingSnapshot === null) this.pendingSnapshot = this.stateSnapshot();
     const next = withPrintIlluminant(this.printParams(), value);
     this.illuminant = next.enlarger_illuminant;
-    this.dirty = true;
+    this.markDirty();
   }
 
   /** 局部对比总开关：与四条印相参数同层，走同一条重印路径。 */
   setContrastMaskActive(active: boolean): void {
     if (this.pendingSnapshot === null) this.pendingSnapshot = this.stateSnapshot();
     this.cmActive = active;
-    this.dirty = true;
+    this.markDirty();
   }
 
   /** 滑杆松手 / ± 热区点击 / 双击归零都会走到这里。 */
@@ -2077,7 +2335,7 @@ export class EditorVM {
     // MA-1：印相层已变，之前分享出去的那份 JPEG 不再代表画布。
     this.invalidateShare('print');
     const job = ++this.jobSeq;
-    this.dirty = true;
+    this.markDirty();
     try {
       if (!this.sessionOpen) {
         // 导出后按 A-2 销毁了会话：先整条重建（重建会带上当前印相参数），别再报「会话未建立」。
@@ -2101,9 +2359,14 @@ export class EditorVM {
         if (reply.invalidated === 'shoot') this.liveReady = false;
         LogService.append(this.logPath, 'set_params',
           `${delta} invalidated=${reply.invalidated ?? '?'} ms=${(reply.ms ?? 0).toFixed(1)}`);
+        // A6：换相纸 / 光源会让引擎按表重算中性滤镜，手调值要补发。
+        if (delta.includes('"print_stock"') || delta.includes('"enlarger_illuminant"')) {
+          await this.reconcileNeutral(job, reply.neutral);
+          if (this.dropStale(job)) return false;
+        }
       }
       if (this.dropStale(job)) return false;
-      this.committedPrint = next;
+      this.committedPrint = this.printParams();
       this.committedPaperId = paperId;
       const rendered = await this.renderLive(true, job);
       // 先停 creep 再判超车：否则被顶掉时留下一个每 140 ms 空转的 interval。
@@ -2161,8 +2424,11 @@ export class EditorVM {
    *   mock 没有负片（`imageWidth` 还是 0），它恒以 900×600 画布起步，所以单独取。
    */
   geometryDisplayDims(): FrameDims {
-    const sw = this.mock ? MOCK_WIDTH : this.sourceWidth;
-    const sh = this.mock ? MOCK_HEIGHT : this.sourceHeight;
+    // v0.55.0 borderfix：片门取景烘进 `prepared` 后，`sourceWidth/Height` 是烘过的那张；
+    // 用户裁切是相对**未裁源图**的，基准必须取未裁那份。没烘时与原来逐字相同。
+    const base = this.gateBaked ? this.uncroppedPrepared : null;
+    const sw = this.mock ? MOCK_WIDTH : (base !== null ? base.width : this.sourceWidth);
+    const sh = this.mock ? MOCK_HEIGHT : (base !== null ? base.height : this.sourceHeight);
     return displayDims(sw, sh, this.geometry.quarterTurns);
   }
 
@@ -2203,7 +2469,7 @@ export class EditorVM {
     if (sameGeometry(clamped, this.geometry)) return;
     if (this.pendingSnapshot === null) this.pendingSnapshot = this.stateSnapshot();
     this.geometry = clamped;
-    this.dirty = true;
+    this.markDirty();
   }
 
   /**
@@ -2229,12 +2495,19 @@ export class EditorVM {
   }
 
   setMirrorH(on: boolean): void {
-    this.setGeometryDraft(withGeometry(this.geometry, { flipH: on }));
+    // 审计 H：裁切框按新的镜像重新投影，裁的仍是源图上同一块（见 `recropFor`）。
+    this.setGeometryDraft(withGeometry(this.geometry, {
+      flipH: on,
+      crop: recropFor(this.geometry, this.geometry.quarterTurns, on, this.geometry.flipV)
+    }));
     this.commitCompose();
   }
 
   setMirrorV(on: boolean): void {
-    this.setGeometryDraft(withGeometry(this.geometry, { flipV: on }));
+    this.setGeometryDraft(withGeometry(this.geometry, {
+      flipV: on,
+      crop: recropFor(this.geometry, this.geometry.quarterTurns, this.geometry.flipH, on)
+    }));
     this.commitCompose();
   }
 
@@ -2306,7 +2579,20 @@ export class EditorVM {
       this.invalidateGeoSource();
       return;
     }
-    // §5.3：几何非恒等时不换图（`prepareBorderFrame()` 已按这条短路），只发 delta。
+    // v0.55.0 borderfix：边框开着且源图不是片门形状时，用户裁切变了 = 片门取景变了，
+    // 要先换一份 `prepared`（见 `prepareBorderFrame()`）；换过图就整条重建，与 `runFrameCommit()` 同路。
+    // 没换图（边框关 / 源图本身合片门 / 只改了翻转）时照旧只发 delta。
+    const reframed = await this.prepareBorderFrame();
+    if (reframed) {
+      this.invalidateShare('geometry-reframe');
+      await this.rebuildShoot();
+      if (this.renderState === 'full') {
+        this.pushHistory({ snapshot: before, layer: 'geometry', label: '几何' });
+      }
+      this.scheduleRecipeSave();
+      this.invalidateGeoSource();
+      return;
+    }
     const ok = await this.pushShootCommit();
     if (ok) this.pushHistory({ snapshot: before, layer: 'geometry', label: '几何' });
     this.invalidateGeoSource();
@@ -2341,7 +2627,7 @@ export class EditorVM {
     if (sameLgg(next, this.lgg)) return;
     if (this.gradePending === null) this.gradePending = this.stateSnapshot();
     this.lgg = next;
-    this.dirty = true;
+    this.markDirty();
   }
 
   /** 「重置本组」：这一组的 R/G/B 一起回中性，点一下就提交（一次点击 = 一步撤销）。 */
@@ -2350,7 +2636,7 @@ export class EditorVM {
     if (sameLgg(next, this.lgg)) return;
     if (this.gradePending === null) this.gradePending = this.stateSnapshot();
     this.lgg = next;
-    this.dirty = true;
+    this.markDirty();
     this.commitGrade();
   }
 
@@ -2369,7 +2655,7 @@ export class EditorVM {
     if (sameCurves(next, this.curves)) return;
     if (this.gradePending === null) this.gradePending = this.stateSnapshot();
     this.curves = next;
-    this.dirty = true;
+    this.markDirty();
   }
 
   /** 「重置本通道」/「重置曲线」：点一下就提交（一次点击 = 一步撤销）。 */
@@ -2378,7 +2664,7 @@ export class EditorVM {
     if (sameCurves(next, this.curves)) return;
     if (this.gradePending === null) this.gradePending = this.stateSnapshot();
     this.curves = next;
-    this.dirty = true;
+    this.markDirty();
     this.commitGrade();
   }
 
@@ -2393,7 +2679,7 @@ export class EditorVM {
     if (sameHsl(next, this.hsl)) return;
     if (this.gradePending === null) this.gradePending = this.stateSnapshot();
     this.hsl = next;
-    this.dirty = true;
+    this.markDirty();
   }
 
   /** 「重置本带」：这一带的色相/饱和/明度一起回中性，点一下就提交。 */
@@ -2402,7 +2688,7 @@ export class EditorVM {
     if (sameHsl(next, this.hsl)) return;
     if (this.gradePending === null) this.gradePending = this.stateSnapshot();
     this.hsl = next;
-    this.dirty = true;
+    this.markDirty();
     this.commitGrade();
   }
 
@@ -2421,7 +2707,7 @@ export class EditorVM {
     if (sameGrade(next, this.grade)) return;
     if (this.gradePending === null) this.gradePending = this.stateSnapshot();
     this.grade = next;
-    this.dirty = true;
+    this.markDirty();
   }
 
   /** 松手 / ± / 双击归零 → 80 ms 防抖后提交。拖动期间一次都不重建。 */
@@ -2501,13 +2787,19 @@ export class EditorVM {
       return this.renderState !== 'failed';
     }
     try {
-      const report = await regradeSession(this.token, 'live', grade, this.logPath, lgg, curves, hsl);
+      // v0.54.1 / B3：调色快路径同样走内存帧（滑杆每松手一次就一帧，比 render 更值得去盘）。
+      const report = await regradeSession(this.token, 'live', grade, this.logPath, lgg, curves,
+        hsl, true);
       if (this.dropStale(job)) return false;
       if (!report.ok) {
         if (report.stage === 'cache') {
-          // 没有 16bit 缓存（上次渲的是导出档）：降级成一次普通重印，画面照样对。
+          // 没有 16bit 缓存：native 只给 live 档留缓存，**任何非 live 档渲染**（导出 / 分享走
+          // tier=preview|full）都会把它清掉（napi_init.cpp `keep_grade16` 分支）；帧超过
+          // kGradeCacheMaxBytes 也不留。这是预期行为——降级成一次 live 重印，画面照样对，
+          // 重印会顺手把缓存补回来，下一次调色就重新命中。v0.55.0 6b：措辞写清楚，别读成故障。
           LogService.append(this.logPath, 'regrade',
-            `${reason}: no 16-bit cache, falling back to one reprint`);
+            `${reason}: live 16-bit cache empty (expected after an export/share render or ` +
+            `an over-cap frame), doing one live reprint to refill it`);
           const fallback = await this.renderLive(true, job);
           this.dirty = !fallback;
           return fallback;
@@ -2518,7 +2810,8 @@ export class EditorVM {
       const height = report.height ?? 0;
       if (width <= 0 || height <= 0) throw new Error('regrade 未返回尺寸');
       const rgbaPath = report.rgba_path ?? `${this.logPath}.rgba`;
-      const buffer = this.readRgba(rgbaPath);
+      const memoryFrame = takeLiveFrame(this.token);
+      const buffer = memoryFrame !== null ? memoryFrame : this.readRgba(rgbaPath);
       this.publishFrame(buffer, width, height, report.elapsed_ms ?? 0, 0,
         report.total_bytes ?? 0, rgbaPath);
       this.dirty = false;
@@ -2589,7 +2882,7 @@ export class EditorVM {
       this.mFilter = solved.m_filter_shift;
       this.yFilter = solved.y_filter_shift;
       this.preflash = solved.preflash_exposure;
-      this.dirty = true;
+      this.markDirty();
       this.commitPrint();
     } catch (error) {
       this.notice = `解得失败 · ${this.messageOf(error)}`;
@@ -2650,7 +2943,7 @@ export class EditorVM {
         'scene_latitude_highlight_room', hi === undefined ? 0 : hi),
         'scene_latitude_shadow_room', sh === undefined ? 0 : sh),
         'scene_latitude_rolloff', ro === undefined ? this.shoot.scene_latitude_rolloff : ro);
-      this.dirty = true;
+      this.markDirty();
       const ok = await this.pushShootCommit();
       if (this.dropStale(job)) return;
       if (!ok) {
@@ -2697,7 +2990,7 @@ export class EditorVM {
       this.latitudeCurvePending = this.latitudePrevCurve;
       this.latitudePrevShoot = null;
       this.latitudeMeasured = false;
-      this.dirty = true;
+      this.markDirty();
       const ok = await this.pushShootCommit();
       if (this.dropStale(job)) return;
       if (ok) this.pushHistory({ snapshot: before, layer: 'shoot', label: '撤销测量' });
@@ -2746,7 +3039,7 @@ export class EditorVM {
       this.latitudePrevShoot = null;
     }
     this.shoot = withShoot(this.shoot, key, value);
-    this.dirty = true;
+    this.markDirty();
   }
 
   /** 开关/滑杆都走这里：80 ms 内连续改的多个 SHOOT 字段合并成一次 delta。 */
@@ -2781,6 +3074,8 @@ export class EditorVM {
     if (key === 'angle') return this.localAdjust.angle;
     if (key === 'length') return this.localAdjust.length;
     if (key === 'feather') return this.localAdjust.feather;
+    if (key === 'temp') return this.localAdjust.temp;
+    if (key === 'sat') return this.localAdjust.sat;
     return this.localAdjust.ev;
   }
 
@@ -2791,26 +3086,28 @@ export class EditorVM {
     if (key === 'angle') return NEUTRAL_LOCAL_ADJUST.angle;
     if (key === 'length') return NEUTRAL_LOCAL_ADJUST.length;
     if (key === 'feather') return NEUTRAL_LOCAL_ADJUST.feather;
+    if (key === 'temp') return NEUTRAL_LOCAL_ADJUST.temp;
+    if (key === 'sat') return NEUTRAL_LOCAL_ADJUST.sat;
     return NEUTRAL_LOCAL_ADJUST.ev;
   }
 
   setLocalActive(on: boolean): void {
     if (this.pendingSnapshot === null) this.pendingSnapshot = this.stateSnapshot();
     this.localAdjust = withLocalAdjust(this.localAdjust, 'active', on);
-    this.dirty = true;
+    this.markDirty();
   }
 
   setLocalShape(shape: number): void {
     if (this.pendingSnapshot === null) this.pendingSnapshot = this.stateSnapshot();
     this.localAdjust = withLocalAdjust(this.localAdjust, 'shape', shape);
-    this.dirty = true;
+    this.markDirty();
   }
 
   /** 拖动中只改字段；松手 `commitLocal()` 防抖一次 set_params + 重建。 */
   setLocalDraft(key: LocalAdjustSliderKey, value: number): void {
     if (this.pendingSnapshot === null) this.pendingSnapshot = this.stateSnapshot();
     this.localAdjust = withLocalAdjust(this.localAdjust, key, value);
-    this.dirty = true;
+    this.markDirty();
   }
 
   commitLocal(): void {
@@ -2890,7 +3187,7 @@ export class EditorVM {
       // 双帧状态下换画幅：withFrame 已清 pair，同样不能把 37:24 的裁切留给新片门。
       this.resetCropToGate(this.frame.overscan_format);
     }
-    this.dirty = true;
+    this.markDirty();
   }
 
   /** 把裁切框按指定画幅的单片门比例居中复位（保留旋转 / 镜像 / 锁门开关）。 */
@@ -2931,7 +3228,7 @@ export class EditorVM {
     // 先记回退点，否则"按胶片默认"会把重置后的状态当成 before，delta 为空什么也不发。
     if (this.pendingSnapshot === null) this.pendingSnapshot = this.stateSnapshot();
     this.shoot = shootDefaultsFor(this.film);
-    this.dirty = true;
+    this.markDirty();
   }
 
   private async runShootCommit(): Promise<void> {
@@ -2988,9 +3285,13 @@ export class EditorVM {
     // 前期 8 键 + 边框 15 键 + 几何 8 键共用同一次 setParams：引擎只认一次 invalidated。
     // 中性几何的 delta 是 '{}'，merge 后等于没发（A4：中性一个几何键都不进 set_params）。
     const delta = mergeDelta(mergeDelta(mergeDelta(mergeDelta(shootDelta(next, this.committedShoot),
-      this.frameDeltaOrEmpty()), geometryDelta(this.geometry, this.committedGeometry)),
+      this.frameDeltaOrEmpty()), geometryDelta(this.sessionGeometry(), this.committedGeometry)),
       localDelta(this.localAdjust, this.committedLocalAdjust)), curve);
+    // 这份 delta 是按哪个「边框开关」算的：成功后连同 committedFrame 一起回写。
+    const frameOn = this.frameSettingOn();
     if (delta === '{}') {
+      // 空 delta = 引擎里的边框已经与「当前开关下的目标」一致，开关基线可以直接跟上。
+      this.committedFrameOn = frameOn;
       this.dirty = false;
       this.clearPendingRebuild();
       return false;
@@ -2998,7 +3299,7 @@ export class EditorVM {
     // MA-1：前期/边框/几何/局部任一键变了，分享 uri 都失效。
     this.invalidateShare('shoot');
     const job = ++this.jobSeq;
-    this.dirty = true;
+    this.markDirty();
     try {
       if (!this.sessionOpen) throw new Error('会话未建立');
       if (this.mock) {
@@ -3020,8 +3321,10 @@ export class EditorVM {
       if (this.dropStale(job)) return false;
       this.committedShoot = next;
       this.committedFrame = this.frame;
-      this.committedGeometry = this.geometry;
+      this.committedFrameOn = frameOn;
+      this.committedGeometry = this.sessionGeometry();
       this.committedLocalAdjust = this.localAdjust;
+      if (curve.length > 0) this.committedLatitudeCurve = curve;
       const rendered = await this.renderLive(false, job);
       this.stopCreep();
       if (this.dropStale(job)) return false;
@@ -3053,13 +3356,30 @@ export class EditorVM {
   /** 边框键的 delta；引擎不支持时一律不发（老引擎会拒未知 key）。 */
   private frameDeltaOrEmpty(): string {
     if (!this.frameSupported) return '{}';
-    return frameDelta(this.frame, this.committedFrame);
+    // 新值按**当前**开关过滤，旧值按**上次下发时**的开关过滤——两边都按当前开关会在
+    // 「刚关掉开关」时算出空 delta（两边都被关成一样），引擎里的边框就留下来了。
+    // 审计 L：这里**只算不写**。原先在这里就把 `committedFrameOn` 改成新开关，set_params 若失败，
+    // 下一次比较两边都按新开关过滤 → 算出空 delta，引擎里的边框就留下来了。
+    // 回写挪到 `pushShootCommit()` 里 set_params 成功之后。
+    const on = this.frameSettingOn();
+    return frameDelta(frameForEngine(this.frame, on), frameForEngine(this.committedFrame, this.committedFrameOn));
+  }
+
+  /** v0.54.0 审计 H1：设置「胶片边框与日期背印」（AppStorage `experimentalUi`，默认开）。 */
+  private frameSettingOn(): boolean {
+    return AppStorage.get<boolean>('experimentalUi') ?? true;
+  }
+
+  /** 下发给引擎的边框：开关关闭时边框/背印一律关闭（配方本身不改）。 */
+  private engineFrame(frame: FrameParams): FrameParams {
+    return frameForEngine(frame, this.frameSettingOn());
   }
 
   /** 新会话的边框全量十五键（与 `shootJson` 同理：引擎默认值不是界面值）。 */
   private frameJsonForSession(): string {
     if (!this.frameSupported) return '{}';
-    return frameJson(this.frame);
+    this.committedFrameOn = this.frameSettingOn();
+    return frameJson(this.engineFrame(this.frame));
   }
 
   /** `source.jpg` 的绝对路径；没有绑定项目时返回空串（改用内存里那份未裁图）。 */
@@ -3079,6 +3399,9 @@ export class EditorVM {
   /** 把 `prepared` 换成新的一份，并同步所有跟尺寸有关的可观察字段。 */
   private adoptPrepared(prepared: PreparedImage): void {
     this.prepared = prepared;
+    // v0.55.0：对比基准从 `prepared` 出发，换图 = 旧对比图作废（同尺寸的两份也算换）。
+    this.preparedGen++;
+    this.geoSourceKey = '';
     this.imageWidth = prepared.width;
     this.imageHeight = prepared.height;
     this.imageDownscaled = prepared.downscaled;
@@ -3113,7 +3436,7 @@ export class EditorVM {
         // 引擎会报「画幅比例不匹配」。继续走下面的单窗裁切分支（16bit 用几何裁切）。
         this.frame = withFrame(this.frame, 'overscan_pair', false);
         LogService.append(this.logPath, 'frame',
-          'frame: 16bit 源暂不支持半格双帧拼版，已清 overscan_pair，改走单窗片门裁切');
+          '16bit 源暂不支持半格双帧拼版，已清 overscan_pair，改走单窗片门裁切');
         this.notice = '16bit 源暂不支持双帧，已按单格导出';
       } else {
         const composed = await composePairPrepared(basePair, this.logPath);
@@ -3122,8 +3445,10 @@ export class EditorVM {
         this.adoptPrepared(composed);
         this.cropFormat = format;
         this.cropPair = true;
+        // 拼版图不是片门取景：发给引擎的裁切回到用户几何（双帧锁 37:24 的那份）。
+        this.clearGateFrame();
         LogService.append(this.logPath, 'frame',
-          `frame: pair 135_half -> ${composed.width}x${composed.height} ` +
+          `pair 135_half -> ${composed.width}x${composed.height} ` +
           `tile=${halfPairGeometry(basePair.width, basePair.height).tileWidth}x` +
           `${halfPairGeometry(basePair.width, basePair.height).tileHeight}`);
         return true;
@@ -3131,70 +3456,107 @@ export class EditorVM {
     }
     // ★ v0.49.1 F2：双帧 → 单窗必须先把 prepared 换回未拼版的源图。
     //   否则即使裁切框已经复位，送进引擎的仍是 37:24 的拼版图，单窗片门量它必失败。
+    //   换回之后**继续往下走**单窗取景（v0.55.0 borderfix：原来这里直接 return，
+    //   源图不是新片门形状时仍会被引擎拒）。
+    let swapped = false;
     if (this.cropPair) {
-      const base = this.uncroppedPrepared;
+      const pairBase = this.uncroppedPrepared;
       this.cropPair = false;
       this.cropFormat = '';
       this.uncroppedPrepared = null;
-      if (base !== null) {
-        this.adoptPrepared(base);
+      if (pairBase !== null) {
+        this.adoptPrepared(pairBase);
         LogService.append(this.logPath, 'frame',
-          `frame: pair off -> restore ${base.width}x${base.height}`);
+          `pair off -> restore ${pairBase.width}x${pairBase.height}`);
+        swapped = true;
+      }
+    }
+    // ★ v0.55.0 borderfix（真机 BUG-A / BUG-C）：单窗取景统一由 `planGateFrame()` 判定。
+    //   原来「几何非恒等 → 放手给引擎」「16bit → 把片门裁切写进 geometry.crop」两条路都指望
+    //   引擎的 node_geometry 把画面裁成片门形状；但引擎的形状闸量的是**裁切前**的画幅
+    //   （overscan.cpp:2251 `ovs_layout_frame(in, source_frame_w_/h_)` → :535），几何裁切救不了。
+    //   现在：源图不是片门形状就由 App 把取景烘进送引擎的图（8bit 裁 RGBA，16bit 裁 native
+    //   float 缓冲、位深不变），引擎几何只留旋转 / 翻转（`sessionGeometry()` 裁切发满幅，不叠乘）。
+    //   `this.geometry`（用户几何，写进项目的那份）**不改**。
+    const base = this.uncroppedPrepared ?? this.prepared ?? prepared;
+    const plan = planGateFrame(this.frame.overscan_active, format, base.width, base.height,
+      this.geometry);
+    if (plan.kind !== 'bake') {
+      // 边框关，或源图本来就是片门形状：送引擎的是未裁源图，裁切照旧交给引擎。
+      this.clearGateFrame();
+      this.cropFormat = plan.kind === 'engine' ? format : '';
+      const restore = this.uncroppedPrepared;
+      this.uncroppedPrepared = null;
+      if (restore !== null && restore !== this.prepared) {
+        this.adoptPrepared(restore);
+        LogService.append(this.logPath, 'frame',
+          `gate off (${plan.kind}) -> restore ${restore.width}x${restore.height}`);
         return true;
       }
+      return swapped;
     }
-    // ★ 设计文档 §5.3：几何非恒等时裁切由引擎的 node_geometry 做，这里必须放手。
-    //   两边都裁 → 同一块画面被裁两次（裁切框叠乘），而且喂给 overscan 的形状已经不是片门比例了。
-    //   判据只看「是否恒等」：只要用户动过旋转/镜像/裁切，就走引擎那条路。
-    if (!isNeutralGeometry(this.geometry)) return false;
-    if (!this.frame.overscan_active) {
-      if (this.cropFormat.length === 0 && !this.cropPair) return false;
-      const base = this.uncroppedPrepared;
-      this.cropFormat = '';
-      this.cropPair = false;
-      this.uncroppedPrepared = null;
-      if (base === null) return false;
-      this.adoptPrepared(base);
-      LogService.append(this.logPath, 'frame',
-        `frame: crop off -> ${base.width}x${base.height}`);
-      return true;
-    }
-    const aspect = this.gateAspect(prepared.width, prepared.height, frameRatioFor(format));
-    if (!this.cropPair && Math.abs(prepared.width / prepared.height / aspect - 1) <= 0.05) {
-      // 本来就合片门：只记下画幅，不重开会话（避免白白多一次 2.3 s）。
+    if (this.gateBaked && this.gateKey === plan.key && this.prepared !== base) {
+      // 取景没变（例如只改了翻转，或换了一个同形状的画幅）：不换图，不重开会话。
       this.cropFormat = format;
-      return false;
+      this.gateDisplay = plan.display;
+      return swapped;
     }
-    const base2 = this.uncroppedPrepared ?? prepared;
-    // 16bit 源的 ArkTS 裁切会退回 8bit 预览（裁的是 `rgba` 预览缓冲），那等于把负片悄悄降级。
-    // v0.49.1 F3：改用**引擎原生几何裁切**——把 geometry.crop 设成居中的片门形状，
-    // `node_geometry` 在 overscan 之前完成裁切，nativeToken / 位深都不动。
-    if (base2.nativeToken.length > 0) {
-      const dims = this.geometryDisplayDims();
-      const rawGate = halfGateCrop(dims.width, dims.height, frameRatioFor(format));
-      const gate: CropRect = { x: rawGate.x, y: rawGate.y, w: rawGate.w, h: rawGate.h };
-      const cur = this.geometry.crop;
-      const curAspect = (cur.w * dims.width) / (cur.h * dims.height);
-      if (Math.abs(curAspect / aspect - 1) <= 0.01) {
-        this.cropFormat = format;
-        return false;
-      }
-      this.setGeometryDraft(withGeometry(this.geometry, { crop: gate }));
-      this.cropFormat = format;
-      LogService.append(this.logPath, 'frame',
-        `frame: 16bit native gate crop ${format} ${aspect.toFixed(3)}:1 ` +
-        `crop=${gate.w.toFixed(3)}x${gate.h.toFixed(3)}`);
-      return true;
+    let next: PreparedImage | null = null;
+    let via = '';
+    if (base.nativeToken.length > 0) {
+      // 16bit：ArkTS 这边只裁 8bit 预览；引擎吃的 float 缓冲由 native 开会话时按同一矩形裁
+      // （`nativeCrop`，共用 nativeToken，位深不变）。
+      next = gatePreparedRect(base, plan.rect, this.logPath);
+      via = 'native-f32';
+    } else if (plan.centered) {
+      // 几何中性的居中片门：修复前就能成功的路径，像素实现原样不动。
+      next = await this.cropPrepared(base, plan.aspect);
+      via = 'centered';
+    } else {
+      next = gatePreparedRect(base, plan.rect, this.logPath);
+      via = 'rgba';
     }
-    const cropped = await this.cropPrepared(base2, aspect);
-    if (cropped === null) return false;
-    if (this.uncroppedPrepared === null) this.uncroppedPrepared = base2;
-    this.adoptPrepared(cropped);
+    if (next === null) return swapped;
+    if (this.uncroppedPrepared === null) this.uncroppedPrepared = base;
+    this.adoptPrepared(next);
     this.cropFormat = format;
     this.cropPair = false;
+    this.gateBaked = true;
+    this.gateKey = plan.key;
+    this.gateDisplay = plan.display;
     LogService.append(this.logPath, 'frame',
-      `frame: crop to ${format} ${aspect.toFixed(2)}:1 -> ${cropped.width}x${cropped.height}`);
+      `gate bake ${format} ${plan.aspect.toFixed(3)}:1 via=${via} refit=${plan.refit ? 1 : 0} ` +
+      `rect=${plan.rect.x.toFixed(5)},${plan.rect.y.toFixed(5)},${plan.rect.w.toFixed(5)},` +
+      `${plan.rect.h.toFixed(5)} ${base.width}x${base.height} -> ${next.width}x${next.height} ` +
+      `bits=${next.bits}`);
     return true;
+  }
+
+  /** 片门取景状态归零（没开边框 / 源图本身合片门 / 换项目 / 换照片 / 进双帧）。 */
+  private clearGateFrame(): void {
+    this.gateBaked = false;
+    this.gateKey = '';
+    this.gateDisplay = { x: 0, y: 0, w: 1, h: 1 };
+  }
+
+  /**
+   * 发给引擎的几何。片门取景已经烘进 `prepared` 时裁切发满幅（再发一次就是叠乘），
+   * 旋转 / 翻转 / 角度原样；其余情况就是用户几何本身。
+   * ★ 引擎会话相关的地方（全量同步 / delta / committed 基线 / 对比基准）一律读这里，
+   *   写项目、撤销快照、裁切页读 `this.geometry`。
+   */
+  private sessionGeometry(): GeometryParams {
+    if (!this.gateBaked) return this.geometry;
+    return withGeometry(this.geometry, { crop: { x: 0, y: 0, w: 1, h: 1 } });
+  }
+
+  /**
+   * 画面上此刻显示的那一块，在**未裁源图的显示帧**里的位置。裁切页的提案是相对「眼前这张图」的，
+   * 应用时要乘在它上面（`composeCrop(vm.appliedCrop(), pending)`），结果才仍是相对源图的用户裁切。
+   * 没烘片门时就是用户裁切本身（与修复前相同）。
+   */
+  appliedCrop(): CropRect {
+    return this.gateBaked ? this.gateDisplay : this.geometry.crop;
   }
 
   /**
@@ -3212,7 +3574,7 @@ export class EditorVM {
         sourcePixels = info.size.width * info.size.height;
       } catch (error) {
         LogService.append(this.logPath, 'frame',
-          `frame: read source FAILED ${this.messageOf(error)}`);
+          `read source FAILED ${this.messageOf(error)}`);
         pixelMap = null;
       }
     }
@@ -3221,20 +3583,20 @@ export class EditorVM {
         pixelMap = preparedToPixelMap(base);
       } catch (error) {
         LogService.append(this.logPath, 'frame',
-          `frame: copy prepared FAILED ${this.messageOf(error)}`);
+          `copy prepared FAILED ${this.messageOf(error)}`);
         return null;
       }
     }
     try {
       const fit = fitPixelBudgetForBorder(pixelMap, BORDER_PIXELS);
       if (fit.scaled) {
-        LogService.append(this.logPath, 'frame', 'frame: downscaled to 12 MP for overscan');
+        LogService.append(this.logPath, 'frame', 'downscaled to 12 MP for overscan');
       }
       const cropped = await cropToRatio(fit.pm, aspect);
       return preparedFromPixelMap(cropped, sourcePixels, BORDER_PIXELS, fit.scaled || base.downscaled);
     } catch (error) {
       LogService.append(this.logPath, 'frame',
-        `frame: crop FAILED ${this.messageOf(error)}`);
+        `crop FAILED ${this.messageOf(error)}`);
       return null;
     }
   }
@@ -3248,22 +3610,73 @@ export class EditorVM {
     return JSON.parse(JSON.stringify(snap)) as Snapshot;
   }
 
-  /** 顶栏「重置」是否可用：有初始快照且不在显影期。 */
-  canResetInitial(): boolean {
-    return this.initialSnapshot !== null && !this.developingNow;
+  /**
+   * 「默认状态」快照 = 新建项目刚打开时的状态（`model/editorDefaults#defaultEditState`，
+   * 与 `S1Home.createFrom()` 的新项目配方同源）：无胶片 + 默认相纸 + 印相中性 + 前期默认 +
+   * 边框 / 调色 / LGG / 曲线 / HSL / 几何 / 局部全中性 + 默认宽容度曲线 + 中性滤镜跟随引擎。
+   *
+   * ★ C/M/Y 中性滤镜不写死 0/65/55：真值由引擎按「相纸 × 光源 × 胶片」查表。这里先填**当前读数**
+   *   （于是 delta 里不带这三个键），再由 `neutralRedigest` 让引擎重查一次表、`reconcileNeutral()`
+   *   把界面读数改成引擎真值——与 `resetPrintBaseline()` 的做法一致。
+   */
+  private defaultSnapshot(): Snapshot {
+    const d = defaultEditState();
+    return {
+      filmId: d.filmId,
+      paperId: d.paperId,
+      print: engineBaselinePrint(this.cNeutral, this.mNeutral, this.yNeutral),
+      shoot: d.shoot,
+      localAdjust: d.localAdjust,
+      frame: d.frame,
+      grade: d.grade,
+      lgg: d.lgg,
+      curves: d.curves,
+      hsl: d.hsl,
+      geometry: d.geometry,
+      latitudeCurve: d.latitudeCurve,
+      neutralManual: d.neutralManual
+    };
+  }
+
+  /** 当前是不是已经在默认状态（顶栏「重置」置灰 / 重置早退的判据）。 */
+  isDefaultState(): boolean {
+    return sameSnapshot(this.stateSnapshot(), this.defaultSnapshot());
+  }
+
+  /** 顶栏「重置」是否可用：不在显影期，且确实有东西可重置。 */
+  canReset(): boolean {
+    return !this.developingNow && !this.isDefaultState();
   }
 
   /**
-   * v0.46.3：恢复到打开项目时的初始快照。
-   * 重置本身压一层 'shoot' 撤销（可能换胶片/画幅，必须整条重建），所以可再撤销回来。
+   * 重置 = 所有操作回默认值（用户 2026-11-11 口径），**不是**回到「打开项目那一刻」。
+   * - 源图信息（sourceExif / sourceUri / 尺寸）不在快照里，不会被冲掉；
+   * - 压一层 'shoot' 撤销（会换胶片 / 画幅 / 裁切，必须整条重建），撤销能回到重置前；
+   * - 已经是默认状态：不压历史、不重建，返回 false。
+   * @returns 是否真的做了重置
    */
-  async resetToInitial(): Promise<void> {
-    const initial = this.initialSnapshot;
-    if (initial === null || this.developingNow) return;
+  async resetToDefault(): Promise<boolean> {
+    if (this.developingNow) return false;
+    // 还在防抖里的改动先落地：否则重置完 80 ms 后旧定时器再把改动提交回来。
+    await this.flushPendingEdits();
+    if (this.developingNow) return false;
     const before = this.stateSnapshot();
+    const target = this.defaultSnapshot();
+    if (sameSnapshot(before, target)) {
+      LogService.append(this.logPath, 'reset', 'already default -> no-op');
+      return false;
+    }
+    // 手调过中性滤镜 / 换过光源：引擎里的中性值不是这套默认材料的表值，必须重查一次表。
+    this.neutralRedigest = before.neutralManual ||
+      before.print.enlarger_illuminant !== target.print.enlarger_illuminant;
     this.pushHistory({ snapshot: before, layer: 'shoot', label: '重置' });
-    LogService.append(this.logPath, 'undo', 'reset to initial snapshot');
-    await this.applySnapshot(this.cloneSnapshot(initial), 'shoot');
+    LogService.append(this.logPath, 'reset',
+      `to default film=${before.filmId}->${target.filmId} paper=${before.paperId}->${target.paperId} ` +
+      `frame=${before.frame.overscan_active ? before.frame.overscan_format : 'off'}->off ` +
+      `geometry=${isNeutralGeometry(before.geometry) ? 'neutral' : 'edited'}->neutral ` +
+      `redigest=${this.neutralRedigest ? 1 : 0}`);
+    await this.applySnapshot(target, 'shoot');
+    return true;
   }
 
   async undo(): Promise<void> {
@@ -3319,6 +3732,9 @@ export class EditorVM {
     this.rebuildEpoch = nextEpoch(this.rebuildEpoch);
     this.rebuildPending = false;
     this.stopCreep();
+    this.stopRealProgress();
+    // B2：用户点「取消」要真的停下来，不能只丢结果让引擎白烧一遍。
+    this.cancelInflight();
     this.progressPct = 0;
     // 有上一张成片就回到它（返回键/后台中断不能把画布停在半截或「显影中」）。
     if (this.pixmap !== null) this.markRendered();
@@ -3351,6 +3767,8 @@ export class EditorVM {
     if (this.localTimer >= 0) { clearTimeout(this.localTimer); this.localTimer = -1; }
     if (this.commitTimer >= 0) { clearTimeout(this.commitTimer); this.commitTimer = -1; }
     if (this.gradeTimer >= 0) { clearTimeout(this.gradeTimer); this.gradeTimer = -1; }
+    // 审计 L：几何定时器原先漏清——切后台 180 ms 后它照样开一次 set_params + 冷渲染。
+    if (this.geometryTimer >= 0) { clearTimeout(this.geometryTimer); this.geometryTimer = -1; }
     this.endRender('cancelled');
     this.progressPct = 0;
     this.resumeAfterHide = true;
@@ -3385,7 +3803,20 @@ export class EditorVM {
     const shootPending = this.shootTimer >= 0;
     const localPending = this.localTimer >= 0;
     const gradePending = this.gradeTimer >= 0;
-    if (!printPending && !shootPending && !localPending && !gradePending && !this.dirty && !this.pendingShoot) return;
+    // 审计 L：边框 / 几何也有自己的防抖定时器，原先不冲刷——「改完画幅 / 转完 90° 立刻点导出」
+    // 会导出上一格的边框 / 方向（定时器 80 ms 后才到，导出已经开跑）。
+    const framePending = this.frameTimer >= 0;
+    const geometryPending = this.geometryTimer >= 0;
+    if (!printPending && !shootPending && !localPending && !gradePending && !framePending &&
+      !geometryPending && !this.dirty && !this.pendingShoot) return;
+    if (framePending) {
+      clearTimeout(this.frameTimer);
+      this.frameTimer = -1;
+    }
+    if (geometryPending) {
+      clearTimeout(this.geometryTimer);
+      this.geometryTimer = -1;
+    }
     if (printPending) {
       clearTimeout(this.commitTimer);
       this.commitTimer = -1;
@@ -3411,8 +3842,12 @@ export class EditorVM {
     // SHOOT 层重建会顺带把印相层同步进新会话，所以只跑一次就够了。
     // 两道都要执行：shoot delta 不含 print 键，只跑 shoot 会把印相层的草稿丢掉。
     if (printPending || this.dirty) await this.runPrintCommit();
+    // 边框排在前期 / 局部 / 几何之前：它可能要换 `prepared`（片门裁切）并整条重建，
+    // 重建的 syncParams 会把其余 SHOOT 键一并写进去；后面几道发现快照没变就各自早退。
+    if (framePending) await this.runFrameCommit();
     if (localPending) await this.runLocalCommit();
     if (this.pendingShoot || shootPending) await this.runShootCommit();
+    if (geometryPending) await this.runGeometryCommit();
   }
 
   /**
@@ -3469,6 +3904,26 @@ export class EditorVM {
         `canvas=${this.sourceWidth}x${this.sourceHeight} live=${this.width}x${this.height}`);
     this.startExportCreep(job);
     try {
+      // v0.54.0 审计 E1：12/24MP 导出成功后 releaseSessionAfterExport 会关会话（token 置空）。
+      // DNG / DI / 分享都会先重建，唯独 JPEG 没有——同一面板「再导一张」直接拿空 token 去渲染而失败。
+      if (!this.mock && needsSessionRebuild(this.sessionOpen, this.token)) {
+        LogService.append(this.logPath, 'export', 'JPEG session missing -> rebuildShoot');
+        this.markPendingRebuild();
+        await this.rebuildShoot();
+        // cardTarget 由下面的 finally 统一 abandon，这里只关照片的 fd。
+        if (job !== this.exportSeq) { closeGalleryTarget(gallery); return; }
+        if (!this.sessionOpen || this.token.length === 0) {
+          this.stopExportCreep();
+          closeGalleryTarget(gallery);
+          this.exportState = 'failed';
+          this.exportError = this.renderError.length > 0
+            ? `会话重建失败：${this.renderError}`
+            : '引擎会话未建立，请等首帧渲染完再导出';
+          LogService.append(this.logPath, 'export',
+            `JPEG failed reason=session code=-1 error=rebuild failed ${this.renderError}`);
+          return;
+        }
+      }
       await this.flushPendingEdits();
       if (job !== this.exportSeq) return;
       const source: ExportSource = {
@@ -3608,6 +4063,104 @@ export class EditorVM {
       hilog.warn(0xA100, 'LatentCard', 'auto card FAILED %{public}s', `${error}`);
       LogService.append(this.logPath, 'card', `auto card FAILED error=${error}`);
       this.toastCard('参数卡生成失败');
+    }
+  }
+
+  /**
+   * G7：导出**线性 DNG**（Adobe DNG 1.4 / LinearRaw，16bit 未压缩）。
+   *
+   * 与 `exportDI` 共用同一套导出状态字段与同一把会话门，差别只在落盘器与落点：
+   * - 像素来源仍是 `spk_render_digital_intermediate`，但 `exportDngLinear` 会先把 Cineon
+   *   对数码解回线性光（不做 sRGB 编码），这样 Lightroom 把 DNG 当 raw 处理后拿到的是
+   *   正确的线性底片，而不是被再套一条曲线；
+   * - DNG 不进图库：相册会把它当坏图缩略，一律走系统保存选择器。
+   */
+  async exportDNG(): Promise<void> {
+    if (this.exportState === 'running') return;
+    const shareBusy = sharePrepBlockReason(this.prepShareBusy);
+    if (shareBusy !== null) {
+      promptAction.showToast({ message: shareBusy });
+      LogService.append(this.logPath, 'export', 'DNG rejected reason=share-prep-busy');
+      return;
+    }
+    const context = this.context;
+    if (context === null) {
+      this.exportState = 'failed';
+      this.exportError = '应用上下文未就绪';
+      LogService.append(this.logPath, 'export', 'DNG failed reason=context code=-1 error=context null');
+      return;
+    }
+    if (this.mock) {
+      this.exportState = 'failed';
+      this.exportError = '模拟渲染没有引擎会话，DNG 只能在真机导出';
+      LogService.append(this.logPath, 'export', 'DNG failed reason=mock code=-1 error=no engine session');
+      return;
+    }
+    const job = ++this.exportSeq;
+    const started = Date.now();
+    this.resetExportFields();
+    this.exportState = 'running';
+    LogService.append(this.logPath, 'export', `DNG start film=${this.selectedFilmId}`);
+    this.startExportCreep(job);
+    try {
+      if (needsSessionRebuild(this.sessionOpen, this.token)) {
+        LogService.append(this.logPath, 'export', 'DNG session missing -> rebuildShoot');
+        this.markPendingRebuild();
+        await this.rebuildShoot();
+        if (job !== this.exportSeq) return;
+        if (!this.sessionOpen || this.token.length === 0) {
+          this.stopExportCreep();
+          this.exportState = 'failed';
+          this.exportError = this.renderError.length > 0
+            ? `会话重建失败：${this.renderError}`
+            : '引擎会话未建立，请等首帧渲染完再导出';
+          LogService.append(this.logPath, 'export',
+            `DNG failed reason=session code=-1 error=rebuild failed ${this.renderError}`);
+          return;
+        }
+      }
+      await this.flushPendingEdits();
+      if (job !== this.exportSeq) return;
+      const result = await exportDngLinear(context, this.token, this.selectedFilmId, this.logPath,
+        this.selectedPaperId, frameLabelFor(this.frame.overscan_format),
+        this.sourceExif !== null ? this.sourceExif : undefined);
+      if (job !== this.exportSeq) return;
+      if (!result.ok) throw new Error(result.error ?? 'DNG 导出失败');
+      this.stopExportCreep();
+      if (result.canceled === true) {
+        this.exportPct = 0;
+        this.exportPath = '';
+        this.exportVia = 'canceled';
+        this.exportFallback = '';
+        this.shareUri = '';
+        this.exportName = '';
+        this.exportState = 'canceled';
+        LogService.append(this.logPath, 'export', 'DNG canceled by picker');
+        return;
+      }
+      this.exportPct = 100;
+      this.exportName = result.name;
+      this.exportPath = result.uri.length > 0 ? result.uri : result.path;
+      this.exportVia = result.via;
+      this.exportFallback = result.galleryError;
+      this.exportBytes = result.bytes;
+      this.exportMs = Date.now() - started;
+      this.shareUri = result.uri.length > 0 ? result.uri
+        : (result.path.length > 0 ? fileUri.getUriFromPath(result.path) : '');
+      this.shareName = result.name;
+      this.exportState = 'done';
+      LogService.append(this.logPath, 'export',
+        `DNG done ${result.width}x${result.height} bytes=${result.bytes} via=${result.via} ` +
+          `mean_code=${result.meanCode.join(',')} target=${result.path.length > 0 ? result.path : '-'} ` +
+          `uri=${result.uri.length > 0 ? result.uri : '-'}`);
+    } catch (error) {
+      if (job !== this.exportSeq) return;
+      this.stopExportCreep();
+      this.exportState = 'failed';
+      this.exportError = this.messageOf(error);
+      this.exportMs = Date.now() - started;
+      LogService.append(this.logPath, 'export',
+        `DNG failed reason=${this.exportError} code=-1 ms=${this.exportMs}`);
     }
   }
 
@@ -4000,7 +4553,9 @@ export class EditorVM {
       lgg: this.lgg,
       curves: this.curves,
       hsl: this.hsl,
-      geometry: this.geometry
+      geometry: this.geometry,
+      latitudeCurve: this.latitudeCurve,
+      neutralManual: this.neutralManual
     };
   }
 
@@ -4018,7 +4573,30 @@ export class EditorVM {
    * v0.46.3：撤销历史落到项目目录的 `history.json`（不塞进 recipe.json）。
    * 每步存完整快照本体（纯数字/字符串，无 16bit 帧引用），30 步约几十 KB。
    */
+  /**
+   * 撤销/重做每提交一次就写一次 `history.json`（30 步快照 ≈ 十几 KB 的 JSON）。
+   * 原来这里是**同步**写盘，连点 5 次撤销就是 5 次整文件写 + JSON.stringify 全在 UI 线程上。
+   * 现在改成 600 ms 防抖合并写；离开编辑器时 `flushHistory()` 兜底，丢不掉最后一步。
+   */
+  private historyTimer: number = -1;
+
   private persistHistory(): void {
+    if (this.historyTimer >= 0) clearTimeout(this.historyTimer);
+    this.historyTimer = setTimeout((): void => {
+      this.historyTimer = -1;
+      this.writeHistoryNow();
+    }, HISTORY_PERSIST_MS);
+  }
+
+  /** 立刻落一次 history（离场/配方落盘时用）。 */
+  private flushHistory(): void {
+    if (this.historyTimer < 0) return;
+    clearTimeout(this.historyTimer);
+    this.historyTimer = -1;
+    this.writeHistoryNow();
+  }
+
+  private writeHistoryNow(): void {
     const store = this.recipeStore;
     const id = this.projectId;
     if (store === null || id.length === 0) return;
@@ -4073,6 +4651,13 @@ export class EditorVM {
       entry.snapshot.frame = normalizeFrame(entry.snapshot.frame ?? NEUTRAL_FRAME);
       entry.snapshot.shoot = normalizeShoot(entry.snapshot.shoot);
       entry.snapshot.localAdjust = normalizeLocalAdjust(entry.snapshot.localAdjust);
+      // v0.55.0：老 history.json 没有这两项（当时不进快照 = 撤销不动它们）。
+      // 补成**当前工程**的值，保持「老历史撤销不改曲线 / 不改手调标志」的原有行为；不抛。
+      const rawCurve = entry.snapshot.latitudeCurve as string | undefined;
+      entry.snapshot.latitudeCurve = isLatitudeCurve(rawCurve) ? (rawCurve as string) : this.latitudeCurve;
+      const rawManual = entry.snapshot.neutralManual as boolean | undefined;
+      entry.snapshot.neutralManual = rawManual === true || rawManual === false
+        ? rawManual : this.neutralManual;
       out.push(entry);
     }
     if (out.length > HISTORY_DEPTH) out.splice(0, out.length - HISTORY_DEPTH);
@@ -4119,6 +4704,17 @@ export class EditorVM {
     this.shoot = normalizeShoot(snap.shoot);
     this.localAdjust = normalizeLocalAdjust(snap.localAdjust);
     this.frame = normalizeFrame(snap.frame ?? NEUTRAL_FRAME);
+    // v0.55.0：宽容度解算键 + 手调中性滤镜标志跟着快照回来（老快照缺项 → 默认曲线 / false）。
+    const nextCurve = latitudeCurveOr(snap.latitudeCurve);
+    const curveChanged = nextCurve !== this.latitudeCurve;
+    this.latitudeCurve = nextCurve;
+    // 增量路径（pushShootCommit）靠 pending 带曲线；整条重建由 syncParams 整份写。
+    this.latitudeCurvePending = curveChanged ? nextCurve : '';
+    // 「撤销测量」的改前值属于旧时间线：快照已经把曲线带回来了，不能再让它覆盖一次。
+    this.latitudePrevShoot = null;
+    this.latitudePrevCurve = nextCurve;
+    this.latitudeMeasured = false;
+    this.neutralManual = snap.neutralManual === true;
     // FR-105①：调色跟着快照回来。老快照没有这一项 → parseGrade 补中性。
     this.grade = parseGrade(snap.grade);
     // LGG 同理（老快照没有这一项 → parseLgg 补中性）。
@@ -4133,19 +4729,46 @@ export class EditorVM {
     const reframed = await this.prepareBorderFrame();
     // 'geometry' 与 'shoot' 同一条路：几何键也是 live=false，撤一次要整条重建负片。
     const needsShoot = filmChanged || layer === 'shoot' || layer === 'geometry' ||
-      layer === 'local' || layer === 'preset' || !this.sessionOpen || reframed;
+      layer === 'local' || layer === 'preset' || !this.sessionOpen || reframed || curveChanged;
     if (needsShoot) {
       // P0-1：胶片/画幅层是整条重建，`prepareBorderFrame()` 到 `runRebuild()` 置 `open`
       // 之间同样有几百毫秒的空窗，这里先把「已排期待重建」置上。
       this.markPendingRebuild();
+      // 审计 E：重建被 `canSkipRebuild()` 跳过时，`runRebuild()` 自己会补一次调色重算。
       await this.rebuildShoot();
     } else if (layer === 'grade') {
       // 只动调色的那一层：重跑 16bit 缓存上的调色，**不进引擎**（锚点 A6）。
-      await this.regradeLive('undo');
+      // 审计 F：成功后必须回写 committed 调色四组，否则「撤销后把滑杆拖回原值」
+      // 会被 `runGradeCommit()` 拿过期基线判成「没变」而跳过。
+      const ok = await this.regradeLive('undo');
+      if (ok) this.syncCommittedGrade();
     } else {
-      await this.pushPrintCommit();
+      const ok = await this.pushPrintCommit();
+      if (ok) {
+        // 重印那一帧带的就是当前调色。
+        this.syncCommittedGrade();
+      } else if (!this.gradeCommitted() && this.renderState !== 'failed' && !this.developingNow) {
+        // 印相没变（pushPrintCommit 早退）但调色与画面不一致：补一次调色重算。
+        const regraded = await this.regradeLive('snapshot');
+        if (regraded) this.syncCommittedGrade();
+      }
     }
     this.scheduleRecipeSave();
+  }
+
+  /** 画面上的调色四组是不是就是当前字段值（审计 E / F 的唯一判据）。 */
+  private gradeCommitted(): boolean {
+    return sameGrade(this.grade, this.committedGrade) && sameLgg(this.lgg, this.committedLgg) &&
+      sameCurves(this.curves, this.committedCurves) && sameHsl(this.hsl, this.committedHsl);
+  }
+
+  /** 画面已经按当前调色出过一帧：把四组基线一起推到当前值。 */
+  private syncCommittedGrade(): void {
+    this.committedGrade = this.grade;
+    this.committedLgg = this.lgg;
+    this.committedCurves = this.curves;
+    this.committedHsl = this.hsl;
+    this.gradePending = null;
   }
 
   /** SHOOT 层：整条重来。进度条两段（开负片 0→45，出片 45→100）。
@@ -4201,9 +4824,22 @@ export class EditorVM {
     if (this.dropStale(job)) return;
     // A→B→A 的第三下：会话里已经就是这套参数，重建没有意义（白烧 2.3 s）。
     if (ownerJob <= 0 && this.canSkipRebuild()) {
+      LogService.append(this.logPath, 'render', `skipped: session already ${this.sessionSignature}`);
+      // 审计 E：`canSkipRebuild()` 只看进引擎的那些层；调色（六杆 / LGG / 曲线 / HSL）不进引擎。
+      // 只动过调色时点重置 / 套配方 / 撤销，这里若直接收尾，滑杆归零了画面还是旧调色。
+      if (!this.gradeCommitted()) {
+        const ok = await this.regradeLive('skip-rebuild');
+        if (ok) {
+          this.syncCommittedGrade();
+          this.endRender('full');
+          this.dirty = false;
+        } else if (this.renderState !== 'failed') {
+          this.clearPendingRebuild();
+        }
+        return;
+      }
       this.endRender('full');
       this.dirty = false;
-      LogService.append(this.logPath, 'render', `skipped: session already ${this.sessionSignature}`);
       return;
     }
     // 任何一条早退都要停 creep，否则离场后 interval 还在跑（R11 内存/泄漏项）。
@@ -4333,6 +4969,9 @@ export class EditorVM {
     if (!isSuperseded(epoch, this.rebuildEpoch)) return false;
     this.rebuildPending = true;
     this.stopCreep();
+    // B2：只作废任务号的话，旧帧还要跑完 2.3 s 才让位（真机上就是「连点两下，第二下要等」）。
+    // 引擎在下一个节点边界退出，这里立刻把它打停。
+    this.cancelInflight();
     LogService.append(this.logPath, 'render',
       `superseded epoch=${epoch} latest=${this.rebuildEpoch} at ${where}`);
     return true;
@@ -4341,7 +4980,7 @@ export class EditorVM {
   /** 开会话时的条件指纹：只有它变了才真的需要 close/open（材料/色域/裁剪边）。 */
   private currentSignature(): string {
     return `${this.selectedFilmId}|${this.selectedPaperId}|${this.inputSpace}|` +
-      `${this.cropFormat}|pair=${this.cropPair ? 1 : 0}`;
+      `${this.cropFormat}|pair=${this.cropPair ? 1 : 0}|gate=${this.gateKey}`;
   }
 
   /** 当前会话是不是已经就是「用户最后要的那套」——是的话重建纯属白烧。 */
@@ -4351,11 +4990,16 @@ export class EditorVM {
     if (this.sessionSignature.length === 0 || this.sessionSignature !== this.currentSignature()) return false;
     return samePrint(this.printParams(), this.committedPrint) &&
       this.selectedPaperId === this.committedPaperId &&
+      this.engineFilmId() === this.committedFilmId &&
       sameShoot(this.shoot, this.committedShoot) &&
       sameLocalAdjust(this.localAdjust, this.committedLocalAdjust) &&
       sameFrame(this.frame, this.committedFrame) &&
       // 几何同样必须一致：否则「撤印相」会跳过重建，几何改动就留在画面上了。
-      sameGeometry(this.geometry, this.committedGeometry);
+      sameGeometry(this.sessionGeometry(), this.committedGeometry) &&
+      // v0.55.0：宽容度解算键也是会话状态；撤销 / 重置只改了曲线时不能跳过。
+      this.latitudeCurve === this.committedLatitudeCurve &&
+      // 重置要求引擎重查中性滤镜表：这次必须真的发一次 set_params。
+      !this.neutralRedigest;
   }
 
   /** 新负片的印相参数基线：本次打开时的值就是"已提交"值。 */
@@ -4368,16 +5012,58 @@ export class EditorVM {
     this.committedCurves = this.curves;
     this.committedHsl = this.hsl;
     // 几何：新负片就是按当前八键开的，所以它也是基线（否则第一次拖几何会发空 delta）。
-    this.committedGeometry = this.geometry;
+    this.committedGeometry = this.sessionGeometry();
     this.committedLocalAdjust = this.localAdjust;
     this.pendingSnapshot = null;
     this.gradePending = null;
+  }
+
+  /**
+   * v0.54.0 审计 A2 / A8：新会话 = 引擎默认印相层。
+   * - `committedPrint` 置为引擎基线（中性滤镜用会话真值），下一次 syncParams 补发所有与之不同的键；
+   * - 用户没手调过中性滤镜时，界面读数跟着引擎真值走（原先写死 0/65/55，与画面不符）。
+   */
+  private resetPrintBaseline(neutral: NeutralFilters | undefined): void {
+    const c = neutral !== undefined ? neutral.c : NEUTRAL_PRINT.c_filter_neutral;
+    const m = neutral !== undefined ? neutral.m : NEUTRAL_PRINT.m_filter_neutral;
+    const y = neutral !== undefined ? neutral.y : NEUTRAL_PRINT.y_filter_neutral;
+    this.committedPrint = engineBaselinePrint(c, m, y);
+    if (!this.neutralManual && neutral !== undefined) {
+      this.cNeutral = c;
+      this.mNeutral = m;
+      this.yNeutral = y;
+    }
+  }
+
+  /**
+   * v0.54.0 审计 A6：换相纸 / 光源后引擎 digest() 按表重算了中性滤镜。
+   * - 用户手调过：把界面值补发回去（否则静默丢失）；
+   * - 没手调过：界面读数改成引擎新值。
+   * 返回 true 表示又发了一次 set_params。
+   */
+  private async reconcileNeutral(job: number, neutral: NeutralFilters | undefined): Promise<boolean> {
+    if (neutral === undefined) return false;
+    if (!this.neutralManual) {
+      this.cNeutral = neutral.c;
+      this.mNeutral = neutral.m;
+      this.yNeutral = neutral.y;
+      return false;
+    }
+    const fix = neutralResyncDelta(true, this.cNeutral, this.mNeutral, this.yNeutral,
+      neutral.c, neutral.m, neutral.y);
+    if (fix.length === 0 || this.mock) return false;
+    const reply = await setSessionParams(this.token, fix);
+    if (this.dropStale(job)) return false;
+    if (!reply.ok) throw new Error(`${reply.stage ?? 'set_params'}: ${reply.error ?? 'failed'}`);
+    LogService.append(this.logPath, 'set_params', `${fix} reason=neutral_resync`);
+    return true;
   }
 
   private async closeCurrent(): Promise<void> {
     this.liveReady = false;
     this.sessionOpen = false;
     this.sessionSignature = '';
+    this.committedFilmId = '';
     this.sessionPrepared = null;
     if (this.token.length === 0 || this.mock) {
       this.token = '';
@@ -4400,6 +5086,8 @@ export class EditorVM {
       this.token = `mock-${job}`;
       this.sessionOpen = true;
       this.sessionPrepared = this.prepared;
+      this.committedFilmId = this.engineFilmId();
+      this.resetPrintBaseline(undefined);
       this.liveReady = false;
       return;
     }
@@ -4418,7 +5106,8 @@ export class EditorVM {
     // 16bit：引擎输入是 native 里那份 0..1 线性 float 缓冲，全程不过 8bit；
     // 其余格式仍旧把 RGBA8 送过去（`openSession` 语义不变）。
     const report = prepared.nativeToken.length > 0
-      ? await openSessionLinear(prepared.nativeToken, this.logPath, this.params(LIVE_EDGE))
+      ? await openSessionLinear(prepared.nativeToken, this.logPath, this.params(LIVE_EDGE),
+        prepared.nativeCrop ?? '')
       : await openSession(prepared.rgba, prepared.width, prepared.height, this.logPath,
         this.params(LIVE_EDGE));
     if (this.dropStale(job)) {
@@ -4433,7 +5122,14 @@ export class EditorVM {
     // 记下「这套开图条件」（材料/色域/裁剪边）：A→B→A 回到同一套时直接跳过重建。
     this.sessionSignature = this.currentSignature();
     this.sessionPrepared = this.prepared;
+    // params() 开会话时已经带了 film_stock：这就是会话里的胶片。
+    this.committedFilmId = this.engineFilmId();
+    // v0.54.0 审计 A2：新会话的印相层是引擎默认值。基线从这里重来，syncParams 才会把
+    // 用户调过、之后没再动的键（曝光、M/Y、预闪…）重新发进去。
+    this.resetPrintBaseline(report.neutral);
     this.liveReady = false;
+    // B5：新会话从 1600 档起步，先给一帧 800 的快帧。
+    this.quickFramePending = true;
     if (!this.sessionOpen) throw new Error('open 未返回 token');
     LogService.append(this.logPath, 'openSession',
       `token=${this.token} ${report.width}x${report.height} ` +
@@ -4447,19 +5143,34 @@ export class EditorVM {
     // 新会话的负片参数是引擎默认值，不是界面值：SHOOT 层（含边框 15 键）要整份写一遍。
     // 宽容度那四个"解算键"不在 interface 状态里，但新会话同样回到引擎默认值——
     // 量过之后再换胶片/换照片重建时，房间还在、knee 却静默回默认，所以这里跟着写一份。
-    // 几何八键同样要整份写（新负片是引擎默认值）；中性时 `geometryJsonForSession()`
-    // 返回 `'{}'`，一个几何键都不进 set_params —— A4 的日志证据就靠这一条。
-    const delta = mergeDelta(
+    // 几何八键同样要整份写。★ 中性时也必须发（v0.54.0 撤销失效根因）：复用会话
+    // （fast rebuild）时引擎里还留着上一次的 `geometry_quarter_turns`，若中性只发 `'{}'`，
+    // 撤销回 0° 的画面不会转回来。A4 恒等锚点说的是「编辑 delta 不发几何键」，
+    // 由 `geometryDelta()` 保证，与这里整份同步不冲突。
+    // v0.54.0 / A2：复用会话时换了胶片必须带 film_stock，否则引擎不重读 profile（engine.cpp:1783）。
+    // 与会话里已提交的胶片相同就不带，免得每次同步都触发 stock_change 整条重建。
+    const engineFilm = this.engineFilmId();
+    let delta = mergeDelta(mergeDelta(
       mergeDelta(mergeDelta(mergeDelta(mergeDelta(mergeDelta(this.buildDelta(next, this.selectedPaperId),
         shootJson(this.shoot)), this.frameJsonForSession()), this.geometryJsonForSession()),
-        this.latitudeCurve), localJson(this.localAdjust)), `{"film_bypass":${this.noFilm}}`);
+        this.latitudeCurve), localJson(this.localAdjust)), `{"film_bypass":${this.noFilm}}`),
+      filmStockDelta(engineFilm, this.committedFilmId));
+    const sentCurve = this.latitudeCurve;
+    // 重置：强制带 print_stock（值不变），引擎走 stock_change → digest() 重查中性滤镜表，
+    // 回包里的 neutral 再由下面的 reconcileNeutral 写回界面读数。
+    if (this.neutralRedigest && !delta.includes('"print_stock"')) {
+      delta = mergeDelta(delta, `{"print_stock":"${this.selectedPaperId}"}`);
+    }
+    this.neutralRedigest = false;
     if (delta === '{}') {
       this.committedPrint = next;
       this.committedShoot = this.shoot;
       this.committedFrame = this.frame;
-      this.committedGeometry = this.geometry;
+      this.committedGeometry = this.sessionGeometry();
       this.committedLocalAdjust = this.localAdjust;
       this.committedPaperId = this.selectedPaperId;
+      this.committedFilmId = engineFilm;
+      this.committedLatitudeCurve = sentCurve;
       return '';
     }
     let invalidated = '';
@@ -4473,20 +5184,36 @@ export class EditorVM {
       invalidated = reply.invalidated ?? '';
       LogService.append(this.logPath, 'set_params',
         `${delta} invalidated=${invalidated.length > 0 ? invalidated : '?'} ms=${(reply.ms ?? 0).toFixed(1)}`);
+      // A6：delta 里带了相纸 / 胶片 / 光源时引擎会重跑 digest()，中性滤镜可能被表值覆盖。
+      if (delta.includes('"print_stock"') || delta.includes('"film_stock"') ||
+        delta.includes('"enlarger_illuminant"')) {
+        await this.reconcileNeutral(job, reply.neutral);
+        if (this.dropStale(job)) return '';
+      }
     }
     if (this.dropStale(job)) return '';
-    this.committedPrint = next;
+    // 中性滤镜跟随引擎时，next 里还是换纸前的旧值；以 reconcile 之后的界面值为准。
+    this.committedPrint = this.printParams();
     this.committedShoot = this.shoot;
     this.committedFrame = this.frame;
-    this.committedGeometry = this.geometry;
+    this.committedGeometry = this.sessionGeometry();
     this.committedLocalAdjust = this.localAdjust;
     this.committedPaperId = this.selectedPaperId;
+    this.committedFilmId = engineFilm;
+    this.committedLatitudeCurve = sentCurve;
+    // 快路径不经 openNegative：会话里的材料已经换成当前这套，指纹跟着更新，
+    // 否则 A→B（快路径）→A 时 canSkipRebuild 会拿旧指纹 A 判「已经是 A」而跳过，引擎停在 B。
+    this.sessionSignature = this.currentSignature();
     return invalidated;
   }
 
-  /** 新会话的几何八键：中性时 `'{}'`（与 `frameJsonForSession()` 同一约定）。 */
+  /**
+   * 重建/复用会话时的几何八键：**始终整份发**，中性也发。
+   * v0.54.0：`applySnapshot('geometry')` 撤销回中性后，复用会话里引擎仍是旧角度；
+   * 只发 `'{}'` 会让画面停在旋转后的状态（真机撤销失效）。
+   */
   private geometryJsonForSession(): string {
-    return isNeutralGeometry(this.geometry) ? '{}' : geometryJson(this.geometry);
+    return geometryJson(this.sessionGeometry());
   }
 
   private params(longEdge: number): RenderParams {
@@ -4496,8 +5223,44 @@ export class EditorVM {
       film_stock: this.engineFilmId(),
       print_stock: this.selectedPaperId,
       film_bypass: this.noFilm,
-      preview_long_edge: longEdge
+      preview_long_edge: longEdge,
+      filter_shift_scale: FILTER_SHIFT_SCALE
     };
+  }
+
+  /**
+   * B5 快帧：把 live 档的长边临时降到 800 渲一帧并发布，然后把长边调回 1600。
+   * 全程吞掉错误——快帧是纯优化，它失败不能让正式那一帧跟着失败。
+   * 注意 finally 里必须把长边调回去：否则后面的正式渲染也停在 800，画面永远是糊的。
+   */
+  private async tryQuickFrame(job: number): Promise<void> {
+    const started = Date.now();
+    try {
+      const applied = await setSessionParams(this.token, `{"preview_long_edge":${QUICK_EDGE}}`);
+      if (!applied.ok) return;
+      const report = await renderSession(this.token, 'live', false, this.logPath,
+        gradeToArray(this.grade), lggToArray(this.lgg), curveToArray(this.curves),
+        hslToArray(this.hsl), true);
+      if (this.dropStale(job) || !report.ok) return;
+      const width = report.width ?? 0;
+      const height = report.height ?? 0;
+      if (width <= 0 || height <= 0) return;
+      const buffer = takeLiveFrame(this.token);
+      if (buffer === null) return;
+      this.notePictureRect(report.overscan);
+      this.publishFrame(buffer, width, height, report.elapsed_ms ?? 0, 0,
+        report.total_bytes ?? 0, '');
+      LogService.append(this.logPath, 'frame',
+        `quick ${width}x${height} edge=${QUICK_EDGE} wall_ms=${Date.now() - started}`);
+    } catch (error) {
+      LogService.append(this.logPath, 'frame', `quick failed: ${this.messageOf(error)}`);
+    } finally {
+      try {
+        await setSessionParams(this.token, `{"preview_long_edge":${LIVE_EDGE}}`);
+      } catch (error) {
+        LogService.append(this.logPath, 'frame', `quick restore failed: ${this.messageOf(error)}`);
+      }
+    }
   }
 
   /**
@@ -4535,6 +5298,7 @@ export class EditorVM {
         // ★ 中性时它**原样返回入参 buffer**，所以 A4 的「与上一版逐字节相同」不受影响。
         // ★ 任意角度（rotation_deg）在 mock 核里不做插值：只有 90° 步进 / 镜像 / 裁切可见。
         const geo = mockGeometryFrame(buffer, width, height, this.geometry);
+        this.notePictureRect(undefined);
         this.publishFrame(geo.buffer, geo.width, geo.height, useReprint ? MOCK_REPRINT_MS : 2314.09,
           useReprint ? 1 : 0, 44000000, '');
         this.lastRenderMs = Date.now() - started;
@@ -4546,15 +5310,32 @@ export class EditorVM {
         return true;
       }
 
+      // B5：冷渲染（画布上还没有帧）先出一张 800 长边的快帧，再渲正式档。
+      // 只在本会话第一次出图时做，之后的重印/调色快路径都不受影响。
+      if (!useReprint && this.quickFramePending) {
+        this.quickFramePending = false;
+        await this.tryQuickFrame(job);
+        if (this.dropStale(job)) { this.stopCreep(); return false; }
+      }
+
       // 记下这个 Promise：离场时 closeSession 要排在它后面（native 侧同一把 g_mu）。
+      // v0.54.1 / B3：live 档要**内存帧**（inMemory=true）。native 不再写 `<log>.rgba`，
+      // 帧在渲染里直接留成 RGBA8，下面 `takeLiveFrame` 零拷贝拿走。
       const running = renderSession(this.token, 'live', useReprint, this.logPath,
         gradeToArray(this.grade), lggToArray(this.lgg), curveToArray(this.curves),
-        hslToArray(this.hsl));
+        hslToArray(this.hsl), true);
       this.inflightRender = running;
+      // B1：假爬到此为止，改读引擎快照。
+      this.startRealProgress(job);
+      const renderStartedAt = Date.now();
+      let elapsedMs = 0;
       let report: RenderReport;
       try {
         report = await running;
+        elapsedMs = report.elapsed_ms ?? (Date.now() - renderStartedAt);
       } finally {
+        this.stopRealProgress();
+        if (elapsedMs > 0) this.noteRenderMs(elapsedMs);
         if (this.inflightRender === running) this.inflightRender = null;
       }
       if (this.dropStale(job)) { this.stopCreep(); return false; }
@@ -4565,9 +5346,12 @@ export class EditorVM {
       }
       const width = report.width ?? 0;
       const height = report.height ?? 0;
+      // B3：先取内存帧；拿不到（老包/未开 inMemory）才退回读盘。
       const rgbaPath = report.rgba_path ?? `${this.logPath}.rgba`;
-      const buffer = this.readRgba(rgbaPath);
+      const memoryFrame = takeLiveFrame(this.token);
+      const buffer = memoryFrame !== null ? memoryFrame : this.readRgba(rgbaPath);
       const wasReprint = report.reprint === 1;
+      this.notePictureRect(report.overscan);
       this.publishFrame(buffer, width, height, report.elapsed_ms ?? 0, report.reprint ?? 0,
         report.total_bytes ?? 0, rgbaPath);
       this.lastRenderMs = Date.now() - started;
@@ -4579,7 +5363,8 @@ export class EditorVM {
       }
       this.dirty = false;
       LogService.append(this.logPath, 'frame',
-        `pixelmap ${width}x${height} reprint=${wasReprint ? 1 : 0} ` +
+        `pixelmap ${width}x${height} via=${memoryFrame !== null ? 'memory' : 'file'} ` +
+        `reprint=${wasReprint ? 1 : 0} ` +
         `elapsed_ms=${(report.elapsed_ms ?? 0).toFixed(1)} wall_ms=${Date.now() - started} ` +
         `grade_ms=${(report.grade_ms ?? 0).toFixed(1)} ` +
         `total_bytes=${report.total_bytes ?? 0}`);
@@ -4592,6 +5377,34 @@ export class EditorVM {
       this.dirty = false;
       this.fail('render', this.renderError, this.logPath);
       return false;
+    }
+  }
+
+  /**
+   * v0.55.0 / N1：记下这一帧的画面区（渲染回包里的 `overscan`）。必须紧挨在 `publishFrame()` 之前调。
+   * 值来自引擎当帧的片门四角，不是按画幅比例推的；无效 / 缺失一律记 null。
+   */
+  private notePictureRect(o: OverscanGeometry | undefined): void {
+    let next: PictureRect | null = null;
+    if (o !== undefined && o !== null && o.valid === true) {
+      next = pictureRectFromGates(o.canvas_w ?? 0, o.canvas_h ?? 0, o.vertical === true, o.gates);
+      if (next === null) {
+        LogService.append(this.logPath, 'frame', 'picture rect: engine geometry rejected, full-canvas align');
+      }
+    }
+    const prev = this.pictureRect;
+    const same = (prev === null && next === null) ||
+      (prev !== null && next !== null && prev.cx === next.cx && prev.cy === next.cy &&
+        prev.w === next.w && prev.h === next.h && prev.angle === next.angle);
+    if (same) return;
+    this.pictureRect = next;
+    if (next === null) {
+      LogService.append(this.logPath, 'frame', 'picture rect: none (border off)');
+    } else {
+      LogService.append(this.logPath, 'frame',
+        `picture rect: cx=${next.cx.toFixed(5)} cy=${next.cy.toFixed(5)} w=${next.w.toFixed(5)} ` +
+        `h=${next.h.toFixed(5)} tilt=${next.angle.toFixed(3)}deg canvas=${o?.canvas_w ?? 0}x${o?.canvas_h ?? 0} ` +
+        `gates=${o?.gates?.length ?? 0} vertical=${o?.vertical === true ? 1 : 0}`);
     }
   }
 
@@ -4637,7 +5450,7 @@ export class EditorVM {
     }
     // 直方图允许过期：渲染完成后异步重算，不阻塞出图。
     this.scheduleHistogram();
-    this.trackMemory();
+    this.trackMemory(width > height ? width : height);
   }
 
   /**
@@ -4645,16 +5458,25 @@ export class EditorVM {
    * 基线是本次打开的第一帧。连续换片后峰值增长 > 64 MiB 就是泄漏嫌疑
    * （`spk_session_release` 的 `trim_pool(0)` 没生效，或旧会话没关干净）。
    */
-  private trackMemory(): void {
+  private trackMemory(edge: number): void {
     if (this.mock) return;
-    let bytes = 0;
-    try {
-      bytes = memoryReport().total_bytes ?? 0;
-    } catch (e) {
-      return;
-    }
+    // v0.54.0：原来是同步 memoryReport()，要等 native 全局锁；后台预览渲染时会冻住 UI。
+    memoryReportAsync().then((report) => {
+      this.recordMemory(report.total_bytes ?? 0, edge);
+    }).catch(() => {
+      // 内存统计只是诊断，拿不到不影响编辑。
+    });
+  }
+
+  private recordMemory(bytes: number, edge: number): void {
     if (bytes <= 0) return;
-    if (this.memBaselineBytes === 0) this.memBaselineBytes = bytes;
+    // 小帧的报告晚到（memoryReportAsync 是异步的）：它属于这次打开的旧基线，丢弃。
+    if (edge > 0 && edge < this.memBaseEdge) return;
+    if (this.memBaselineBytes === 0 || edge > this.memBaseEdge) {
+      this.memBaselineBytes = bytes;
+      this.memPeakBytes = bytes;
+      this.memBaseEdge = edge;
+    }
     if (bytes > this.memPeakBytes) this.memPeakBytes = bytes;
     this.memGrowthBytes = this.memPeakBytes - this.memBaselineBytes;
     LogService.append(this.logPath, 'mem',
@@ -4669,16 +5491,23 @@ export class EditorVM {
   }
 
   /**
-   * 几何预览缓存键：源图尺寸 + 显示帧裁切框 + 步进/翻转。
+   * 几何预览缓存键：**引擎实际在用的那张图**（`prepared`）的代号与尺寸 + 显示帧裁切框 + 步进/翻转。
    * 只认**已应用**的 `this.geometry`（草稿在 180 ms 防抖里，还没进引擎，不能先换对比图）。
+   *
+   * ★ v0.55.0：原先取 `uncroppedPrepared ?? prepared`。开边框后 `prepareBorderFrame()` 已把
+   *   `prepared` 裁成片门比例（或拼成 37:24 双帧），引擎吃的是裁后的图，而对比图还是未裁源图
+   *   → 左右取景不同（用户反馈「原图与成品不是同一张图」）。`uncroppedPrepared` 只该给
+   *   胶片 / 边框 / 相纸**卡片预览**用（`getPreviewPrepared()`，见 report-half-frame-impl §3-4），
+   *   对比基准不属于那一类。
    */
   private geoSourceKeyOf(): string {
-    const g = clampGeometry(this.geometry);
-    const src = this.uncroppedPrepared !== null ? this.uncroppedPrepared : this.prepared;
+    // 片门取景烘进 `prepared` 后，对比图也只按「发给引擎的几何」变换（裁切已在图里，不能再裁一次）。
+    const g = clampGeometry(this.sessionGeometry());
+    const src = this.prepared;
     const w = this.mock ? MOCK_WIDTH : (src !== null ? src.width : this.sourceWidth);
     const h = this.mock ? MOCK_HEIGHT : (src !== null ? src.height : this.sourceHeight);
     const c = g.crop;
-    return `${w}x${h}|${g.quarterTurns}|${g.flipH ? 1 : 0}${g.flipV ? 1 : 0}|` +
+    return `p${this.preparedGen}|${w}x${h}|${g.quarterTurns}|${g.flipH ? 1 : 0}${g.flipV ? 1 : 0}|` +
       `${c.x.toFixed(5)},${c.y.toFixed(5)},${c.w.toFixed(5)},${c.h.toFixed(5)}`;
   }
 
@@ -4716,9 +5545,13 @@ export class EditorVM {
     this.geoSourceBusy = true;
     const seq = ++this.geoSourceSeq;
     let next: image.PixelMap | null = null;
+    // 键在取图的同一刻算：await 期间 `prepared` / 几何若又变了，存下的键对不上新状态，
+    // finally 里的 flush 会发现并重建（原先在建完后才取键，会把旧图记成新键）。
+    const builtKey = this.geoSourceKeyOf();
     try {
-      const geom = clampGeometry(this.geometry);
-      const src = this.uncroppedPrepared !== null ? this.uncroppedPrepared : this.prepared;
+      const geom = clampGeometry(this.sessionGeometry());
+      // v0.55.0：从引擎实际使用的那张图出发（含片门裁切 / 双帧拼版），左右才是同一块画面。
+      const src = this.prepared;
       if (this.mock || src === null) {
         const buffer = mockFrame(MOCK_WIDTH, MOCK_HEIGHT, NEUTRAL_PRINT, false);
         const frame = mockGeometryFrame(buffer, MOCK_WIDTH, MOCK_HEIGHT, geom);
@@ -4756,8 +5589,9 @@ export class EditorVM {
       }
       const old = this.geoSourcePixmap;
       this.geoSourcePixmap = next;
-      this.geoSourceKey = this.geoSourceKeyOf();
+      this.geoSourceKey = builtKey;
       this.geoSourceVersion++;
+      LogService.append(this.logPath, 'geo', `compare base rebuilt key=${builtKey}`);
       if (old !== null) setTimeout(() => { try { old.release(); } catch (e) { /* 忽略 */ } }, 0);
     } catch (e) {
       // 预览失败不阻塞编辑器：`getGeoSourcePixelMap()` 会退回未变换原图。
@@ -4767,7 +5601,8 @@ export class EditorVM {
       LogService.append(this.logPath, 'geo', `preview failed: ${this.messageOf(e)}`);
     } finally {
       this.geoSourceBusy = false;
-      if (this.geoSourcePending) {
+      // 建图期间键变了（换了 prepared / 又提交了一次几何）也要补建，不只看 pending。
+      if (this.geoSourcePending || this.geoSourceKey !== this.geoSourceKeyOf()) {
         this.geoSourcePending = false;
         this.flushGeoSource();
       }
@@ -4984,8 +5819,79 @@ export class EditorVM {
     }
   }
 
+  /**
+   * v0.54.0 / B1：渲染期的进度模型。
+   *
+   * 为什么不是「直接读引擎的 pct」：引擎的进度单位是**节点**（`fired/total_nodes`），
+   * 一帧 live 只有 3 个节点（`queued` → `filming.expose.*` → `scanning.cctf`），
+   * 真机实测 0.5 s 内就从 0 跳到 100%（见 测试报告 的 hilog），
+   * 然后把 12 s 留在同一个节点里 —— 拿它当百分比就是用户说的「前面慢后面一下跳满」。
+   *
+   * 所以进度 = **实测时长模型**：用上一帧的实测总时长（EMA）做分母，`elapsed/expect` 即进度；
+   * 引擎的 stage 只用来给读数归类（诊断在 `renderProgress` 那一层）。这不是「随便爬」：
+   * 分母来自真机测出来的同一台设备、同一档位、同一张图的上一次渲染，收敛后误差 <10%，
+   * 而且单调、封顶 98（100 只在帧真的发布时写）。
+   *
+   * `expectMs_` 的初值 2600 来自真机冷首帧 2.3 s + 13% 余量；第一次渲染后就被实测值接管。
+   */
+  private startRealProgress(job: number): void {
+    this.stopRealProgress();
+    // 时间爬必须让位：两套同时写 `progressPct` 会让读数又变成「按时间跳」。
+    this.stopCreep();
+    const startedAt = Date.now();
+    const floorPct = this.progressPct;
+    const expectMs = EditorVM.lastRenderMs > 0 ? EditorVM.lastRenderMs : EditorVM.DEFAULT_RENDER_MS;
+    this.realProgressTimer = setInterval(() => {
+      if (job !== this.jobSeq) return;
+      // 引擎快照仍要读：`null` 说明这一帧已经收尾（或还没起来），此时不再推进。
+      const p = renderProgress(this.token);
+      if (p === null) return;
+      const frac = Math.min(0.98, (Date.now() - startedAt) / expectMs);
+      const next = Math.max(floorPct, 45 + 53 * frac);
+      if (next > this.progressPct) this.progressPct = Math.min(98, next);
+    }, 120);
+  }
+
+  /** 渲染结束后把本次实测时长并入 EMA（`0.5` 权重：换图/换档后两三帧内就跟上）。 */
+  private noteRenderMs(elapsedMs: number): void {
+    if (!(elapsedMs > 200) || elapsedMs > 60000) return;
+    EditorVM.lastRenderMs = EditorVM.lastRenderMs > 0
+      ? Math.round(0.5 * EditorVM.lastRenderMs + 0.5 * elapsedMs)
+      : Math.round(elapsedMs);
+  }
+
+  private stopRealProgress(): void {
+    if (this.realProgressTimer >= 0) {
+      clearInterval(this.realProgressTimer);
+      this.realProgressTimer = -1;
+    }
+  }
+
+  /**
+   * v0.54.0 / B2：把在途的那一帧真正打停（不是只作废任务号）。
+   * 只对**本项目当前会话**生效（native 侧按 token 过滤），所以导出/批量的渲染不会被误伤。
+   */
+  private cancelInflight(): void {
+    if (this.inflightRender === null || this.token.length === 0) return;
+    if (cancelRender(this.token)) {
+      LogService.append(this.logPath, 'render', 'cancel requested for inflight render');
+    }
+  }
+
   private messageOf(error: Error): string {
     return error.message;
+  }
+
+  /**
+   * 清掉由 `fail()` 留下的失败提示。`notice` 已被别的来源改写时只忘掉记号、不动文案。
+   */
+  private clearFailNotice(): void {
+    if (this.failNotice.length === 0) return;
+    this.notice = noticeAfterSuccess(this.notice, this.failNotice);
+    this.failNotice = '';
+    // 去重窗口一并重来：成功之后再失败是一次新的失败，要重新播报。
+    this.lastFailKey = '';
+    this.lastFailAt = 0;
   }
 
   private fail(stage: string, message: string, logPath: string): void {
@@ -4997,7 +5903,9 @@ export class EditorVM {
     if (shouldAnnounceFailure(this.lastFailKey, key, this.lastFailAt, now)) {
       this.lastFailKey = key;
       this.lastFailAt = now;
-      this.notice = message;
+      // BUG-B：状态行不贴引擎英文原话（原话在下面的日志和诊断面板里），走 `friendlyError`。
+      this.failNotice = friendlyError(message);
+      this.notice = this.failNotice;
     }
     LogService.append(logPath, stage, `FAILED ${message}`);
     // F5：overscan 拒片没有独立回调，只能从 `set_params` / `render` 的 error 文本里识别。
@@ -5037,7 +5945,13 @@ function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
   return a.filmId === b.filmId && a.paperId === b.paperId && samePrint(a.print, b.print) &&
     sameShoot(a.shoot, b.shoot) && sameFrame(a.frame, b.frame) && sameGrade(a.grade, b.grade) &&
     sameLocalAdjust(a.localAdjust, b.localAdjust) &&
-    sameGeometry(a.geometry, b.geometry);
+    sameGeometry(a.geometry, b.geometry) &&
+    // 审计 L：LGG / 曲线 / HSL 与六杆是同一个提交单元，漏比会把「只动了曲线」判成没变。
+    sameLgg(parseLgg(a.lgg), parseLgg(b.lgg)) && sameCurves(parseCurves(a.curves), parseCurves(b.curves)) &&
+    sameHsl(parseHsl(a.hsl), parseHsl(b.hsl)) &&
+    // v0.55.0：宽容度曲线与手调中性标志也在快照里（老快照缺项按默认 / false 比）。
+    latitudeCurveOr(a.latitudeCurve) === latitudeCurveOr(b.latitudeCurve) &&
+    (a.neutralManual === true) === (b.neutralManual === true);
 }
 
 /** 两份 `{...}` delta 拼成一份：印相层与前期层的 key 不重叠。 */
@@ -5048,15 +5962,8 @@ function mergeDelta(a: string, b: string): string {
   return `{${parts.join(',')}}`;
 }
 
-/**
- * 引擎默认的宽容度"解算键"（`src/core/params.hpp:298-314`）。
- * 为什么要在 app 里再写一份：撤销测量时必须把它们**显式**写回默认值，
- * 只把 room 归 0 的话引擎里还是上次拟合的 knee——「所有 scene_latitude_* 归零」
- * 这条验收就只剩一半（画面倒是一样，room=0 时那一侧本来就不作用）。
- */
-const LATITUDE_DEFAULT_CURVE_DELTA: string =
-  '{"scene_latitude_norm":"power","scene_latitude_highlight_knee":2.0000,' +
-    '"scene_latitude_shadow_knee":-2.0000,"scene_latitude_max_lift":4.0000}';
+// `LATITUDE_DEFAULT_CURVE_DELTA` / `isLatitudeCurve` 已移到 `model/editorDefaults.ets`
+// （重置的默认状态、快照兼容与这里共用同一份，Node 单测可直接跑）。
 
 /** 启动时的 SHOOT 初值：默认胶片的 profile 默认颗粒/光晕。 */
 function dateStamp(now: Date): string {

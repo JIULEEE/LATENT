@@ -1,4 +1,6 @@
 #include "pipeline.hpp"
+#include "keystone.hpp"
+#include "scanner_blur.hpp"
 #include "timer.hpp"
 #include "halation_psf.hpp"
 #ifndef __APPLE__
@@ -682,18 +684,25 @@ bool Pipeline::node_geometry(const Image& in, Image& out, std::string& error) {
     const uint32_t ch = turns % 2 == 0 ? oh : ow;
 
     const double a = g.rotation_deg * 3.14159265358979323846 / 180.0;
-    const double vals[8] = {
+    // The four-corner warp, in the same coordinate space the crop values are
+    // expressed in: an output position normalised to the (uncropped) frame.
+    // The homography maps that position back to the source, so the output
+    // keeps its size and the black corners fall to `geometry_crop_*`.
+    const Homography hm = keystone_homography(g.keystone);
+    const bool use_h = !g.keystone.is_identity() && keystone_valid(g.keystone);
+    const double vals[17] = {
         g.crop_w * double(in.w) / double(cw), g.crop_h * double(in.h) / double(ch),
         g.crop_w * double(in.w) / 2.0, g.crop_h * double(in.h) / 2.0,
         (g.crop_x + g.crop_w / 2.0) * double(in.w) - 0.5,
         (g.crop_y + g.crop_h / 2.0) * double(in.h) - 0.5,
         std::cos(a), std::sin(a),
+        hm.m[0], hm.m[1], hm.m[2], hm.m[3], hm.m[4], hm.m[5], hm.m[6], hm.m[7], hm.m[8],
     };
     // Each constant as a (hi, lo) float pair: the kernel carries the pixel
     // mapping as a double-float because a float32 coordinate on an 8k axis is
     // off by half a pixel at the far edge.
-    float consts[16];
-    for (int i = 0; i < 8; ++i) {
+    float consts[34];
+    for (int i = 0; i < 17; ++i) {
         consts[2 * i] = float(vals[i]);
         consts[2 * i + 1] = float(vals[i] - double(consts[2 * i]));
     }
@@ -703,10 +712,10 @@ bool Pipeline::node_geometry(const Image& in, Image& out, std::string& error) {
     out.buf = gpu_->alloc(out.bytes(), error);
     if (!out.buf) return false;
     const uint32_t flips = (g.flip_h ? 1u : 0u) | (g.flip_v ? 2u : 0u);
-    const uint32_t meta[6] = {in.h, in.w, oh, ow, turns, flips};
+    const uint32_t meta[7] = {in.h, in.w, oh, ow, turns, flips, use_h ? 1u : 0u};
     return gpu_->dispatch("spk_geometry_resample_df",
                           {gpu::Arg::buf(in.buf), gpu::Arg::buf(g_buf),
-                           gpu::Arg::inline_bytes(meta, 6), gpu::Arg::buf(out.buf)},
+                           gpu::Arg::inline_bytes(meta, 7), gpu::Arg::buf(out.buf)},
                           out.pixels(), error);
 }
 
@@ -716,14 +725,21 @@ bool Pipeline::resample_stretch(const Image& in, uint32_t w, uint32_t h, Image& 
     // The same double-float mapping `node_geometry` uploads, with the crop set
     // to the whole picture and no turn or flip: source = (in/out) * (i + 0.5)
     // - 0.5, i.e. the cropped picture stretched over the frame.
-    const double vals[8] = {
+    const double vals[17] = {
         double(in.w) / double(w), double(in.h) / double(h),
         double(in.w) / 2.0, double(in.h) / 2.0,
         double(in.w) / 2.0 - 0.5, double(in.h) / 2.0 - 0.5,
         1.0, 0.0,
+        // Keystone is off on this path: the overscan frame is written before
+        // the picture is stretched over it, and the warp belongs to the user's
+        // geometry, not to the gate. The pairs still travel so both shader
+        // call sites share one packing.
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,
     };
-    float consts[16];
-    for (int i = 0; i < 8; ++i) {
+    float consts[34];
+    for (int i = 0; i < 17; ++i) {
         consts[2 * i] = float(vals[i]);
         consts[2 * i + 1] = float(vals[i] - double(consts[2 * i]));
     }
@@ -732,10 +748,10 @@ bool Pipeline::resample_stretch(const Image& in, uint32_t w, uint32_t h, Image& 
     out.h = h; out.w = w; out.c = 3;
     out.buf = gpu_->alloc(out.bytes(), error);
     if (!out.buf) return false;
-    const uint32_t meta[6] = {in.h, in.w, h, w, 0u, 0u};
+    const uint32_t meta[7] = {in.h, in.w, h, w, 0u, 0u, 0u};
     return gpu_->dispatch("spk_geometry_resample_df",
                           {gpu::Arg::buf(in.buf), gpu::Arg::buf(g_buf),
-                           gpu::Arg::inline_bytes(meta, 6), gpu::Arg::buf(out.buf)},
+                           gpu::Arg::inline_bytes(meta, 7), gpu::Arg::buf(out.buf)},
                           out.pixels(), error);
 }
 
@@ -1097,7 +1113,15 @@ double Pipeline::lens_blur_sigma() const {
 }
 
 double Pipeline::scanner_blur_sigma() const {
-    return params_.scanner.lens_blur;
+    // `scanner_lens_blur` is pixels *at the live tier's default long edge*
+    // (kScannerBlurRefEdge), scaled to this render's, so the blur is the same
+    // fraction of the frame on the canvas and in the export. It used to be raw
+    // pixels at every tier: what the user tuned on the 1600 px canvas came out
+    // ~2x sharper on a 3400 px export. The reference is the preview, not the
+    // full tier (unlike `unsharp_sigma`), because the preview is where the
+    // value is chosen -- the canvas keeps its look and the export follows it.
+    // No frame yet (a pipeline never given a pitch): the raw value, as before.
+    return scanner_blur_sigma_px(params_.scanner.lens_blur, source_long_edge_);
 }
 
 double Pipeline::unsharp_sigma() const {
@@ -2188,7 +2212,12 @@ bool Pipeline::node_local_adjust(const Image& in, Image& out, std::string& error
     // bit-identical to the pre-FR-16 engine. An unknown shape is also the
     // identity: shape 0/1 are the linear mask, 2 is radial, and anything else
     // must not touch a single pixel.
-    if (!io.local_adjust_active || io.local_adjust_ev == 0.0) { out = in; return true; }
+    // Neutral in *both* axes is the exact identity: FR-30 added colour next to
+    // the gain, so "off" now means the gain and both colour axes are zero.
+    const bool colour_neutral = io.local_adjust_temp == 0.0 && io.local_adjust_sat == 0.0;
+    if (!io.local_adjust_active || (io.local_adjust_ev == 0.0 && colour_neutral)) {
+        out = in; return true;
+    }
     if (io.local_mask_shape != 0 && io.local_mask_shape != 1 &&
         io.local_mask_shape != 2) { out = in; return true; }
     if (in.c != 3) {
@@ -2196,10 +2225,13 @@ bool Pipeline::node_local_adjust(const Image& in, Image& out, std::string& error
         return false;
     }
     Timer t(this, "filming.expose.local_adjust");
-    const float p[9] = {float(io.local_adjust_ev),  float(io.local_mask_angle),
+    // p[9]/p[10] are FR-30's colour axes: the kernel reads them only when they
+    // are non-zero, so the exposure-only path stays byte-identical.
+    const float p[11] = {float(io.local_adjust_ev),  float(io.local_mask_angle),
                         float(io.local_mask_length), float(io.local_mask_feather),
                         float(io.local_mask_center_x), float(io.local_mask_center_y),
-                        float(io.local_mask_shape), float(in.w), float(in.h)};
+                        float(io.local_mask_shape), float(in.w), float(in.h),
+                        float(io.local_adjust_temp), float(io.local_adjust_sat)};
     gpu::BufferRef p_buf = gpu_->upload(p, sizeof p, error);
     if (!p_buf) return false;
     if (!alloc_like(in, out, error)) return false;

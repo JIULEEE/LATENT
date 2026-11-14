@@ -93,7 +93,7 @@ ok('delta 里出现的键名全部存在于引擎', () => {
   const steps = [['overscan_active', true], ['overscan_format', '120_6x6'], ['overscan_holes', 'black'],
     ['overscan_leaks', 2], ['overscan_fog', 3], ['overscan_edge_text', 'KODAK'],
     ['overscan_frame_number', 12], ['overscan_camera_seed', 7], ['overscan_frame_seed', 9],
-    ['date_imprint_active', true], ['date_imprint_text', "'26 10 1"], ['date_imprint_style', 'led'],
+    ['date_imprint_active', true], ['date_imprint_text', "'26 10 1"], ['date_imprint_style', 'dots'],
     ['date_imprint_corner', 'bl'], ['date_imprint_ev', 1.5], ['date_imprint_size', 2.0],
     ['date_imprint_placement', 'rebate'], ['date_imprint_inset_x', 4.5], ['date_imprint_inset_y', 1.2],
     // v0.49.0：135 半格双帧（先切回 135_half，否则 withFrame 会按规则清掉 pair）。

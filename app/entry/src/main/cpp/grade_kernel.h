@@ -38,6 +38,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+// v0.54.1 / B6：调色按行分给多个线程（见 rgba16_to_rgba8 尾部注释）。
+#include <thread>
+#include <vector>
 
 namespace latent_grade {
 
@@ -66,6 +69,17 @@ struct Grade {
                           {0.0, 0.25, 0.5, 0.75, 1.0},
                           {0.0, 0.25, 0.5, 0.75, 1.0},
                           {0.0, 0.25, 0.5, 0.75, 1.0}};
+    /**
+     * 控制点的 x（v0.55.0）。界面允许横向拖控制点，原先 ArkTS 把曲线重采样到 5 个等距 x 再下发，
+     * 挪过 x 的点两侧会偏（实测最大 0.17）。现在 x 原样下发，`curve_at()` 用与 ArkTS
+     * `evalCurve()` 相同的分段线性公式求值——界面画的那条线就是 LUT 里的那条线。
+     * 默认 = 等距网格，只写 `curve` 不写 `curve_x` 的调用方（旧 20 个数的 ABI、宿主测试）行为不变。
+     * 约束：x[0] = 0、x[4] = 1、严格递增（NAPI `read_curves()` 负责夹）。
+     */
+    double curve_x[4][5] = {{0.0, 0.25, 0.5, 0.75, 1.0},
+                            {0.0, 0.25, 0.5, 0.75, 1.0},
+                            {0.0, 0.25, 0.5, 0.75, 1.0},
+                            {0.0, 0.25, 0.5, 0.75, 1.0}};
     /**
      * HSL 八带（v0.41.0 / Sprint B2-3）：8 个色带 × {色相偏移(度 ±30), 饱和(−100…100),
      * 明度(−100…100)}。带顺序 = 红/橙/黄/绿/青/蓝/紫/品红，中心色相 0/30/60/120/180/240/280/320。
@@ -98,7 +112,9 @@ inline void normalise(Grade* g) {
     }
     for (int ch = 0; ch < 4 && !on; ++ch) {
         for (int i = 0; i < 5 && !on; ++i) {
-            on = std::fabs(g->curve[ch][i] - double(i) * 0.25) > 1e-6;
+            // 中性 = 每个控制点都在对角线上（y = x）。等距网格时与旧判据 `y - i*0.25` 完全相同；
+            // 挪过 x 但仍在对角线上的曲线也是恒等，同样短路。
+            on = std::fabs(g->curve[ch][i] - g->curve_x[ch][i]) > 1e-6;
         }
     }
     for (int b = 0; b < 8 && !on; ++b) {
@@ -168,6 +184,12 @@ struct Tap {
                           {0.0, 0.25, 0.5, 0.75, 1.0},
                           {0.0, 0.25, 0.5, 0.75, 1.0},
                           {0.0, 0.25, 0.5, 0.75, 1.0}};
+    double curve_x[4][5] = {{0.0, 0.25, 0.5, 0.75, 1.0},
+                            {0.0, 0.25, 0.5, 0.75, 1.0},
+                            {0.0, 0.25, 0.5, 0.75, 1.0},
+                            {0.0, 0.25, 0.5, 0.75, 1.0}};
+    /** 该通道的 x 是否就是等距网格：是 ⇒ 走旧的等距公式，旧曲线的输出逐字节不变。 */
+    bool curve_grid[4] = {true, true, true, true};
     bool do_curve = false;
     bool do_lift = false;
     bool do_gamma = false;
@@ -237,7 +259,9 @@ inline Tap make_tap(const Grade& a) {
     for (int ch = 0; ch < 4; ++ch) {
         for (int i = 0; i < 5; ++i) {
             t.curve[ch][i] = a.curve[ch][i];
-            t.do_curve = t.do_curve || std::fabs(t.curve[ch][i] - double(i) * 0.25) > 1e-6;
+            t.curve_x[ch][i] = a.curve_x[ch][i];
+            t.curve_grid[ch] = t.curve_grid[ch] && std::fabs(t.curve_x[ch][i] - double(i) * 0.25) <= 1e-9;
+            t.do_curve = t.do_curve || std::fabs(t.curve[ch][i] - t.curve_x[ch][i]) > 1e-6;
         }
     }
     // HSL：这里再夹一次量纲（NAPI 已夹过，宿主测试与内部调用方不一定夹）。
@@ -289,12 +313,13 @@ inline double tone_at(double c, const Tap& t, int channel) {
 }
 
 /**
- * 单点求值：5 个等距控制点（x = 0/0.25/0.5/0.75/1）上的**单调分段线性**插值。
+ * 等距网格上的单点求值：5 个等距控制点（x = 0/0.25/0.5/0.75/1）上的**单调分段线性**插值。
+ * v0.39.0 起的原公式，一个字都没动——x 没挪过的曲线继续走它。
  * ★ 只在建表时调用（3×4096×2 次），每像素零成本。
  * ★ 越界的 x 夹到 [0,1]：`quantise` 本来就把 <0 / >1 夹住，所以夹在这里不改变 8bit 结果；
  *   中性曲线时 `do_curve=false` 整段跳过，A1 一个字节都不碰。
  */
-inline double curve_at(const double y[5], double x) {
+inline double curve_at_grid(const double y[5], double x) {
     if (x <= 0.0) return y[0];
     if (x >= 1.0) return y[4];
     const double t = x * 4.0;
@@ -302,6 +327,30 @@ inline double curve_at(const double y[5], double x) {
     if (k > 3) k = 3;
     const double f = t - double(k);
     return y[k] + (y[k + 1] - y[k]) * f;
+}
+
+/**
+ * 单点求值（v0.55.0）：5 个控制点 (xs[i], ys[i]) 上的分段线性插值，x 不必等距。
+ * ★ 公式与 ArkTS `model/gradeParams.ets#evalCurve()` **逐行相同**（含 `span > 1e-9` 的退化保护
+ *   与「v ≤ x[k+1] 就落在第 k 段」的分段规则），两端由 `curve_parity_cases.h` 对拍。
+ * ★ 同样只在建表时调用，每像素零成本。
+ */
+inline double curve_at_xy(const double xs[5], const double ys[5], double v) {
+    if (v <= 0.0) return ys[0];
+    if (v >= 1.0) return ys[4];
+    for (int k = 0; k < 4; ++k) {
+        if (v <= xs[k + 1]) {
+            const double span = xs[k + 1] - xs[k];
+            const double f = span > 1e-9 ? (v - xs[k]) / span : 0.0;
+            return ys[k] + (ys[k + 1] - ys[k]) * f;
+        }
+    }
+    return ys[4];
+}
+
+/** 一条通道的曲线求值：x 在等距网格上用旧公式（旧曲线逐字节不变），否则按真实 x。 */
+inline double curve_at(const Tap& t, int ch, double v) {
+    return t.curve_grid[ch] ? curve_at_grid(t.curve[ch], v) : curve_at_xy(t.curve_x[ch], t.curve[ch], v);
 }
 
 /**
@@ -328,8 +377,8 @@ inline Lut make_lut(const Tap& t) {
         for (int ch = 0; ch < 3; ++ch) {
             double v = tone_at(x, t, ch);
             if (t.do_curve) {
-                v = curve_at(t.curve[0], v);      // 主曲线：三通道同时
-                v = curve_at(t.curve[ch + 1], v);  // 单通道曲线
+                v = curve_at(t, 0, v);       // 主曲线：三通道同时
+                v = curve_at(t, ch + 1, v);  // 单通道曲线
             }
             lut.c[ch][i] = float(v);
         }
@@ -507,24 +556,48 @@ inline void rgba16_to_rgba8(const uint16_t* src, uint32_t src_stride_px, uint32_
     const detail::Tap tap = detail::make_tap(g);
     const detail::Lut lut = detail::make_lut(tap);
     constexpr uint32_t kShift = 16 - detail::kLutBits;
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint16_t* srow = src + size_t(y) * stride * 4;
-        unsigned char* drow = dst + size_t(y) * w * 4;
-        for (uint32_t x = 0; x < w; ++x) {
-            // ★ 用三个局部变量而不是 `double c[3]`：数组取地址后 gcc 会把它摆在栈上，
-            //   每像素多出两次存取（宿主反汇编看到 movsd/栈来回倒）。引用参数能被提升到 xmm。
-            double c0 = lut.c[0][srow[x * 4 + 0] >> kShift];
-            double c1 = lut.c[1][srow[x * 4 + 1] >> kShift];
-            double c2 = lut.c[2][srow[x * 4 + 2] >> kShift];
-            detail::apply_tone(c0, c1, c2, tap);
-            // HSL 八带（v0.41.0）：全中性时 do_hsl=false，这一行是一次 bool 判断就返回。
-            detail::apply_hsl(c0, c1, c2, tap);
-            drow[x * 4 + 0] = detail::quantise(c0);
-            drow[x * 4 + 1] = detail::quantise(c1);
-            drow[x * 4 + 2] = detail::quantise(c2);
-            drow[x * 4 + 3] = 255;
+    // v0.54.1 / B6：行是彼此无关的（每像素只读自己那一格、只写自己那一格），
+    // 所以按行切片并行是最安全的那种并行 —— 不需要任何锁，切片边界与写入区间不重叠，
+    // 结果与单线程逐字节相同（A1 的字节判据不受影响：中性路径根本进不到这里）。
+    // 线程数上限 4：手机大核一般 3–4 个，再多只是抢调度；行太少（<64 行）不并行，
+    // 免得线程创建开销盖过收益（小图 / 缩略图）。线程数取 min(4, h/64)，至少 1。
+    const uint32_t threads = std::min<uint32_t>(4u, std::max<uint32_t>(1u, h / 64u));
+    const auto band = [&](uint32_t y0, uint32_t y1) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            const uint16_t* srow = src + size_t(y) * stride * 4;
+            unsigned char* drow = dst + size_t(y) * w * 4;
+            for (uint32_t x = 0; x < w; ++x) {
+                // ★ 用三个局部变量而不是 `double c[3]`：数组取地址后 gcc 会把它摆在栈上，
+                //   每像素多出两次存取（宿主反汇编看到 movsd/栈来回倒）。引用参数能被提升到 xmm。
+                double c0 = lut.c[0][srow[x * 4 + 0] >> kShift];
+                double c1 = lut.c[1][srow[x * 4 + 1] >> kShift];
+                double c2 = lut.c[2][srow[x * 4 + 2] >> kShift];
+                detail::apply_tone(c0, c1, c2, tap);
+                // HSL 八带（v0.41.0）：全中性时 do_hsl=false，这一行是一次 bool 判断就返回。
+                detail::apply_hsl(c0, c1, c2, tap);
+                drow[x * 4 + 0] = detail::quantise(c0);
+                drow[x * 4 + 1] = detail::quantise(c1);
+                drow[x * 4 + 2] = detail::quantise(c2);
+                drow[x * 4 + 3] = 255;
+            }
         }
+    };
+    if (threads <= 1) {
+        band(0, h);
+        return;
     }
+    std::vector<std::thread> pool;
+    pool.reserve(threads - 1);
+    const uint32_t chunk = (h + threads - 1) / threads;
+    for (uint32_t t = 1; t < threads; ++t) {
+        const uint32_t y0 = std::min(h, t * chunk);
+        const uint32_t y1 = std::min(h, y0 + chunk);
+        if (y0 >= y1) break;
+        pool.emplace_back(band, y0, y1);
+    }
+    // 主线程自己领第一段：省一次线程创建，也让「栈热着」的那一段跑在主线程上。
+    band(0, std::min(h, chunk));
+    for (auto& th : pool) th.join();
 }
 
 }  // namespace latent_grade

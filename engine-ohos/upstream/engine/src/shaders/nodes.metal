@@ -333,6 +333,22 @@ kernel void spk_geometry_resample_df(device const float* img [[buffer(0)]],
     df ca = df{g[12], g[13]}, sa = df{g[14], g[15]};
     df fx = df_add(df{g[8], g[9]},  df_sub(df_mul(px, ca), df_mul(py, sa)));
     df fy = df_add(df{g[10], g[11]}, df_add(df_mul(px, sa), df_mul(py, ca)));
+    // Keystone (155-透视与多帧方案.md §3): g[16..33] are the homography's nine
+    // df pairs, row-major, mapping output-normalised to source-normalised.
+    // Flag off skips the block, so the identity render keeps the exact
+    // arithmetic it had before the warp existed.
+    if (meta[6] != 0u) {
+        df nx = df_div(df_add(fx, df{0.5f, 0.0f}), df{(float)SW, 0.0f});
+        df ny = df_div(df_add(fy, df{0.5f, 0.0f}), df{(float)SH, 0.0f});
+        df den = df_add(df_add(df_mul(df{g[32], g[33]}, nx), df_mul(df{g[30], g[31]}, ny)),
+                        df{g[28], g[29]});
+        df sx = df_add(df_add(df_mul(df{g[16], g[17]}, nx), df_mul(df{g[18], g[19]}, ny)),
+                       df{g[20], g[21]});
+        df sy = df_add(df_add(df_mul(df{g[22], g[23]}, nx), df_mul(df{g[24], g[25]}, ny)),
+                       df{g[26], g[27]});
+        fx = df_sub(df_mul_f(df_div(sx, den), (float)SW), df{0.5f, 0.0f});
+        fy = df_sub(df_mul_f(df_div(sy, den), (float)SH), df{0.5f, 0.0f});
+    }
     float w1 = (float)SW - 1.0f, h1 = (float)SH - 1.0f;
     // clamp to edge, then split into an integer base and an exact fraction
     float x0f, y0f, tx, ty;

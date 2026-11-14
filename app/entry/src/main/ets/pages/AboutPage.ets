@@ -9,6 +9,7 @@
  */
 import { bundleManager } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { router } from '@kit.ArkUI';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar } from '../components/GlassTopBar';
 import { EdgeFadeBottom, EdgeFadeTop } from '../components/EdgeFade';
@@ -114,6 +115,30 @@ struct AboutPage {
 
             Column({ space: 2 }) {
               this.keyValue('版本', this.version)
+              // 版本更新记录入口：整行 44vp 热区，右侧 chevron 外包 16×16vp 容器（窄字形审核项）。
+              Row({ space: SPACE.m }) {
+                Text('版本更新记录')
+                  .fontFamily(FONT_FAMILY)
+                  .fontSize(TYPE.bodySize)
+                  .fontColor(DARK.textPrimary)
+                Blank()
+                Stack() {
+                  SymbolGlyph($r('sys.symbol.chevron_right'))
+                    .fontSize(16)
+                    .width(16)
+                    .height(16)
+                    .fontColor([DARK.textTertiary])
+                }
+                .width(16)
+                .height(16)
+                .alignContent(Alignment.Center)
+              }
+              .width('100%')
+              .height(METRICS.touchMin)
+              .alignItems(VerticalAlign.Center)
+              .onClick(() => {
+                router.pushUrl({ url: 'pages/VersionLogPage' });
+              })
             }
             .width('100%')
             .padding(SPACE.l)

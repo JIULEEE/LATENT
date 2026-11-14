@@ -5,6 +5,7 @@
 #ifndef LATENT_LINEAR_INPUT_H_
 #define LATENT_LINEAR_INPUT_H_
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -187,6 +188,22 @@ inline void box_downscale(std::vector<float>* rgb, uint32_t* w, uint32_t* h, uin
     *rgb = std::move(dst);
     *w = nw;
     *h = nh;
+}
+
+// 片门取景（v0.55.0 borderfix）：从 3 通道 float 缓冲里按行拷出一块像素矩形。
+// 为什么在这里裁：引擎的片门形状闸量的是**会话输入图**的形状（overscan.cpp:2251/535），
+// 几何裁切改变不了它；16bit 源又不能退回 ArkTS 的 8bit 缓冲去裁。逐行 memcpy，float 原样，
+// 位深不变。矩形越界 / 为空时返回 false 且不动 dst。
+inline bool crop_rect(const std::vector<float>& rgb, uint32_t w, uint32_t h, uint32_t x, uint32_t y,
+                      uint32_t cw, uint32_t ch, std::vector<float>* dst) {
+    if (cw == 0 || ch == 0 || x >= w || y >= h || cw > w - x || ch > h - y) return false;
+    if (rgb.size() < size_t(w) * h * 3) return false;
+    dst->resize(size_t(cw) * ch * 3);
+    for (uint32_t row = 0; row < ch; ++row) {
+        const float* from = rgb.data() + (size_t(y + row) * w + x) * 3;
+        std::copy(from, from + size_t(cw) * 3, dst->data() + size_t(row) * cw * 3);
+    }
+    return true;
 }
 
 }  // namespace latent_linear

@@ -3,17 +3,20 @@
  * 依赖谁：@kit.AbilityKit、@kit.PerformanceAnalysisKit、@kit.ArkUI、@kit.UIDesignKit。
  * 被谁用：module.json5 的 EntryAbility。
  */
+import { LogService } from '../services/logService';
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { hdsMaterial } from '@kit.UIDesignKit';
 import { IncomingImage, parseIncoming } from '../services/intentService';
 import { saveMockRender } from '../services/debugService';
-import { loadExperimentalUi, loadFabSide, loadImmersiveFullscreen, loadInputSpace } from '../services/debugService';
+import { loadExperimentalUi, loadFabSide, loadImmersiveFullscreen, loadImportOriginal, loadInputSpace } from '../services/debugService';
 import { FAB_SIDE_KEY } from '../services/debugService';
 import { initHandSide, startHoldingWatch, stopHoldingWatch } from '../services/handSide';
 import { applySystemBars, IMMERSIVE_KEY, readCutoutInset } from '../services/systemBars';
 import { normalizeSpace } from '../model/colorSpace';
+import { preferences } from '@kit.ArkData';
+import { IMPORT_LIMIT_PREF_KEY, IMPORT_PREFS_STORE, resolveImportLimit } from '../model/imageBudget';
 
 const DOMAIN = 0xD005;
 const TAG = 'LatentM1';
@@ -99,9 +102,34 @@ export default class EntryAbility extends UIAbility {
     // ★ v0.30.7「自动握持」：读回上一次识别到的手并发布生效侧（fabLeft），
     // 说明：motion 没有同步 getter，这里只能给「上一次的值」，首个事件到了再纠正。
     initHandSide(this.context);
+    // ★ v0.55.0 导入上限三档：冷启动必须在这里回填。此前只有设置页 aboutToAppear 会写，
+    // 用户不进设置页时 `currentImportLimit()` 读不到键 → 一律回落「标准 24MP」，
+    // 选过的「省内存 12MP / 按原始尺寸」重启即失效。
+    this.restoreImportLimit();
     // 冷启动：只记下 uri，跳页等首页消费（窗口还没起来，这里 pushUrl 会丢）。
     this.applyDebugFlags(want);
     this.applyIncoming(want, false);
+  }
+
+  /**
+   * 导入上限回填：与 `imageService.loadImportLimit` 同一个库、同一个键、同一条迁移规则
+   * （常量与 `resolveImportLimit` 都在 model/imageBudget）。这里直接读 preferences 而不 import
+   * imageService，是为了不在 Ability 创建时就把 liblatent.so 拉起来。
+   */
+  private restoreImportLimit(): void {
+    const legacyOriginal = loadImportOriginal(this.context);
+    let stored = '';
+    try {
+      const prefs = preferences.getPreferencesSync(this.context, { name: IMPORT_PREFS_STORE });
+      stored = prefs.getSync(IMPORT_LIMIT_PREF_KEY, '') as string;
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'import limit restore failed: %{public}s', JSON.stringify(e));
+    }
+    const limit = resolveImportLimit(stored, legacyOriginal);
+    AppStorage.setOrCreate<string>('importLimit', limit);
+    AppStorage.setOrCreate<boolean>('importOriginal', limit !== 'memory');
+    hilog.info(DOMAIN, TAG, 'import limit restored=%{public}s stored=%{public}s', limit,
+      stored.length > 0 ? stored : '(none)');
   }
 
   /**
@@ -207,6 +235,8 @@ export default class EntryAbility extends UIAbility {
   onBackground(): void {
     hilog.info(DOMAIN, TAG, 'onBackground → stopHoldingWatch');
     stopHoldingWatch();
+    // v0.54.0：日志缓冲进后台前写盘（后台随时可能被系统回收）。
+    LogService.flushAll();
   }
 
   /** 暗底 App 必须自己改窗口底色，否则底部手势条区域与回弹都会露白。 */

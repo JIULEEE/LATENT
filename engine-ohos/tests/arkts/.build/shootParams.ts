@@ -40,7 +40,9 @@ export type ShootKey =
   | 'auto_exposure_method'
   | 'overscan_f_number'
   // v0.49.x：印相 EDR（引擎键 extended_dynamic_range，PRINT 层布尔）。
-  | 'extended_dynamic_range';
+  | 'extended_dynamic_range'
+  // v0.52.x：镜头彩色滤镜（引擎键 camera_filter，SHOOT 层字符串，见 model/cameraFilters）。
+  | 'camera_filter';
 
 export interface ShootParams {
   grain_active: boolean;
@@ -74,6 +76,8 @@ export interface ShootParams {
   overscan_f_number: number;
   /** 高动态范围（`print_render.edr_enabled`）：走 EDR 管线，需相纸有 edr_tone_map 标定。 */
   extended_dynamic_range: boolean;
+  /** 镜头彩色滤镜（`camera.filter`）：'' = 无滤镜，其余为 Wratten 名（w8…w58）。 */
+  camera_filter: string;
 }
 
 export interface ShootParamSpec extends SliderSpec {
@@ -106,7 +110,9 @@ export const NEUTRAL_SHOOT: ShootParams = {
   auto_exposure_method: 'center_weighted',
   overscan_f_number: 0,
   // EDR 默认关：没有 edr_tone_map 的相纸打开会直接渲染失败。
-  extended_dynamic_range: false
+  extended_dynamic_range: false,
+  // 空串 = 无滤镜；引擎默认也是空串，所以新会话可以不下发这个键。
+  camera_filter: ''
 };
 
 /** 顺序即展开后的顺序：颗粒量、光晕量、光晕提升、耦合量。 */
@@ -399,6 +405,7 @@ export function getShoot(params: ShootParams, key: ShootKey): number | boolean |
   if (key === 'auto_exposure_method') return params.auto_exposure_method;
   if (key === 'overscan_f_number') return params.overscan_f_number;
   if (key === 'extended_dynamic_range') return params.extended_dynamic_range;
+  if (key === 'camera_filter') return params.camera_filter;
   return params.scene_latitude_rolloff;
 }
 
@@ -475,7 +482,8 @@ export function withShoot(params: ShootParams, key: ShootKey, value: number | bo
     auto_exposure_method: key === 'auto_exposure_method' ? text : params.auto_exposure_method,
     overscan_f_number: key === 'overscan_f_number' ? amount : params.overscan_f_number,
     extended_dynamic_range:
-      key === 'extended_dynamic_range' ? flag : params.extended_dynamic_range
+      key === 'extended_dynamic_range' ? flag : params.extended_dynamic_range,
+    camera_filter: key === 'camera_filter' ? text : params.camera_filter
   };
 }
 
@@ -507,7 +515,9 @@ export function shootDefaultsFor(film: FilmStock): ShootParams {
     film_format_mm: 35.0,
     auto_exposure_method: 'center_weighted',
     overscan_f_number: 0,
-    extended_dynamic_range: false
+    extended_dynamic_range: false,
+    // 滤镜不跟胶片走：换胶片时保持无滤镜（与引擎默认一致）。
+    camera_filter: ''
   };
 }
 
@@ -545,7 +555,8 @@ export function normalizeShoot(raw: ShootParams): ShootParams {
     auto_exposure_method: raw.auto_exposure_method ?? base.auto_exposure_method,
     overscan_f_number: raw.overscan_f_number ?? base.overscan_f_number,
     extended_dynamic_range:
-      raw.extended_dynamic_range ?? base.extended_dynamic_range
+      raw.extended_dynamic_range ?? base.extended_dynamic_range,
+    camera_filter: raw.camera_filter ?? base.camera_filter
   };
 }
 
@@ -570,7 +581,8 @@ export function sameShoot(a: ShootParams, b: ShootParams): boolean {
     Math.abs(a.film_format_mm - b.film_format_mm) < 1e-6 &&
     a.auto_exposure_method === b.auto_exposure_method &&
     Math.abs(a.overscan_f_number - b.overscan_f_number) < 1e-6 &&
-    a.extended_dynamic_range === b.extended_dynamic_range;
+    a.extended_dynamic_range === b.extended_dynamic_range &&
+    a.camera_filter === b.camera_filter;
 }
 
 /** 只发变化过的 key：连续动多个开关时 80 ms 防抖把它们合并成一次 delta。 */
@@ -640,6 +652,10 @@ export function shootDelta(next: ShootParams, prev: ShootParams): string {
   if (next.extended_dynamic_range !== prev.extended_dynamic_range) {
     parts.push(`"extended_dynamic_range":${next.extended_dynamic_range}`);
   }
+  // 滤镜：选回「无滤镜」也要下发空串，否则引擎会保留上一档。
+  if (next.camera_filter !== prev.camera_filter) {
+    parts.push(`"camera_filter":"${next.camera_filter}"`);
+  }
   return `{${parts.join(',')}}`;
 }
 
@@ -685,5 +701,11 @@ export function shootJson(params: ShootParams): string {
     `"antihalation_removed":${params.antihalation_removed},` +
     `"film_format_mm":${params.film_format_mm.toFixed(4)},` +
     `"auto_exposure_method":"${params.auto_exposure_method}",` +
-    `"overscan_f_number":${params.overscan_f_number.toFixed(4)}}`;
+    `"overscan_f_number":${params.overscan_f_number.toFixed(4)},` +
+    // v0.54.0 审计 A3：EDR 原来只在增量 shootDelta 里有，重建/批量/配方预览都按「关」渲。
+    `"extended_dynamic_range":${params.extended_dynamic_range},` +
+    // v0.54.0 审计 A4：无滤镜也要发空串（引擎 is_known_camera_filter('') 为真）。
+    // 原来省略这个键，复用会话时撤销/套配方去掉滤镜，引擎仍停在上一档。
+    `"camera_filter":"${params.camera_filter}"` +
+    '}';
 }

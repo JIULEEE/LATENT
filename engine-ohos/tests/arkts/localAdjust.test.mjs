@@ -41,12 +41,14 @@ function eq(a, b, label) {
 const LOCAL_KEYS = [
   'local_adjust_active', 'local_mask_shape', 'local_mask_center_x',
   'local_mask_center_y', 'local_mask_angle', 'local_mask_length',
-  'local_mask_feather', 'local_adjust_ev'
+  'local_mask_feather', 'local_adjust_ev', 'local_adjust_temp', 'local_adjust_sat'
 ];
 
-ok('中性：完整 JSON 为空，不出现任何 LOCAL 键', () => {
-  eq(L.localJson(L.NEUTRAL_LOCAL_ADJUST), '{}');
-  for (const key of LOCAL_KEYS) {
+// v0.54.0 审计 A5：原断言「中性 → '{}'」正是 bug 本身——复用会话撤销「打开局部」后，
+// 全量同步发 '{}' 让引擎停在 active=true。改为：关闭态只发一个 active:false，其余七键不发。
+ok('中性：完整 JSON 只有 local_adjust_active:false（复用会话必须能关掉）', () => {
+  eq(L.localJson(L.NEUTRAL_LOCAL_ADJUST), '{"local_adjust_active":false}');
+  for (const key of LOCAL_KEYS.filter((k) => k !== 'local_adjust_active')) {
     assert.equal(L.localJson(L.NEUTRAL_LOCAL_ADJUST).includes(key), false);
   }
 });
@@ -55,7 +57,7 @@ ok('从未开启 → 关闭：delta 为空（零开销）', () => {
   eq(L.localDelta(L.NEUTRAL_LOCAL_ADJUST, L.NEUTRAL_LOCAL_ADJUST), '{}');
 });
 
-ok('开启：8 个键一次写全，键名与引擎逐字一致', () => {
+ok('开启：10 个键一次写全，键名与引擎逐字一致', () => {
   const on = L.withLocalAdjust(L.NEUTRAL_LOCAL_ADJUST, 'active', true);
   const obj = JSON.parse(L.localJson(on));
   eq(Object.keys(obj).sort(), LOCAL_KEYS.slice().sort());
@@ -134,7 +136,8 @@ ok('脏数据夹取到规格范围', () => {
   eq(dirty.angle, 180);
   eq(dirty.length, 0.02);
   eq(dirty.feather, 1);
-  eq(dirty.ev, -8);
+  // v0.54.0 审计 F5：夹取范围与 UI 滑杆一致（-3…3 EV），原来是引擎的 -8…8。
+  eq(dirty.ev, -3);
 });
 
 ok('撤销回退：快照深拷贝后能恢复开启状态与六个参数', () => {

@@ -7,8 +7,10 @@
  * UI 线程只 await Promise，否则首屏会卡住三次心跳。
  */
 import { taskpool } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import latent from 'liblatent.so';
 import { logRender } from './engineLog';
+import { regradeCacheTag } from '../model/renderLifecycle';
 import {
   CubeReport,
   DiReport,
@@ -22,6 +24,7 @@ import {
   RenderParams,
   RenderReport,
   SceneLatitudeReport,
+  RenderProgress,
   SetParamsReport,
   SolveReport,
   TiffPrepareReport
@@ -51,14 +54,69 @@ export async function initEngine(resourcesDir: string): Promise<InitReport> {
   return JSON.parse(text) as InitReport;
 }
 
+/**
+ * v0.54.1 / B4：首页空闲时先把引擎 create+warm_up（实测约 1 s）跑掉。
+ *
+ * native 侧 `engineInit` 是幂等的（`napi_init.cpp` 里 `if (g_engine != nullptr) return g_init_json;`），
+ * 所以预热之后再进编辑器，`initEngine` 只是 taskpool 里的一次早退。
+ * 失败不缓存（下次真正进编辑器还会重试），也不弹任何提示 —— 预热是纯优化。
+ */
+let prewarmPromise: Promise<void> | null = null;
+
+export function prewarmEngine(resourcesDir: string): Promise<void> {
+  if (prewarmPromise !== null) return prewarmPromise;
+  prewarmPromise = initEngine(resourcesDir).then((report: InitReport): void => {
+    // hilog 的格式串只认 `%{public}s`：`%{public}.1f` 会被原样打出来（真机日志里是 `create=}.1f`），
+    // 所以数值先 toFixed 再当字符串传。
+    hilog.info(0xD005, 'LatentM1', 'engine prewarm done ok=%{public}s create=%{public}s',
+      `${report.ok}`, (report.create_ms ?? 0).toFixed(1));
+    if (!report.ok) prewarmPromise = null;
+  }).catch((): void => {
+    prewarmPromise = null;
+  });
+  return prewarmPromise;
+}
+
 export function engineStatus(): InitReport {
   assertNative();
   return JSON.parse(latent.engineStatus()) as InitReport;
 }
 
+@Concurrent
+function engineStatusTask(): string {
+  return latent.engineStatus();
+}
+
+/**
+ * v0.55.0 审计 10b：`engineStatus` 在 native 里同样要拿 `g_mu`（`napi_init.cpp` EngineStatus）。
+ * 首页预热 `engineInit` 整段持锁约 1 s，这时用户进批量 / 市场 / 配方抽屉，UI 线程同步调一次
+ * 就卡到预热结束。批量与两个预览服务改用这个：在 TaskPool 里等锁，UI 线程只拿 Promise。
+ */
+export async function engineStatusAsync(): Promise<InitReport> {
+  assertNative();
+  const text = await taskpool.execute(engineStatusTask) as string;
+  return JSON.parse(text) as InitReport;
+}
+
 export function memoryReport(): MemoryReport {
   assertNative();
   return JSON.parse(latent.memoryReport()) as MemoryReport;
+}
+
+@Concurrent
+function memoryReportTask(): string {
+  return latent.memoryReport();
+}
+
+/**
+ * v0.54.0 性能审计 1.4：`memoryReport` 在 native 里要拿全局锁 `g_mu`，而后台的胶片卡 / 配方预览
+ * 渲染整段持锁。编辑器每出一帧在 UI 线程同步调一次，就会把界面冻住到后台那一帧渲完。
+ * 编辑器改用这个：在 TaskPool 里等锁，UI 线程只拿 Promise。
+ */
+export async function memoryReportAsync(): Promise<MemoryReport> {
+  assertNative();
+  const text = await taskpool.execute(memoryReportTask) as string;
+  return JSON.parse(text) as MemoryReport;
 }
 
 /**
@@ -247,18 +305,22 @@ export async function prepareRawNative(
 }
 
 @Concurrent
-export function openSessionLinearTask(token: string, params: string, logPath: string): string {
-  return latent.openSessionLinear(token, params, logPath);
+export function openSessionLinearTask(token: string, params: string, logPath: string,
+  cropRect: string): string {
+  return cropRect.length > 0 ? latent.openSessionLinear(token, params, logPath, cropRect)
+    : latent.openSessionLinear(token, params, logPath);
 }
 
 /** 用 `prepare` 留下的缓冲开会话：参数顺序与 `openSession` 不同，别混。 */
 export async function openSessionLinear(
   token: string,
   logPath: string,
-  params: RenderParams
+  params: RenderParams,
+  cropRect: string = ''
 ): Promise<OpenReport> {
+  // `cropRect`（"x,y,w,h" 像素）= 片门取景：native 在进引擎前从 float 缓冲里裁出，位深不变。
   const text = await taskpool.execute(
-    openSessionLinearTask, token, paramsJson(params), logPath) as string;
+    openSessionLinearTask, token, paramsJson(params), logPath, cropRect) as string;
   return JSON.parse(text) as OpenReport;
 }
 
@@ -298,7 +360,7 @@ export async function setSessionParams(token: string, delta: string): Promise<Se
  * 调色参数过线程边界时永远是数字数组：
  * - `grade`：**长度 6**（下标见 `model/gradeParams.GRADE_KEYS`）；
  * - `lgg`（v0.38.0）：**长度 9**（lift R/G/B, gamma R/G/B, gain R/G/B，见 `LGG_KEYS`）；
- * - `curves`（v0.39.0）：**长度 20**（rgb 5 + r 5 + g 5 + b 5，见 `curveToArray()`）；
+ * - `curves`：**长度 40**（rgb / r / g / b 各 5 个控制点的 x,y 交错，v0.55.0，见 `curveToArray()`；native 仍收 v0.39.0 的 20 个 y）；
  * - `hsl`（v0.41.0）：**长度 24**（八带 × 色相/饱和/明度，见 `hslToArray()`）。
  * ★ 为什么用数组不用对象：taskpool 与 NAPI 两跳都要序列化，数组是最不容易走神的形态；
  *   全中性时也照发（native 靠 `enabled` 短路，应用层不做"省一次传输"的优化）。
@@ -314,9 +376,21 @@ export function sessionRenderTask(
   grade: number[] = [],
   lgg: number[] = [],
   curves: number[] = [],
-  hsl: number[] = []
+  hsl: number[] = [],
+  inMemory: boolean = false
 ): string {
-  return latent.render(token, tier, reprint, logPath, grade, lgg, curves, hsl);
+  return latent.render(token, tier, reprint, logPath, grade, lgg, curves, hsl, inMemory);
+}
+
+/**
+ * v0.54.1 / B3：取走 live 帧的原始 RGBA8（不读盘）。
+ * 与 `renderSession(..., inMemory=true)` 成对使用：native 在渲染里把帧留在内存，
+ * 这里零拷贝拿出来直接喂 `image.createPixelMapSync`。
+ * 为什么在 TaskPool 之外：`takeFrame` 只做一次指针交接（不碰 `g_mu` 之外的像素），
+ * 放主线程调用不会卡；真正的拷贝发生在 `createPixelMapSync` 内部，一次而非两次。
+ */
+export function takeLiveFrame(token: string): ArrayBuffer | null {
+  return latent.takeFrame(token);
 }
 
 export async function renderSession(
@@ -327,17 +401,50 @@ export async function renderSession(
   grade: number[] = [],
   lgg: number[] = [],
   curves: number[] = [],
-  hsl: number[] = []
+  hsl: number[] = [],
+  inMemory: boolean = false
 ): Promise<RenderReport> {
   const started = Date.now();
   const text =
     await taskpool.execute(sessionRenderTask, token, tier, reprint, logPath, grade, lgg, curves,
-      hsl) as string;
+      hsl, inMemory) as string;
   const report = parseRender(text);
   // F5：`hdc shell hilog -T LatentEngine` 的 render 判据就在这里取证。
   logRender(`render:${tier}${reprint ? ':reprint' : ''}${report.ok ? '' : ':fail'}`,
     report.elapsed_ms ?? (Date.now() - started));
   return report;
+}
+
+/** `latent.cancelRender` 的回包。 */
+interface CancelReport {
+  ok?: boolean;
+  cancelled?: boolean;
+  stage?: string;
+}
+
+/**
+ * v0.54.0 / B1：渲染**进行中**读引擎的真实进度。
+ *
+ * 为什么不进 taskpool：这是 UI 线程每 150 ms 一次的轻量读（native 只做一次快照拷贝 +
+ * 一个 JSON 序列化），走 taskpool 反而多两跳队列与两次字符串跨线程拷贝。native 侧
+ * 刻意不拿渲染那把 `g_mu`，所以这个同步调用**不会**被在途渲染堵住。
+ * 没有在途渲染（`ok:false, stage:'idle'`）时返回 null，调用方保留上一帧进度。
+ */
+export function renderProgress(token: string): RenderProgress | null {
+  assertNative();
+  const report: RenderProgress = JSON.parse(latent.renderProgress(token)) as RenderProgress;
+  if (report.ok !== true) return null;
+  return report;
+}
+
+/**
+ * v0.54.0 / B2：取消在途渲染。返回 true 表示确实打到了在途的那一帧。
+ * 引擎在下一个节点边界退出，`render` 会以 `status=-4`（SPK_ERR_CANCELLED）失败返回。
+ */
+export function cancelRender(token: string): boolean {
+  assertNative();
+  const report: CancelReport = JSON.parse(latent.cancelRender(token)) as CancelReport;
+  return report.cancelled === true;
 }
 
 /**
@@ -347,8 +454,9 @@ export async function renderSession(
  */
 @Concurrent
 export function regradeTask(token: string, tier: string, grade: number[], logPath: string,
-  lgg: number[] = [], curves: number[] = [], hsl: number[] = []): string {
-  return latent.regrade(token, tier, grade, logPath, lgg, curves, hsl);
+  lgg: number[] = [], curves: number[] = [], hsl: number[] = [],
+  inMemory: boolean = false): string {
+  return latent.regrade(token, tier, grade, logPath, lgg, curves, hsl, inMemory);
 }
 
 export async function regradeSession(
@@ -358,14 +466,16 @@ export async function regradeSession(
   logPath: string,
   lgg: number[] = [],
   curves: number[] = [],
-  hsl: number[] = []
+  hsl: number[] = [],
+  inMemory: boolean = false
 ): Promise<RenderReport> {
   const started = Date.now();
   const text = await taskpool.execute(regradeTask, token, tier, grade, logPath, lgg, curves,
-    hsl) as string;
+    hsl, inMemory) as string;
   const report = parseRender(text);
   // 快路径：引擎一步都不跑，只重跑调色，所以单独标 `regrade` 以免误读成整帧重建。
-  logRender(`regrade:${tier}${report.cache === 'cache' ? ':hit' : ':miss'}`,
+  // 6b：回包没有 `cache` 字段，按 ok/stage 判（见 regradeCacheTag）。
+  logRender(`regrade:${tier}:${regradeCacheTag(report.ok, report.stage)}`,
     report.grade_ms ?? report.elapsed_ms ?? (Date.now() - started));
   return report;
 }
@@ -484,6 +594,34 @@ export async function renderDigitalIntermediate(
     tagging) as string;
   const report = JSON.parse(text) as DiReport;
   logRender(`di:${tagging}${report.ok ? '' : `:${report.stage ?? 'fail'}`}`,
+    report.elapsed_ms ?? (Date.now() - started));
+  return report;
+}
+
+/**
+ * G7：线性 DNG。引擎侧同样跑 `spk_render_digital_intermediate`，但落盘器是
+ * `dng_writer.h`：解码 Cineon → 线性光、16bit、未压缩、RowsPerStrip=64 流式写。
+ * 24 MP 的 rgba16 不过 NAPI（与 renderDI 同理），只递一个 ASCII 沙箱路径。
+ */
+@Concurrent
+export function exportDngTask(token: string, dngPath: string, logPath: string, meta: string,
+  mode: string): string {
+  return latent.exportDng(token, dngPath, logPath, meta, mode);
+}
+
+export async function exportLinearDng(
+  token: string,
+  dngPath: string,
+  logPath: string,
+  meta: string = '',
+  mode: string = 'linear'
+): Promise<DiReport> {
+  assertNative();
+  const started = Date.now();
+  const text = await taskpool.execute(exportDngTask, token, dngPath, logPath, meta,
+    mode) as string;
+  const report = JSON.parse(text) as DiReport;
+  logRender(`dng:${mode}${report.ok ? '' : `:${report.stage ?? 'fail'}`}`,
     report.elapsed_ms ?? (Date.now() - started));
   return report;
 }

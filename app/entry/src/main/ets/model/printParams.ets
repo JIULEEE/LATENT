@@ -76,6 +76,12 @@ export interface PrintParamSpec extends SliderSpec {
   key: PrintKey;
 }
 
+/**
+ * 引擎 `filter_shift_scale`：M/Y 滤镜 1.0 个引擎单位 = 多少 CC。必须与 M/Y spec 的 `scale` 相同，
+ * 否则界面读数与实际偏色量对不上（v0.54.0 审计 A7）。所有开会话的地方都要带上它。
+ */
+export const FILTER_SHIFT_SCALE: number = 40;
+
 export const NEUTRAL_PRINT: PrintParams = {
   print_exposure: 1.0,
   m_filter_shift: 0.0,
@@ -213,7 +219,8 @@ export const PRINT_SPECS: PrintParamSpec[] = [
     key: 'scanner_lens_blur',
     label: '扫描虚化',
     unit: ' px',
-    // 引擎 0…20 输出像素；8 px 在 3400 长边上已经肉眼可见地软，实用区间到 8。
+    // 引擎 0…20，单位是「1600 长边下的像素」：v0.55.0 起引擎按渲染长边等比缩放
+    // （scanner_blur.hpp，sigma = 值 × 长边 / 1600），画布与导出相对模糊一致。实用区间到 8。
     min: 0,
     max: 8,
     step: 0.1,
@@ -710,4 +717,54 @@ export function printCategoryOfChip(chip: string): number {
     }
   }
   return 0;
+}
+
+// ===========================================================================
+// v0.54.0 审计 A2 / A6 / A8：印相层与「会话真值」对账
+// ---------------------------------------------------------------------------
+// 1) 新会话的印相层是引擎默认值，不是界面值：`committedPrint` 必须从「引擎基线」开始比，
+//    否则用户调过、之后没再动的键在重开会话后不会重发（导出 12/24MP 后、换图、换画幅）。
+// 2) C/M/Y 中性值不是常量：引擎 digest() 按相纸 × 光源 × 胶片查表（Portra 400 + Endura ≈ 0/49.9/49.5），
+//    界面原先写死 0/65/55，滑杆读数与画面不符，第一次轻推就跳 ~16 CC。
+// 3) 换相纸会触发 digest()，覆盖用户手调的中性值。用户手调过的要在换纸后补发。
+// ===========================================================================
+
+/** 引擎默认印相层：NEUTRAL_PRINT 的中性滤镜换成会话真值。 */
+export function engineBaselinePrint(neutralC: number, neutralM: number, neutralY: number): PrintParams {
+  return {
+    print_exposure: NEUTRAL_PRINT.print_exposure,
+    m_filter_shift: NEUTRAL_PRINT.m_filter_shift,
+    y_filter_shift: NEUTRAL_PRINT.y_filter_shift,
+    preflash_exposure: NEUTRAL_PRINT.preflash_exposure,
+    contrast_mask_active: NEUTRAL_PRINT.contrast_mask_active,
+    contrast_mask_highlights: NEUTRAL_PRINT.contrast_mask_highlights,
+    contrast_mask_shadows: NEUTRAL_PRINT.contrast_mask_shadows,
+    contrast_mask_core: NEUTRAL_PRINT.contrast_mask_core,
+    contrast_mask_scale: NEUTRAL_PRINT.contrast_mask_scale,
+    glare_amount: NEUTRAL_PRINT.glare_amount,
+    scanner_lens_blur: NEUTRAL_PRINT.scanner_lens_blur,
+    scanner_white_correction: NEUTRAL_PRINT.scanner_white_correction,
+    scanner_black_correction: NEUTRAL_PRINT.scanner_black_correction,
+    c_filter_neutral: neutralC,
+    m_filter_neutral: neutralM,
+    y_filter_neutral: neutralY,
+    enlarger_illuminant: NEUTRAL_PRINT.enlarger_illuminant,
+    glare_active: NEUTRAL_PRINT.glare_active
+  };
+}
+
+/**
+ * 换相纸 / 光源后要补发的中性滤镜键。
+ * - `touched`：用户手调过中性滤镜（否则跟着引擎表走，什么都不发）；
+ * - `want`：界面值；`engine`：换纸后引擎重算出的值。两者不同才发。
+ * 返回 `''` 或 `{"c_filter_neutral":..,...}`（只含不同的那几个键）。
+ */
+export function neutralResyncDelta(touched: boolean, wantC: number, wantM: number, wantY: number,
+  engC: number, engM: number, engY: number): string {
+  if (!touched) return '';
+  const parts: string[] = [];
+  if (Math.abs(wantC - engC) > 1e-6) parts.push(`"c_filter_neutral":${wantC.toFixed(4)}`);
+  if (Math.abs(wantM - engM) > 1e-6) parts.push(`"m_filter_neutral":${wantM.toFixed(4)}`);
+  if (Math.abs(wantY - engY) > 1e-6) parts.push(`"y_filter_neutral":${wantY.toFixed(4)}`);
+  return parts.length > 0 ? `{${parts.join(',')}}` : '';
 }

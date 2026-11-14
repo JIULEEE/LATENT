@@ -130,7 +130,21 @@ ok('取消语义：当前项跑完，剩余项跳过；最后一项期间取消�
   assert.equal(B.batchCancelled(false, 2, 5), false);
 });
 
-// ---- 批量套配方（applyPlan 顺序路径） --------------------------------------
+// ---- 批量套配方（mergeBatchRecipe / applyPlan 顺序路径） ------------------
+ok('批量合并保留项目几何/裁切与局部调整，不被配方覆盖', () => {
+  const cur = recipe();
+  cur.geometry.crop = { x: 0.123, y: 0.2, width: 0.5, height: 0.4 };
+  cur.localAdjust = { ...cur.localAdjust, radial: { amount: 0.7 } };
+  const preset = presetBody('kodak_portra_400', 'kodak_portra_endura');
+  preset.geometry = { ...cur.geometry, crop: { x: 0.9, y: 0.9, width: 0.1, height: 0.1 } };
+  preset.localAdjust = { ...cur.localAdjust, radial: { amount: -0.7 } };
+  const merged = B.mergeBatchRecipe(cur, preset).recipe;
+  assert.equal(merged.filmId, 'kodak_portra_400');
+  assert.equal(merged.geometry, cur.geometry);
+  assert.equal(merged.localAdjust, cur.localAdjust);
+  assert.equal(merged.geometry.crop.x, 0.123);
+});
+
 ok('批量套配方保留项目专属字段（尺寸 / 位深 / 时间）', () => {
   const cur = recipe();
   const plan = P.applyPlan(cur, presetBody('kodak_gold_200', MAT.DEFAULT_PAPER_ID));

@@ -11,7 +11,7 @@
 
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
-import { fileIo as fs } from '@kit.CoreFileKit';
+import { fileIo as fs, hash } from '@kit.CoreFileKit';
 import { PrintParams, normalizePrint } from '../model/printParams';
 import { ShootParams, normalizeShoot } from '../model/shootParams';
 import { FrameParams, NEUTRAL_FRAME, normalizeFrame } from '../model/frameParams';
@@ -29,6 +29,9 @@ import { GeometryParams, parseGeometry } from '../model/geometryParams';
 import { LocalAdjustParams, normalizeLocalAdjust } from '../model/localAdjust';
 import { LogService } from './logService';
 import type { SourceExif } from './exifReader';
+import { parseExifDateTime } from '../model/photoGroups';
+import { DRAFT_VERSION, DraftMeta } from '../model/draftPolicy';
+import { keepSourceFields } from '../model/recipeSource';
 
 /** 项目数上限（FR-23）。 */
 export const PROJECT_LIMIT = 50;
@@ -46,6 +49,12 @@ const SOURCE_QUALITY = 92;
 const PREVIEW_LONG_EDGE = 1600;
 const PREVIEW_QUALITY = 85;
 const ID_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
+
+/** v0.54.0 / #51：`draft.json` 的结构 = 元数据 + 一份完整配方快照。 */
+export interface DraftFile {
+  meta: DraftMeta;
+  recipe: Recipe;
+}
 
 /** 一个项目的配方。`print` / `shoot` 直接复用引擎侧类型，避免两套字段名。 */
 export interface Recipe {
@@ -84,6 +93,17 @@ export interface Recipe {
   geometry?: GeometryParams;
   /** 局部调整（LOCAL 层）：老 recipe.json 缺这个键 → 补中性，不报错、不改写盘。 */
   localAdjust?: LocalAdjustParams;
+  /**
+   * v0.54.0 审计 A6：用户手动调过 C/M/Y 中性滤镜。true 时 print.*_filter_neutral 是用户值，
+   * 开会话 / 换相纸后要补发；false（老配方缺省）= 跟着引擎按相纸查表的值走。
+   */
+  neutralManual?: boolean;
+  /**
+   * v0.54.0 审计 A9：「一键测量场景」解出来的宽容度曲线（norm / knee / max_lift 四键的 JSON 片段）。
+   * 原来只活在内存里：重开工程、批量导出、配方预览都按默认曲线算，效果与编辑时不同。
+   * 缺省 = 没测过（用引擎默认曲线）。
+   */
+  latitudeCurve?: string;
   sourceWidth: number;
   sourceHeight: number;
   /**
@@ -99,6 +119,17 @@ export interface Recipe {
   sourceExif?: SourceExif;
   /** 原图在图库/文件系统的 uri，仅记录不复制；老项目为 undefined。 */
   sourceUri?: string;
+  /**
+   * v0.55.0 leftover / 项 3：「16bit 旧片门裁切」一次性迁移已做过（值 = `GATE_CROP_MIGRATION`）。
+   * 有值就不再识别（无论当时清没清），之后用户或新代码再写出同值裁切也不会被动。老项目为 undefined。
+   */
+  gateCropMigrated?: number;
+  /**
+   * `source.jpg` 的字节数与 SHA-256（v0.54.0）：首页用它判「内容完全相同的重复导入」，
+   * 重复副本不参与 ×N 连拍分组。老 recipe.json 没有这两个键 → 按「不知道」处理。
+   */
+  sourceBytes?: number;
+  sourceHash?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -115,6 +146,16 @@ export interface ProjectMeta {
   updatedAt: number;
   sourceWidth: number;
   sourceHeight: number;
+  /**
+   * 拍摄时间（epoch ms），来自 `sourceExif.dateTime`（JPEG APP1 的 DateTimeOriginal）。
+   * 0 = 没有拍摄时间：TIFF/RAW 目前不读 EXIF（见 `155-透视与多帧方案.md` §B1），老项目也没有。
+   * 首页「同组多帧」只对 `shotAt > 0` 且相邻 ≤1.5s 的真连拍出 ×N（见 model/photoGroups）。
+   */
+  shotAt: number;
+  /** `source.jpg` 字节数；0 = 老项目没有记录。 */
+  sourceBytes: number;
+  /** `source.jpg` 的 SHA-256；空串 = 老项目没有记录。 */
+  sourceHash: string;
 }
 
 /** `loadProject` 的产物：元数据 + 完整配方。 */
@@ -247,6 +288,9 @@ export class ProjectStore {
         // 老项目/无 EXIF 的源图不写这两个键（JSON.stringify 会跳过 undefined）。
         sourceExif: recipe.sourceExif,
         sourceUri: recipe.sourceUri,
+        // v0.54.0：内容指纹，首页用来把「重复导入」从 ×N 里剔掉。
+        sourceBytes: this.sizeOf(sourcePath),
+        sourceHash: await this.hashOf(sourcePath),
         createdAt: recipe.createdAt > 0 ? recipe.createdAt : now,
         updatedAt: now
       };
@@ -274,11 +318,14 @@ export class ProjectStore {
 
   /** 写配方并刷新 `updatedAt`。`createdAt` 以盘上的为准（调用方传 0 即可）。 */
   async saveRecipe(id: string, recipe: Recipe): Promise<void> {
+    const existing = this.readRecipe(id);
     let createdAt = recipe.createdAt;
     if (createdAt <= 0) {
-      const existing = this.readRecipe(id);
       createdAt = existing !== null ? existing.createdAt : Date.now();
     }
+    // 调用方（EditorVM / 批量套配方 / 首页多选套配方）只带配方字段，不一定带「这张照片是谁」
+    // 的那几项（位深 / EXIF / 原始 uri / 内容指纹）；没带就从盘上补，不能冲掉。
+    const kept = keepSourceFields(recipe, existing);
     const next: Recipe = {
       filmId: recipe.filmId,
       paperId: recipe.paperId,
@@ -291,18 +338,30 @@ export class ProjectStore {
       hsl: parseHsl(recipe.hsl),
       geometry: parseGeometry(recipe.geometry),
       localAdjust: normalizeLocalAdjust(recipe.localAdjust),
+      neutralManual: recipe.neutralManual === true,
+      latitudeCurve: recipe.latitudeCurve,
       sourceWidth: recipe.sourceWidth,
       sourceHeight: recipe.sourceHeight,
       // v0.48.0 / C1-d：批量套配方会重写 recipe.json；sourceBits 丢了，16bit/RAW 项目
       // 下次打开会退回 8bit source.jpg，线性缓冲白丢。这里原样保留。
-      sourceBits: recipe.sourceBits,
-      // 批量套配方重写 recipe.json 时不能把源图信息冲掉。
-      sourceExif: recipe.sourceExif,
-      sourceUri: recipe.sourceUri,
+      // v0.54.0 审计 A10：编辑器的 currentRecipe() 不带 sourceBits，原来这里直接写 undefined，
+      // 16bit/RAW 工程编辑一次后再打开就退回 8bit source.jpg。没带就沿用盘上的值。
+      // 回填规则在 model/recipeSource.ets#keepSourceFields：调用方给了用调用方的，没给沿用盘上的。
+      sourceBits: kept.sourceBits,
+      // v0.55.0 审计 3：这两项原来是「调用方给什么写什么」，批量套一次配方就把相机 EXIF /
+      // 拍摄时间永久抹掉（shotAt 变 0，首页连拍分组消失）。现在与 sourceBits 同规则回填。
+      sourceExif: kept.sourceExif,
+      sourceUri: kept.sourceUri,
+      // v0.54.0 内容指纹同理：重写配方不能让它丢失，否则重复导入又会被算进 ×N。
+      sourceBytes: kept.sourceBytes,
+      sourceHash: kept.sourceHash,
+      gateCropMigrated: kept.gateCropMigrated,
       createdAt: createdAt,
       updatedAt: Date.now()
     };
     this.writeRecipe(id, next);
+    // v0.54.0 / #51：配方已经落盘，草稿就是过期的那一版，删掉。
+    this.clearDraft(id);
     LogService.append(this.logPath, 'project',
       `save id=${id} film=${next.filmId} paper=${next.paperId}`);
   }
@@ -462,6 +521,15 @@ export class ProjectStore {
     }
   }
 
+  /** `source.jpg` 的 SHA-256（原生实现，不把整文件读进 ArkTS 内存）；失败返回空串。 */
+  private async hashOf(path: string): Promise<string> {
+    try {
+      return await hash.hash(path, 'sha256');
+    } catch (error) {
+      return '';
+    }
+  }
+
   private metaOf(id: string, recipe: Recipe): ProjectMeta {
     const dir = this.dir(id);
     const previewPath = `${dir}/preview.jpg`;
@@ -474,7 +542,10 @@ export class ProjectStore {
       createdAt: recipe.createdAt,
       updatedAt: recipe.updatedAt,
       sourceWidth: recipe.sourceWidth,
-      sourceHeight: recipe.sourceHeight
+      sourceHeight: recipe.sourceHeight,
+      shotAt: parseExifDateTime(recipe.sourceExif !== undefined ? recipe.sourceExif.dateTime : undefined),
+      sourceBytes: recipe.sourceBytes ?? 0,
+      sourceHash: recipe.sourceHash ?? ''
     };
   }
 
@@ -505,6 +576,77 @@ export class ProjectStore {
 
   private writeRecipe(id: string, recipe: Recipe): void {
     this.writeText(`${this.dir(id)}/recipe.json`, JSON.stringify(recipe));
+  }
+
+  /**
+   * v0.54.0 / 卡片 #51：未提交编辑的草稿 `draft.json`（与 `recipe.json` 分开）。
+   * `recipe` 是 EditorVM.currentRecipe() 的整份快照；`meta.baseUpdatedAt` 是写草稿时盘上配方的版本。
+   * 写失败不抛：草稿丢了只是少一层保险，不能打断编辑。
+   */
+  saveDraft(id: string, recipe: Recipe, savedAt: number): void {
+    try {
+      const existing = this.readRecipe(id);
+      const meta: DraftMeta = {
+        version: DRAFT_VERSION,
+        projectId: id,
+        baseUpdatedAt: existing !== null ? existing.updatedAt : 0,
+        savedAt: savedAt
+      };
+      const body: DraftFile = { meta: meta, recipe: recipe };
+      this.writeText(`${this.dir(id)}/draft.json`, JSON.stringify(body));
+    } catch (error) {
+      LogService.append(this.logPath, 'draft',
+        `write FAILED id=${id} error=${error instanceof Error ? error.message : `${error}`}`);
+    }
+  }
+
+  /** 读草稿；缺失 / 损坏 / 结构不对一律返回 null（调用方按「没有草稿」处理）。 */
+  loadDraft(id: string): DraftFile | null {
+    try {
+      const path = `${this.dir(id)}/draft.json`;
+      if (!fs.accessSync(path)) return null;
+      const text = fs.readTextSync(path);
+      if (text.length === 0) return null;
+      const parsed = JSON.parse(text) as DraftFile;
+      if (parsed.meta === undefined || parsed.recipe === undefined) return null;
+      const r = parsed.recipe;
+      if (r.filmId === undefined || r.paperId === undefined || r.print === undefined || r.shoot === undefined) {
+        return null;
+      }
+      // 与 readRecipe 同一套读取侧补齐：老字段缺失时补中性，不让 undefined 进 set_params。
+      r.print = normalizePrint(r.print);
+      r.shoot = normalizeShoot(r.shoot);
+      r.frame = normalizeFrame(r.frame ?? NEUTRAL_FRAME);
+      r.grade = parseGrade(r.grade);
+      r.lgg = parseLgg(r.lgg);
+      r.curves = parseCurves(r.curves);
+      r.hsl = parseHsl(r.hsl);
+      r.geometry = parseGeometry(r.geometry);
+      r.localAdjust = normalizeLocalAdjust(r.localAdjust);
+      return parsed;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /** 删草稿；不存在也算成功。 */
+  clearDraft(id: string): void {
+    try {
+      const path = `${this.dir(id)}/draft.json`;
+      if (fs.accessSync(path)) fs.unlinkSync(path);
+    } catch (error) {
+      LogService.append(this.logPath, 'draft',
+        `clear FAILED id=${id} error=${error instanceof Error ? error.message : `${error}`}`);
+    }
+  }
+
+  /** 草稿是否存在（首页 / 诊断用，不解析内容）。 */
+  hasDraft(id: string): boolean {
+    try {
+      return fs.accessSync(`${this.dir(id)}/draft.json`);
+    } catch (error) {
+      return false;
+    }
   }
 
   /**

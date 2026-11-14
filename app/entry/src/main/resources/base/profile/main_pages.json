@@ -10,6 +10,7 @@
     "pages/SampleMatrixPage",
     "pages/AboutPage",
     "pages/AboutDetailPage",
+    "pages/VersionLogPage",
     "pages/EditorGuidePage",
     "pages/S8Storage"
   ]

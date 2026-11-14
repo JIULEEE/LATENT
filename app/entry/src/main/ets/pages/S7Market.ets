@@ -10,7 +10,7 @@ import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { fileUri, picker } from '@kit.CoreFileKit';
-import { SymbolGlyphModifier } from '@kit.ArkUI';
+import { SymbolGlyphModifier, display, window } from '@kit.ArkUI';
 import {
   HdsNavigation,
   HdsNavigationMenuContentOptions,
@@ -29,7 +29,7 @@ import {
 } from '../model/marketData';
 import { canonicalIds, availableIds, loadHidden, loadOrder, MarketKind, saveOrder } from '../services/marketConfig';
 import { hapticBoundary, hapticSelect } from '../services/haptics';
-import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar } from '../components/GlassTopBar';
+import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar, safeBottomInset } from '../components/GlassTopBar';
 import { EdgeFadeBottom, EdgeFadeTop } from '../components/EdgeFade';
 import { GlassBottomTail, TAB_BAR_HEIGHT, TAB_BAR_LIFT, TAIL_BREATH, tabBarReserve } from '../components/GlassBottomTail';
 // 详情是**同页全屏覆盖层**，它的进/出场按页面级转场规格走（审核第 3/4 条：≥200ms、纯淡入淡出）。
@@ -47,6 +47,9 @@ import { findFilm, findPaper } from '../model/materials';
 import { FRAME_FORMATS } from '../model/frameParams';
 import { PresetPreviewResult, presetPreviewService } from '../services/presetPreviewService';
 import { shareImage } from '../services/shareService';
+import { marketConfigRect, TourRect, TourScreen } from '../model/tourGeometry';
+import { firstStepOfPage, hasStepsForPage, prefsTourStore, setTourSeen, tourFlow } from '../services/tour';
+import { TourOverlay } from '../components/TourOverlay';
 
 /**
  * 悬浮胶囊底栏要避让的高度（vp）= 胶囊顶到屏底的距离。
@@ -158,6 +161,8 @@ interface PresetSection {
 const PRESET_THUMB_H = 100;
 /** 二级回退用的内置样张（CC0，见 rawfile/sample/LICENSE.txt）：市场详情/首页同一张。 */
 const PRESET_SAMPLE_RAWFILE = 'sample/default_scene.jpg';
+/** 随包内置的官方配方封面（320px，构建期真渲）；一进页面就有图，不等运行时渲染。 */
+const PRESET_COVER_RAWFILE_DIR = 'presets/covers';
 /** 配方网格列间距（vp）= SPACE.s，与页面其他横向间距同档。 */
 const PRESET_CARD_GAP = SPACE.s;
 
@@ -220,8 +225,15 @@ export struct S7Market {
   /** 拒绝操作时的提示（胶囊上方 1.8 s）。静默 return 会被当成「按钮坏了」。 */
   @Local hint: string = '';
   private hintTimer: number = -1;
+  // 新手教程：市场只出「右上角配置」一步；配置按钮矩形按标题栏几何推导。
+  @Local private tourOn: boolean = false;
+  @Local private tourW: number = 360;
+  @Local private tourH: number = 780;
+  private tourTimer: number = -1;
   /** MainPage 的返回键信号：+1 即「关掉当前覆盖层」。 */
   @Param closeTick: number = 0;
+  /** 当前页签是否在前台：教程只在市场可见时出本页步骤。 */
+  @Param active: boolean = false;
   /** 全部 id 的顺序（含隐藏项）：市场列表按它排，勾掉的材料不会沉到末尾。 */
   @Local orderFull: string[] = [];
   /** 落盘的那份 = 可见集合 + 顺序，就是 `saveOrder` 的入参。 */
@@ -272,9 +284,83 @@ export struct S7Market {
       this.loadKind();
     }
     AppStorage.setOrCreate<boolean>('marketPanelOpen', false);
+    this.scheduleTour();
+  }
+
+  /** 教程排期：市场在前台且本页还有步骤时，500ms 后出现（> 页签切换动画）。 */
+  private scheduleTour(): void {
+    if (this.tourOn || this.tourTimer >= 0 || !this.active) return;
+    if (!tourFlow.active || !hasStepsForPage('market') || tourFlow.isPageDone('market')) return;
+    this.tourTimer = setTimeout(() => {
+      this.tourTimer = -1;
+      this.showTour();
+    }, 500);
+  }
+
+  private async showTour(): Promise<void> {
+    if (this.tourOn || !this.active) return;
+    if (!tourFlow.active || tourFlow.isPageDone('market')) return;
+    let widthVp = 360;
+    let heightVp = 780;
+    try {
+      const win = await window.getLastWindow(getContext(this));
+      const rect = win.getWindowProperties().windowRect;
+      widthVp = px2vp(rect.width);
+      heightVp = px2vp(rect.height);
+    } catch (error) {
+      try {
+        const info = display.getDefaultDisplaySync();
+        widthVp = px2vp(info.width);
+        heightVp = px2vp(info.height);
+      } catch (inner) {
+        // 保底 360×780。
+      }
+    }
+    if (!this.active) return;
+    // 配方页签没有「配置」按钮（isPreset 时 titleMenu 只留类别下拉）；
+    // 教程这一步讲的是材料显隐/排序，先切到「胶片」页签，右上角配置钮才会出现。
+    const switched = this.kind === 3;
+    if (switched) {
+      this.switchKind(0);
+    }
+    if (tourFlow.current >= firstStepOfPage('market')) tourFlow.markDone('editor');
+    this.tourW = widthVp;
+    this.tourH = heightVp;
+    if (switched) {
+      // 等胶片页签的标题栏菜单重建完再上高亮，避免气泡/框落在旧布局上。
+      setTimeout(() => {
+        if (!this.active) return;
+        this.tourOn = true;
+        console.info(`[TOUR] market show ${widthVp}x${heightVp} step=${tourFlow.indexFor('market') + 1}`);
+      }, 180);
+      return;
+    }
+    this.tourOn = true;
+    console.info(`[TOUR] market show ${widthVp}x${heightVp} step=${tourFlow.indexFor('market') + 1}`);
+  }
+
+  private pauseTour(): void {
+    console.info(`[TOUR] market pause tourOn=${this.tourOn} active=${this.active}`);
+    if (this.tourTimer >= 0) {
+      clearTimeout(this.tourTimer);
+      this.tourTimer = -1;
+    }
+    if (this.tourOn) this.tourOn = false;
+  }
+
+  @Monitor('active')
+  onTourActiveChanged(): void {
+    console.info(`[TOUR] market active=${this.active} tourOn=${this.tourOn}`);
+    if (this.active) {
+      this.scheduleTour();
+    } else {
+      this.pauseTour();
+    }
   }
 
   aboutToDisappear(): void {
+    console.info('[TOUR] market aboutToDisappear');
+    this.pauseTour();
     // 页面离开时停掉详情渲染；成品留在盘上，下次进详情直接命中。
     marketPreviewService.cancel();
     presetPreviewService.cancel();
@@ -451,9 +537,15 @@ export struct S7Market {
 
   /** 官方 rawfile（同步、进程内缓存）+ 我的配方（presetService 索引）一次性装好。 */
   private loadPresets(): void {
+    this.loadPresetsAsync().catch((): void => {
+      // 读不到就维持上一次的列表（与同步版里 presetService 自己兜底的语义一致）。
+    });
+  }
+
+  private async loadPresetsAsync(): Promise<void> {
     const context = getContext(this) as common.UIAbilityContext;
     this.official = officialPresets(context);
-    this.mine = presetService().list(context);
+    this.mine = await presetService().listAsync(context);
     const thumbs: Map<string, string> = new Map<string, string>();
     const stages: Map<string, string> = new Map<string, string>();
     // m7：保留上一轮已渲好的缩略图/阶段（保存/删除后 loadPresets 不该把整屏打回 loading）。
@@ -479,8 +571,12 @@ export struct S7Market {
       if (oldThumb !== undefined) thumbs.set(id, oldThumb);
       const oldStage = oldStages.get(id);
       if (oldStage !== undefined) stages.set(id, oldStage);
-      // 新卡片先占「渲染中」，回调回来再切成 cache/sample/none。
-      if (!stages.has(id)) stages.set(id, 'loading');
+      // 随包封面先占位：一进页面就有图；运行时渲好后再升级为 cache。
+      // loading/sample/none 一律拉回 cover —— 预览请求可能一直不回来（引擎忙/失败），
+      // 不能让首屏停在「渲染中」的空白块上。
+      if (stages.get(id) !== 'cache') {
+        stages.set(id, 'cover');
+      }
     }
     this.presetThumbs = thumbs;
     this.presetStages = stages;
@@ -541,7 +637,11 @@ export struct S7Market {
       });
       next.set(key, result.path);
       this.presetThumbs = next;
+      this.markPresetStage(key, 'cache');
+      return;
     }
+    // 官方卡已有随包封面：运行时渲染失败/未完成时**不降级**，否则一进页面就被打回样张。
+    if (this.presetStageOf(key) === 'cover') return;
     this.markPresetStage(key, result.stage);
   }
 
@@ -549,9 +649,21 @@ export struct S7Market {
     return this.presetThumbs.get(key) ?? '';
   }
 
-  /** 未命中说明还在队列里（服务端回调前）。 */
+  /** 随包封面只有官方配方有（`rawfile/presets/covers/<官方 id>.jpg`）。 */
+  private hasBundledCover(key: string): boolean {
+    for (let i = 0; i < this.official.length; i++) {
+      if (this.official[i].id === key) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 未命中说明还在队列里（服务端回调前）。
+   * 审计 13：兜底不能一律 `cover`——「我的配方」没有随包封面，置成 cover 会先触发一次
+   * `$rawfile` 加载失败再退样张（闪一下）。没有随包封面的直接从样张起步。
+   */
   private presetStageOf(key: string): string {
-    return this.presetStages.get(key) ?? 'loading';
+    return this.presetStages.get(key) ?? (this.hasBundledCover(key) ? 'cover' : 'sample');
   }
 
   /** 状态必须是新 Map，否则 @Local 不触发重绘。 */
@@ -750,10 +862,12 @@ export struct S7Market {
    * AppStorage，真正的渲染仍由编辑器发起（详见报告「遗留」）。
    */
   private async applyPreset(card: PresetCard): Promise<void> {
-    const id = await this.copyToMine(card, true);
+    // v0.54.0 审计 H3：「我的配方」不再复制一份（原来每点一次就多一条同名配方）。
+    const id = card.official ? await this.copyToMine(card, true) : card.key;
     if (id.length === 0) return;
     AppStorage.setOrCreate<string>('pendingPresetApply', id);
-    this.showHint('已加入我的配方 · 打开编辑器即可套用');
+    // H2：编辑器 onPageShow 会消费这个键；直接返回编辑器，用户马上看到套用结果。
+    this.showHint(card.official ? '已加入我的配方 · 返回编辑器后套用' : '返回编辑器后套用');
   }
 
   private hasProject(): boolean {
@@ -1375,6 +1489,21 @@ export struct S7Market {
    * 为什么换符号而不是只改颜色：HDS 圆形图标钮自带底光，「白 → 琥珀」的字色差在真机上几乎看不出。
    */
   private titleMenu(): HdsNavigationMenuContentOptions {
+    // 配置态右上角只保留「完成」：类别下拉与配置钮都收起，也不放任何破坏性动作
+    // （删除/移出只留在底部操作条，用户：「右上角的配置怎么有个删除按钮这个删了，只能在下面操作」）。
+    if (this.configMode) {
+      const done: HdsNavigationMenuItemOptions = {
+        content: {
+          label: '完成',
+          type: TextStyleMode.NORMAL,
+          action: (): void => {
+            this.configMode = false;
+            this.draggingId = '';
+          }
+        }
+      };
+      return { value: [done] };
+    }
     const pick: HdsNavigationMenuItemOptions = {
       content: {
         label: `${this.kindLabel()} ▾`,
@@ -1384,15 +1513,12 @@ export struct S7Market {
         }
       }
     };
-    const icon: SymbolGlyphModifier = this.configMode
-      ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontColor([DARK.accent])
-      : new SymbolGlyphModifier($r('sys.symbol.slider_horizontal_2')).fontColor([DARK.textPrimary]);
     const config: HdsNavigationMenuItemOptions = {
       content: {
-        icon: icon,
+        icon: new SymbolGlyphModifier($r('sys.symbol.slider_horizontal_2')).fontColor([DARK.textPrimary]),
         action: (): void => {
           this.kindMenu = false;
-          this.configMode = !this.configMode;
+          this.configMode = true;
           this.draggingId = '';
         }
       }
@@ -2028,7 +2154,10 @@ export struct S7Market {
       return;
     }
     const context = getContext(this) as common.UIAbilityContext;
-    this.markPresetStage(key, 'loading');
+    // 重渲期间继续显示随包封面；不能退回 'loading' 留一块空白。
+    // 审计 13：只有官方配方有随包封面，「我的配方」直接退样张（原来先置 cover →
+    // `$rawfile` 加载失败 → onError 再退样张，每次刷新闪一下）。
+    this.markPresetStage(key, this.hasBundledCover(key) ? 'cover' : 'sample');
     presetPreviewService.preview(context, `${context.filesDir}/latent.log`, key, card.body,
       (result: PresetPreviewResult): void => {
         this.onPresetPreview(key, result);
@@ -2049,6 +2178,17 @@ export struct S7Market {
             .onError(() => {
               // 文件被清掉/损坏：M6 先作废缓存再重渲，重渲完成前退到样张。
               this.invalidatePreview(card.key);
+            })
+        } else if (this.presetStageOf(card.key) === 'cover') {
+          // 一级（随包）：官方配方封面，构建期真渲，首屏不等引擎。
+          Image($rawfile(`${PRESET_COVER_RAWFILE_DIR}/${card.key}.jpg`))
+            .width('100%')
+            .height(PRESET_THUMB_H)
+            .objectFit(ImageFit.Cover)
+            .borderRadius(RADIUS.control)
+            .onError(() => {
+              // 内置封面缺失/损坏：退到样张，至少不是空白。
+              this.markPresetStage(card.key, 'sample');
             })
         } else if (this.presetStageOf(card.key) === 'sample') {
           // 二级：样张占位（不冒充配方效果，右下角叠「示例」）。
@@ -2324,6 +2464,14 @@ export struct S7Market {
                   .objectFit(ImageFit.Contain)
                   .onError(() => {
                     this.invalidatePreview(this.presetDetailKey);
+                  })
+              } else if (this.presetStageOf(this.presetDetailKey) === 'cover') {
+                Image($rawfile(`${PRESET_COVER_RAWFILE_DIR}/${this.presetDetailKey}.jpg`))
+                  .width('100%')
+                  .height('100%')
+                  .objectFit(ImageFit.Contain)
+                  .onError(() => {
+                    this.markPresetStage(this.presetDetailKey, 'sample');
                   })
               } else if (this.presetStageOf(this.presetDetailKey) === 'sample') {
                 Image($rawfile(PRESET_SAMPLE_RAWFILE))
@@ -2661,6 +2809,27 @@ export struct S7Market {
         .padding({ bottom: TAB_BAR_RESERVE })
         .hitTestBehavior(HitTestMode.None)
         .transition(TransitionEffect.OPACITY.animation({ duration: 250 }))
+      }
+
+      // 新手教程最后一步：锚定右上角「配置」，说明它决定编辑器里出现哪些材料。
+      if (this.tourOn && this.active) {
+        TourOverlay({
+          screen: new TourScreen(this.tourW, this.tourH, this.statusBarVp, safeBottomInset()),
+          startIndex: tourFlow.indexFor('market'),
+          page: 'market',
+          configRect: marketConfigRect(new TourScreen(this.tourW, this.tourH, this.statusBarVp, safeBottomInset())),
+          onStepChange: (index: number) => {
+            console.info(`[TOUR] market step ${index + 1}`);
+          },
+          onLeavePage: () => {
+            this.tourOn = false;
+          },
+          onFinish: (completed: boolean) => {
+            setTourSeen(prefsTourStore(getContext(this) as common.UIAbilityContext), true);
+            tourFlow.stop();
+            this.tourOn = false;
+          }
+        })
       }
     }
     .width('100%')

@@ -34,6 +34,7 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LogService } from './logService';
+import { OUTPUT_COLOR_SPACE } from '../model/colorSpace';
 import { JpegInspect, injectMetadata, inspectJpeg } from '../model/iccInject';
 import { ExifMeta, buildExifTiff, injectExif, readExifFromSource } from './exifInject';
 import { buildExportExifMeta, isExifDate } from './exifExport';
@@ -42,7 +43,7 @@ import { applyWatermark, loadWatermark } from './watermark';
 import { findFilm, findPaper } from '../model/materials';
 import { loadPendingAssets, savePendingAssets } from './debugService';
 import { profileForSpace } from './iccService';
-import { encodeJpeg444Native, exportPrintCube, renderDigitalIntermediate } from './engineService';
+import { encodeJpeg444Native, exportLinearDng, exportPrintCube, renderDigitalIntermediate } from './engineService';
 import {
   bindSaveDialogContext,
   copyFileToUri,
@@ -767,14 +768,16 @@ async function writeFilesCopy(
 }
 
 /**
- * 导出要不要带 ICC：按工作（输入）色域贴对应 profile。
- * sRGB / Display P3 仓库里有真 profile；Adobe RGB / ProPhoto 没有，返回 null
- * ——贴错标签比不带标签更糟，看图软件会按标签做错误的色彩转换。
+ * 导出 JPEG 的 ICC 标签：必须描述**像素实际所在的色域**，也就是引擎的输出色域。
+ *
+ * ★ v0.54.0 审计 E2：原来按**输入**色域贴标签。引擎输出恒为 `OUTPUT_COLOR_SPACE`（sRGB，
+ *   见 model/colorSpace.ets），于是设置成 Display P3 时 sRGB 像素被贴上 P3 profile，
+ *   色彩管理的看图软件会把它解释得过饱和；Adobe RGB / ProPhoto 则干脆不带标签。
+ *   `inputSpace` 参数保留只为不改调用方签名，已不参与判断。
  */
 function iccForExport(context: common.UIAbilityContext, inputSpace?: string): Uint8Array | null {
-  const space = inputSpace !== undefined ? inputSpace : AppStorage.get<string>('inputSpace');
-  const resolved = (space !== undefined && space !== null) ? space : 'sRGB';
-  return profileForSpace(context, resolved);
+  void inputSpace;
+  return profileForSpace(context, OUTPUT_COLOR_SPACE);
 }
 
 /**
@@ -782,7 +785,7 @@ function iccForExport(context: common.UIAbilityContext, inputSpace?: string): Ui
  *
  * 原生路径：ICC 与 TIFF 块直接交给 `latent_jpeg` 写进 APP2/APP1（一次成段）。
  * 回落路径：系统 `ImagePacker` 编码后，由 `services/exifInject` + `model/iccInject`
- * 补段（与 v0.33.0 之前一致）。顺手把结果记进 `lastInspect`，供设置页自检行显示。
+ * 补段（与 v0.33.0 之前一致）。顺手把结果记进 `lastInspect`，供导出日志使用。
  */
 async function packBytes(
   packer: image.ImagePacker,
@@ -807,10 +810,6 @@ async function packBytes(
     exportLogInfo(logPath, `jpeg mode=420 size=${out.length} icc=${iccLen} fallback=1`);
   }
   lastInspect = inspectJpeg(out);
-  // 设置页那条自检行只读 AppStorage（与其它诊断行同一套约定）：导出在编辑器里发生，
-  // 设置页随时可能被压栈重建，靠进程内变量读不到跨页面的结果。
-  AppStorage.setOrCreate<string>('exportInspectText', lastInspect.text);
-  AppStorage.setOrCreate<boolean>('exportInspectOk', lastInspect.problems.length === 0);
   return out;
 }
 
@@ -1441,6 +1440,123 @@ export async function exportDiTiff(
       ok: false, path: '', name: '', bytes: 0, width: 0, height: 0,
       elapsedMs: Date.now() - started, meanCode: [], encoding: '', primaries: '', paper: '',
       tagging: engineTag, via: '', uri: '', galleryError: '', error: reason
+    };
+  }
+}
+
+/**
+ * G7：导出线性 DNG（给 Lightroom / Photoshop / 其他 RAW 工具继续处理）。
+ *
+ * 与 `exportDiTiff` 的区别只有三处：
+ *   1. 落盘器换成 `dng_writer.h`：Cineon 码用精确反函数解回**线性光**（不做 sRGB 编码），
+ *      16bit、未压缩、3 通道、PhotometricInterpretation=LinearRaw、RowsPerStrip=64 流式写；
+ *   2. 不进图库（相册会把 DNG 当坏图缩略），一律走保存选择器；
+ *   3. 文件名后缀 `.dng`，颜色标签「线性」是文件语义本身，不随 `di_tagging` 偏好走。
+ * 会话与参数提交由调用方（EditorVM）负责；这里只做「渲一帧 → 落 DNG → 让用户选位置」。
+ */
+export async function exportDngLinear(
+  context: common.UIAbilityContext,
+  token: string,
+  filmId: string,
+  logPath: string,
+  paperId: string = '',
+  frameFormat: string = '',
+  sourceExif?: SourceExif
+): Promise<DiExportResult> {
+  const started = Date.now();
+  bindSaveDialogContext(context);
+  const stem = `latent_${timeStamp()}_${asciiFileStem(filmId)}_linear`;
+  const name = `${stem}.dng`;
+  let path = '';
+  try {
+    path = uniquePath(`${stagingDir(context)}/${name}`);
+    exportLogInfo(logPath, `DNG start film=${filmId} mode=linear target=${path}`);
+    const report = await exportLinearDng(token, path, logPath,
+      tiffMeta(filmId, paperId, frameFormat, sourceExif), 'linear');
+    if (!report.ok) {
+      exportLogError(logPath,
+        `DNG engine FAILED stage=${report.stage ?? 'dng'} status=${report.status ?? -1} ` +
+        `error=${report.error ?? 'failed'} target=${path} mode=linear`);
+      throw new Error(`${report.stage ?? 'dng'}: ${report.error ?? 'failed'}`);
+    }
+    const bytes = fs.statSync(path).size;
+    if (bytes <= 0) {
+      exportLogError(logPath, `DNG engine reported ok but wrote 0 bytes target=${path}`);
+      throw new Error('engine wrote 0 bytes');
+    }
+    // 写盘器自报的条带/峰值内存行（`dng: rows=64 peak_mb=…`）——真机排内存时就看这一行。
+    if (report.log !== undefined && report.log.length > 0) {
+      exportLogInfo(logPath, report.log);
+    }
+    let picked = '';
+    const outcome = await saveToUserLocation(name, 'image/x-adobe-dng',
+      async (target: string): Promise<void> => {
+        picked = target;
+        copyFileToUri(path, target);
+      }, logPath);
+
+    if (outcome === 'canceled') {
+      try {
+        fs.unlinkSync(path);
+      } catch (error) {
+        // 未创建
+      }
+      exportLogInfo(logPath, `DNG canceled film=${filmId}`);
+      return {
+        ok: true, path: '', name: '', bytes: 0, width: report.width ?? 0,
+        height: report.height ?? 0, elapsedMs: Date.now() - started,
+        meanCode: report.mean_code ?? [], encoding: report.engine?.encoding ?? '',
+        primaries: report.engine?.primaries ?? '', paper: report.engine?.printing_density_paper ?? '',
+        tagging: 'linear', via: 'canceled', uri: '', galleryError: '', canceled: true
+      };
+    }
+    if (outcome === 'failed') throw new Error('保存到所选位置失败');
+
+    // staging 不保留：它不能成为用户看不见的「导出结果」。
+    try {
+      fs.unlinkSync(path);
+    } catch (error) {
+      exportLogError(logPath, `DNG staging unlink FAILED code=${errnoOf(error)} ${messageOf(error)}`);
+    }
+    const result: DiExportResult = {
+      ok: true,
+      path: '',
+      name: name,
+      bytes: bytes,
+      width: report.width ?? 0,
+      height: report.height ?? 0,
+      elapsedMs: Date.now() - started,
+      meanCode: report.mean_code ?? [],
+      encoding: report.engine?.encoding ?? '',
+      primaries: report.engine?.primaries ?? '',
+      paper: report.engine?.printing_density_paper ?? '',
+      tagging: 'linear',
+      via: 'picker',
+      uri: picked,
+      galleryError: ''
+    };
+    exportLogInfo(logPath,
+      `DNG OK ${result.width}x${result.height} bytes=${bytes} linear=${report.linear === true ? 1 : 0} ` +
+      `mode=${report.mode ?? 'linear'} encoding=${result.encoding} uri=${result.uri} ` +
+      `ms=${result.elapsedMs}`);
+    return result;
+  } catch (error) {
+    if (path.length > 0) {
+      try {
+        fs.unlinkSync(path);
+      } catch (inner) {
+        // 文件可能根本没建出来
+      }
+    }
+    const message = messageOf(error);
+    const reason = exportFailReason(error);
+    exportLogError(logPath,
+      `DNG failed reason=${reason} code=${errnoOf(error)} error=${message} ` +
+      `target=${path.length > 0 ? path : '<none>'}`);
+    return {
+      ok: false, path: '', name: '', bytes: 0, width: 0, height: 0,
+      elapsedMs: Date.now() - started, meanCode: [], encoding: '', primaries: '', paper: '',
+      tagging: 'linear', via: '', uri: '', galleryError: '', error: reason
     };
   }
 }

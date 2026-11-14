@@ -113,7 +113,8 @@ struct CropCornerHandle {
 
 @ComponentV2
 export struct CropOverlay {
-  /** 照片在屏幕上的矩形（vp）。与照片层共用同一份（left/top 恒 0）。 */
+  /** 被裁画面在照片框里的矩形（vp）。边框关 = 整框（left/top 为 0）；
+   *  边框开 = 画面区（`cropLayerBox()`），left/top 是片基那一圈的宽度。 */
   @Require @Param rect: ImageRect;
   /** 待应用的裁切框（显示帧归一化）。拖动中只改这个提案，绝不渲染。 */
   @Require @Param crop: CropRect;
@@ -141,6 +142,15 @@ export struct CropOverlay {
     return Math.max(1, rectH(this.rect));
   }
 
+  /** 画面区左上角相对照片框的偏移（vp）。边框关时恒为 0。 */
+  private ox(): number {
+    return this.rect.left;
+  }
+
+  private oy(): number {
+    return this.rect.top;
+  }
+
   private armVp(): number {
     return Math.min(CROP_ARM_VP, Math.min(this.wVp(), this.hVp()) * 0.28);
   }
@@ -148,22 +158,22 @@ export struct CropOverlay {
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       // 1) 4 块半透明黑遮罩（框外压暗 60%）。
-      CropDimRect({ x: 0, y: 0, w: this.wVp(), h: this.crop.y * this.hVp() })
+      CropDimRect({ x: this.ox(), y: this.oy(), w: this.wVp(), h: this.crop.y * this.hVp() })
       CropDimRect({
-        x: 0,
-        y: this.crop.y * this.hVp(),
+        x: this.ox(),
+        y: this.oy() + this.crop.y * this.hVp(),
         w: this.crop.x * this.wVp(),
         h: this.crop.h * this.hVp()
       })
       CropDimRect({
-        x: (this.crop.x + this.crop.w) * this.wVp(),
-        y: this.crop.y * this.hVp(),
+        x: this.ox() + (this.crop.x + this.crop.w) * this.wVp(),
+        y: this.oy() + this.crop.y * this.hVp(),
         w: this.wVp() - (this.crop.x + this.crop.w) * this.wVp(),
         h: this.crop.h * this.hVp()
       })
       CropDimRect({
-        x: 0,
-        y: (this.crop.y + this.crop.h) * this.hVp(),
+        x: this.ox(),
+        y: this.oy() + (this.crop.y + this.crop.h) * this.hVp(),
         w: this.wVp(),
         h: this.hVp() - (this.crop.y + this.crop.h) * this.hVp()
       })
@@ -172,58 +182,58 @@ export struct CropOverlay {
         .width(Math.max(1, this.crop.w * this.wVp()))
         .height(Math.max(1, this.crop.h * this.hVp()))
         .border({ width: 1.4, color: '#FFFFFF' })
-        .position({ x: this.crop.x * this.wVp(), y: this.crop.y * this.hVp() })
+        .position({ x: this.ox() + this.crop.x * this.wVp(), y: this.oy() + this.crop.y * this.hVp() })
         .hitTestBehavior(HitTestMode.None)
       // 3) 0.8vp / 40% 白九宫格（坐标全从当前 crop 现算，走 @Param 传进子组件）。
       CropGridLine({
-        x: this.crop.x * this.wVp() + this.crop.w * this.wVp() / 3,
-        y: this.crop.y * this.hVp(),
+        x: this.ox() + this.crop.x * this.wVp() + this.crop.w * this.wVp() / 3,
+        y: this.oy() + this.crop.y * this.hVp(),
         w: 0.8,
         h: this.crop.h * this.hVp()
       })
       CropGridLine({
-        x: this.crop.x * this.wVp() + this.crop.w * this.wVp() * 2 / 3,
-        y: this.crop.y * this.hVp(),
+        x: this.ox() + this.crop.x * this.wVp() + this.crop.w * this.wVp() * 2 / 3,
+        y: this.oy() + this.crop.y * this.hVp(),
         w: 0.8,
         h: this.crop.h * this.hVp()
       })
       CropGridLine({
-        x: this.crop.x * this.wVp(),
-        y: this.crop.y * this.hVp() + this.crop.h * this.hVp() / 3,
+        x: this.ox() + this.crop.x * this.wVp(),
+        y: this.oy() + this.crop.y * this.hVp() + this.crop.h * this.hVp() / 3,
         w: this.crop.w * this.wVp(),
         h: 0.8
       })
       CropGridLine({
-        x: this.crop.x * this.wVp(),
-        y: this.crop.y * this.hVp() + this.crop.h * this.hVp() * 2 / 3,
+        x: this.ox() + this.crop.x * this.wVp(),
+        y: this.oy() + this.crop.y * this.hVp() + this.crop.h * this.hVp() * 2 / 3,
         w: this.crop.w * this.wVp(),
         h: 0.8
       })
       // 4) 4 个角 L 形手柄（不画边中点）。
       CropCornerHandle({
-        x: this.crop.x * this.wVp(),
-        y: this.crop.y * this.hVp(),
+        x: this.ox() + this.crop.x * this.wVp(),
+        y: this.oy() + this.crop.y * this.hVp(),
         arm: this.armVp(),
         flipX: false,
         flipY: false
       })
       CropCornerHandle({
-        x: (this.crop.x + this.crop.w) * this.wVp(),
-        y: this.crop.y * this.hVp(),
+        x: this.ox() + (this.crop.x + this.crop.w) * this.wVp(),
+        y: this.oy() + this.crop.y * this.hVp(),
         arm: this.armVp(),
         flipX: true,
         flipY: false
       })
       CropCornerHandle({
-        x: this.crop.x * this.wVp(),
-        y: (this.crop.y + this.crop.h) * this.hVp(),
+        x: this.ox() + this.crop.x * this.wVp(),
+        y: this.oy() + (this.crop.y + this.crop.h) * this.hVp(),
         arm: this.armVp(),
         flipX: false,
         flipY: true
       })
       CropCornerHandle({
-        x: (this.crop.x + this.crop.w) * this.wVp(),
-        y: (this.crop.y + this.crop.h) * this.hVp(),
+        x: this.ox() + (this.crop.x + this.crop.w) * this.wVp(),
+        y: this.oy() + (this.crop.y + this.crop.h) * this.hVp(),
         arm: this.armVp(),
         flipX: true,
         flipY: true
@@ -241,8 +251,9 @@ export struct CropOverlay {
           return;
         }
         const t = event.touches[0];
-        this.downX = Number(t.x);
-        this.downY = Number(t.y);
+        // 触点换到画面区坐标系：命中判定以画面四角为准（热区可以伸到片基上）。
+        this.downX = Number(t.x) - this.ox();
+        this.downY = Number(t.y) - this.oy();
         this.start = { x: this.crop.x, y: this.crop.y, w: this.crop.w, h: this.crop.h };
         this.drag = cropHitMode(this.downX, this.downY, this.start, this.wVp(), this.hVp());
       } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {

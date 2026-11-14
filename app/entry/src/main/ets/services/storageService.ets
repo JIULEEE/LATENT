@@ -28,7 +28,7 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { LogService } from './logService';
-import { ensureResources } from './resourceService';
+import { ensureResourcesAsync } from './resourceService';
 
 /** 一类可清理/可查看的数据。 */
 export type CacheTargetId =
@@ -498,7 +498,7 @@ export async function rebuildResources(context: common.UIAbilityContext): Promis
     // 标记不在也要重解包，不算失败
   }
   try {
-    ensureResources(context);
+    await ensureResourcesAsync(context);
     return true;
   } catch (error) {
     return false;

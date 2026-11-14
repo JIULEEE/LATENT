@@ -471,10 +471,12 @@ ok('预览 delta：局部调整启用时含 local_adjust_active 八键；关闭�
   }));
   const keys = [
     'local_adjust_active', 'local_mask_shape', 'local_mask_center_x', 'local_mask_center_y',
-    'local_mask_angle', 'local_mask_length', 'local_mask_feather', 'local_adjust_ev'
+    'local_mask_angle', 'local_mask_length', 'local_mask_feather', 'local_adjust_ev',
+    'local_adjust_temp', 'local_adjust_sat'
   ];
   for (const key of keys) assert.ok(on.includes(`"${key}"`), `缺少 ${key}: ${on}`);
-  assert.equal(L.localJson(L.normalizeLocalAdjust(undefined)), '{}');
+  // v0.54.0 审计 A5：关闭态显式发 active:false（复用会话撤销局部才生效），其余七键仍不发。
+  assert.equal(L.localJson(L.normalizeLocalAdjust(undefined)), '{"local_adjust_active":false}');
   // 预览 applyDelta 用的几何门：中性跳过，非中性才发八键。
   assert.equal(GEO.isNeutralGeometry(GEO.parseGeometry(undefined)), true);
   assert.equal(GEO.isNeutralGeometry(GEO.parseGeometry({

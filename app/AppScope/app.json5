@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.latentfilm.app",
     "vendor": "latentfilm",
-    "versionCode": 5202,
-    "versionName": "0.52.2",
+    "versionCode": 5600,
+    "versionName": "0.56.0",
     "buildVersion": "1",
     "icon": "$media:layered_image",
     "label": "$string:app_name"

@@ -7,7 +7,7 @@
  */
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
-import { curves, promptAction, router, SymbolGlyphModifier } from '@kit.ArkUI';
+import { curves, display, promptAction, router, SymbolGlyphModifier, window } from '@kit.ArkUI';
 import {
   HdsNavigation,
   HdsNavigationMenuContentOptions,
@@ -19,6 +19,8 @@ import { systemShare } from '@kit.ShareKit';
 import {
   discardStaged,
   disposePrepared,
+  currentImportLimit,
+  deviceRamMb,
   ImportSource,
   isStagedCopy,
   isSupportedImageUri,
@@ -28,16 +30,32 @@ import {
   pickImportUris,
   PreparedImage,
   prepareImage,
+  prepareImageAsync,
   prepareImported,
   prepareTiff,
+  probeDimensions,
   readSourceExif,
   saveImportSource,
   stageIncoming,
   stageTiff
 } from '../services/imageService';
 import { sourceExifHasData } from '../services/exifReader';
+import type { SourceDimensions } from '../services/imageService';
 import type { SourceExif } from '../services/exifReader';
 import { extensionOf, isLibRawName, probeVerdict } from '../model/rawGuard';
+import {
+  IMPORT_LIMIT_MEMORY,
+  importEmptyKind,
+  importLimitPixels,
+  multiImportBudget,
+  overRamBudget,
+  planImport,
+  ramCapNote,
+  ramThresholdMiB
+} from '../model/imageBudget';
+import { ensureResourcesAsync } from '../services/resourceService';
+import type { ResourceDeployReport } from '../services/resourceService';
+import { glassBorderColor } from '../theme/glass';
 import { takePendingUris } from '../services/intentService';
 import { stageBundledSample } from '../services/bundledSample';
 import { beginTempWrite, endTempWrite } from '../services/storageService';
@@ -51,22 +69,26 @@ import {
 import { saveImageFileToGallery } from '../services/exportService';
 import { BatchExporter, BatchFailure } from '../services/batchExport';
 import { BatchPhase } from '../model/batchMath';
-import { applyPlan, PresetBody, PresetMeta } from '../model/preset';
+import { PresetBody, PresetMeta } from '../model/preset';
 import { presetService } from '../services/presetService';
-import { batchPhaseLabel, batchProgressText } from '../model/batchMath';
+import { batchPhaseLabel, batchProgressText, batchSummary } from '../model/batchMath';
 import { OfficialPreset, findOfficialPreset } from '../model/officialPresets';
 import { officialPresets } from '../services/officialPresetService';
 import { BatchSheet } from '../components/BatchSheet';
-import { summarizeBatch } from '../services/batchService';
+import { CompareSelectSheet, CompareItem } from '../components/CompareSelectSheet';
+import { groupPhotos, PhotoGroup, PhotoTimeInput } from '../model/photoGroups';
 import { hapticBoundary } from '../services/haptics';
-import { NONE_FILM_ID, defaultPaperFor, ensureCompatiblePaper, FilmStock, findFilm, findPaper, openFilms } from '../model/materials';
-import { NEUTRAL_PRINT } from '../model/printParams';
-import { shootDefaultsFor } from '../model/shootParams';
+import { prewarmEngine } from '../services/engineService';
+import { NONE_FILM_ID, FilmStock, findFilm, openFilms } from '../model/materials';
+import { MaterialDefaults, materialDefaultsFor } from '../model/editorDefaults';
 import { DARK, FONT_FAMILY, FONT_TABULAR, RADIUS, SPACE, TYPE } from '../theme/tokens';
-import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar } from '../components/GlassTopBar';
+import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar, safeBottomInset, topInset } from '../components/GlassTopBar';
 import { EdgeFadeBottom, EdgeFadeTop } from '../components/EdgeFade';
 import { GlassBottomTail, GLASS_TAIL_HEIGHT } from '../components/GlassBottomTail';
 import { RowDataSource } from '../model/rowDataSource';
+import { homeImportRect, TourRect, TourScreen } from '../model/tourGeometry';
+import { prefsTourStore, firstStepOfPage, hasStepsForPage, setTourSeen, TOUR_STEPS, tourFlow, tourSeen } from '../services/tour';
+import { TourOverlay } from '../components/TourOverlay';
 import { allSelected, toggleAllIds } from '../model/selection';
 
 /**
@@ -167,6 +189,9 @@ const homeSel: HomeSelectState = new HomeSelectState();
  */
 const TRASH_RED = '#FF453A';
 
+/** 多选分享上限（用户：「多选也可以分享，最多选九张」）：第 10 张勾选被拒并 toast。 */
+const SHARE_MAX = 9;
+
 /**
  * 首页右上角两个圆钮内部 SymbolGlyph 的统一字号（v0.41.0 打磨）。
  * 用户原话：「圆圈大小是一致的，但是里面的图标大小不一致要保持一致，大小去两个的中间值吧」。
@@ -228,6 +253,8 @@ interface EditorRouteParams {
 export struct S1Home {
   /** 父页面在 onPageShow 里递增：从编辑器返回时刷新一次网格（成片缩略图）。 */
   @Param reloadToken: number = 0;
+  /** 首页是否在前台（MainPage 的当前页签 + 页面可见性）：教程只在前台运行，进编辑器即暂停。 */
+  @Param active: boolean = true;
 
   @Local projects: ProjectMeta[] = [];
   @Local loading: boolean = true;
@@ -259,6 +286,31 @@ export struct S1Home {
   /** 网格列数：按可用宽度自适应（见 calcColumns），展开屏靠加列而不是放大卡片。 */
   @Local columns: number = 4;
 
+  // ---- 新手教程（只在首页运行；进编辑器 / 切页签只暂停，不写 seen） ----
+  @Local tourOn: boolean = false;
+  /** 当前步：暂停后回首页从同一步继续。 */
+  @Local tourStep: number = 0;
+  @Local tourW: number = 360;
+  @Local tourH: number = 780;
+  private tourTimer: number = -1;
+  /** v0.54.1 / B4：引擎预热定时器（进页 1.2 s 后触发一次）。-1 表示没排。 */
+  private prewarmTimer: number = -1;
+  /** 对比面板长按删除的 260 ms 延迟定时器；页面销毁时要清。 */
+  private compareTimer: number = -1;
+  /** 本批导入里因本机内存被自动压到 12 MP 的张数（多选不弹窗，结束时一次说清）。 */
+  private ramCapped: number = 0;
+  /** 首页空态「用示例照片试试」的实测 bounds（vp，窗口坐标）；空态不存在时为 null。 */
+  private sampleRect: TourRect | null = null;
+
+  /** 同组多帧对比面板：组内 ≥2 张才打开；items/title 在打开时一次性拼好。 */
+  @Local compareVisible: boolean = false;
+  @Local compareItems: CompareItem[] = [];
+  @Local compareTitle: string = '';
+  /** 分组结果（含单张组）与「照片 id → 组下标」，每次 reload 重算。 */
+  private groups: PhotoGroup[] = [];
+  private groupOfId: Map<string, number> = new Map<string, number>();
+  private metaById: Map<string, ProjectMeta> = new Map<string, ProjectMeta>();
+
   /** 批量操作面板：'preset' | 'quality'；空串 = 不显示（结果页走独立锚点）。 */
   @Local batchMode: string = '';
   @Local batchSheetVisible: boolean = false;
@@ -287,8 +339,6 @@ export struct S1Home {
   /** v0.48.2 M13：文件未能移入 batch 目录时，如实报告实际路径与原因。 */
   @Local batchDirFailed: boolean = false;
   @Local batchDirError: string = '';
-  /** v0.48.2 M11：批量套配方复用导出进度浮层，这里记取消请求。 */
-  private bulkCancelRequested: boolean = false;
 
   private toastTimer: number = -1;
   private creating: boolean = false;
@@ -326,6 +376,132 @@ export struct S1Home {
     });
     // 冷启动：EntryAbility 在 onCreate 里把分享/打开进来的 uri 留在了 AppStorage。
     this.consumePendingImage();
+    this.scheduleTour();
+    this.schedulePrewarm(context);
+  }
+
+  /** 页面销毁：所有挂着的定时器都清掉，回调里不再碰已销毁组件的状态。 */
+  aboutToDisappear(): void {
+    if (this.prewarmTimer >= 0) {
+      clearTimeout(this.prewarmTimer);
+      this.prewarmTimer = -1;
+    }
+    if (this.tourTimer >= 0) {
+      clearTimeout(this.tourTimer);
+      this.tourTimer = -1;
+    }
+    if (this.toastTimer >= 0) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = -1;
+    }
+    if (this.compareTimer >= 0) {
+      clearTimeout(this.compareTimer);
+      this.compareTimer = -1;
+    }
+  }
+
+  /**
+   * v0.54.1 / B4：首页稳定 1.2 s 后把引擎 create+warm_up 预热掉（约 1 s，在 taskpool 里跑）。
+   * 用户点开项目的概率远高于「只是想看看首页」，这一秒几乎总能省下来；
+   * 失败静默（引擎本来就有自己的失败态与重试入口），不影响首页任何交互。
+   */
+  private schedulePrewarm(context: common.UIAbilityContext): void {
+    if (this.prewarmTimer >= 0) return;
+    this.prewarmTimer = setTimeout((): void => {
+      this.prewarmTimer = -1;
+      this.prewarmAfterResources(context).catch((): void => {
+        // 纯优化：失败什么都不做
+      });
+    }, 1200);
+  }
+
+  /**
+   * 预热的顺序是硬约束：**先**让 `filesDir/spk` 成为当前安装包的资源，**再** `initEngine`。
+   *
+   * v0.54.1 直接 `initEngine(filesDir/spk)`：升级后 spk/ 里还是上一版的 SPIR-V / constants，
+   * 引擎把旧文件 mmap 进来并缓存 pipeline；之后编辑器才解包新资源，`initEngine` 命中
+   * `g_engine != nullptr` 早退 → 旧 shader 配新 .so（AGENTS §4「全图暗红」）。
+   * 现在走 `ensureResourcesAsync`（单飞、异步 fs、先写临时文件再 rename、写完才落版本戳）：
+   * 它 reject（资源不可用）就不预热，编辑器自己的失败态会把原因说清楚。
+   */
+  private async prewarmAfterResources(context: common.UIAbilityContext): Promise<void> {
+    const report: ResourceDeployReport = await ensureResourcesAsync(context);
+    console.info(`[PREWARM] resources ready copied=${report.copied} files=${report.fileCount} ` +
+      `ms=${report.elapsedMs} stamp=${report.version}`);
+    await prewarmEngine(report.dir);
+  }
+
+  /** 教程排期：首页在前台且数据加载完，400ms 后出现一次（> 页面转场 250ms）。 */
+  private scheduleTour(): void {
+    if (this.tourOn || this.tourTimer >= 0 || !this.active || this.loading) return;
+    if (tourSeen(prefsTourStore(getContext(this) as common.UIAbilityContext))) return;
+    if (!tourFlow.active) tourFlow.start();
+    if (!hasStepsForPage('home') || tourFlow.isPageDone('home')) return;
+    this.tourStep = tourFlow.indexFor('home');
+    this.tourTimer = setTimeout(() => {
+      this.tourTimer = -1;
+      this.showTour();
+    }, 400);
+  }
+
+  /** 取窗口真实尺寸后挂浮层；坐标全部是 vp 窗口坐标。 */
+  private async showTour(): Promise<void> {
+    if (this.tourOn || !this.active || this.loading) return;
+    let widthVp = 360;
+    let heightVp = 780;
+    try {
+      const win = await window.getLastWindow(getContext(this));
+      const rect = win.getWindowProperties().windowRect;
+      widthVp = px2vp(rect.width);
+      heightVp = px2vp(rect.height);
+    } catch (error) {
+      try {
+        const info = display.getDefaultDisplaySync();
+        widthVp = px2vp(info.width);
+        heightVp = px2vp(info.height);
+      } catch (inner) {
+        // 保底 360×780。
+      }
+    }
+    this.tourW = widthVp;
+    this.tourH = heightVp;
+    this.tourStep = tourFlow.indexFor('home');
+    this.tourOn = true;
+    console.info(`[TOUR] home show ${widthVp}x${heightVp} step=${this.tourStep + 1}/${TOUR_STEPS.length}`);
+  }
+
+  /**
+   * 教程第 2 步主按钮：用内置样张进编辑器，并把教程进度切到编辑器第一步。
+   * 这里不写 seen、不标 homeDone —— 只有编辑器真的把浮层挂起来，才算首页这一步走通。
+   */
+  private startTourSample(): void {
+    tourFlow.setIndex('home', this.tourStep);
+    tourFlow.current = firstStepOfPage('editor');
+    this.tourOn = false;
+    this.openBundledSample();
+  }
+
+  /** 暂停 / 离开首页：只收起浮层与计时器，**不写 seen**（离开应用不算完成）。 */
+  private pauseTour(): void {
+    if (this.tourTimer >= 0) {
+      clearTimeout(this.tourTimer);
+      this.tourTimer = -1;
+    }
+    if (this.tourOn) this.tourOn = false;
+  }
+
+  @Monitor('active')
+  onTourActiveChanged(): void {
+    if (this.active) {
+      this.scheduleTour();
+    } else {
+      this.pauseTour();
+    }
+  }
+
+  @Monitor('loading')
+  onTourLoadingChanged(): void {
+    if (!this.loading) this.scheduleTour();
   }
 
   /**
@@ -343,6 +519,8 @@ export struct S1Home {
     this.reload();
     // 热启动：应用在后台时又分享进来一张，回到首页时在这里接住。
     this.consumePendingImage();
+    // 设置页「新手教程」重置后回首页：seen 已清，这里重新排期。
+    this.scheduleTour();
   }
 
   private store(): ProjectStore {
@@ -356,10 +534,48 @@ export struct S1Home {
       this.showToast('项目列表读取失败');
     }
     // 数据源必须跟着 projects 一起换：LazyForEach 不读 @Local 数组，靠 onDataReloaded 重建行。
+    this.rebuildGroups();
     this.rowSource.setRows(this.rowChunks());
     // 全删光了就没什么可选：退出多选态，回到原来的空状态。
     if (this.projects.length === 0) homeSel.reset();
     this.loading = false;
+  }
+
+  /**
+   * 重算「同组多帧」分组（B 选片）。
+   * v0.54.0：只认真连拍（有拍摄时间、相邻 ≤1.5s、时间不全相同）；无拍摄时间不成组；
+   * 内容指纹（字节数 + SHA-256）相同的重复导入不计数（见 model/photoGroups）。
+   */
+  private rebuildGroups(): void {
+    const inputs: PhotoTimeInput[] = [];
+    this.metaById = new Map<string, ProjectMeta>();
+    for (let i = 0; i < this.projects.length; i++) {
+      const meta = this.projects[i];
+      inputs.push({
+        id: meta.id,
+        shotAt: meta.shotAt,
+        importedAt: meta.createdAt,
+        bytes: meta.sourceBytes,
+        hash: meta.sourceHash
+      });
+      this.metaById.set(meta.id, meta);
+    }
+    this.groups = groupPhotos(inputs);
+    this.groupOfId = new Map<string, number>();
+    for (let g = 0; g < this.groups.length; g++) {
+      const group = this.groups[g];
+      if (group.items.length < 2) continue;
+      for (let i = 0; i < group.items.length; i++) {
+        this.groupOfId.set(group.items[i].id, g);
+      }
+    }
+  }
+
+  /** 卡片徽标上的组大小；单张/未分组返回 0（不显示徽标）。 */
+  private groupCount(id: string): number {
+    const index = this.groupOfId.get(id);
+    if (index === undefined) return 0;
+    return this.groups[index].items.length;
   }
 
   // -------------------------------------------------------------------------
@@ -371,6 +587,61 @@ export struct S1Home {
     this.confirmDelete = false;
     homeSel.reset();
     homeSel.active = true;
+  }
+
+  /**
+   * 勾选/取消一张。
+   * ★ v0.54.0 审计 H4：9 张是**系统分享**的上限，不是多选的上限。原来在勾选时就卡 9 张，
+   *   导致 ① 10 张以上「全选」永远只选 9 张、再点也不会变成「全不选」；
+   *   ② 「全选 → 删除 / 批量导出」静默只处理 9 张。上限只在 shareSelected() 里判。
+   */
+  private toggleSelect(id: string): void {
+    homeSel.toggle(id);
+  }
+
+  /** 全选 / 全不选：不截断（分享时再判 9 张上限）。 */
+  private toggleSelectAll(): void {
+    homeSel.toggleAll(this.projects);
+  }
+
+  /**
+   * 多选分享：把选中的项目逐个塞进 ShareKit（BATCH 模式，一次分享多张）。
+   * 优先成片 `preview.jpg`（3400 长边）；没导出过就退到 `thumb.jpg`，保证缩略图也能分享。
+   */
+  private async shareSelected(): Promise<void> {
+    const ids: string[] = homeSel.ids.slice();
+    if (ids.length === 0) return;
+    if (ids.length > SHARE_MAX) {
+      this.showToast(`系统分享一次最多 ${SHARE_MAX} 张，当前选了 ${ids.length} 张`);
+      return;
+    }
+    const records: systemShare.SharedRecord[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      const meta = this.metaById.get(ids[i]);
+      if (meta === undefined) continue;
+      const path = meta.previewPath.length > 0 ? meta.previewPath : meta.thumbPath;
+      if (path.length === 0) continue;
+      records.push({
+        utd: 'general.jpeg',
+        uri: fileUri.getUriFromPath(path),
+        title: `潜影 · ${this.filmLabel(meta)}`
+      });
+    }
+    if (records.length === 0) {
+      this.showToast('选中的照片还没有可分享的文件');
+      return;
+    }
+    try {
+      const data = new systemShare.SharedData(records[0]);
+      for (let i = 1; i < records.length; i++) data.addRecord(records[i]);
+      const controller = new systemShare.ShareController(data);
+      await controller.show(getContext(this) as common.UIAbilityContext, {
+        selectionMode: systemShare.SelectionMode.BATCH,
+        previewMode: systemShare.SharePreviewMode.DEFAULT
+      });
+    } catch (error) {
+      this.showToast('分享失败');
+    }
   }
 
   private exitSelect(): void {
@@ -482,90 +753,6 @@ export struct S1Home {
     this.exitSelect();
   }
 
-  /** 套配方：只合并并写回 recipe.json，不渲染、不导出。v0.48.2 M11：复用导出进度浮层。 */
-  private async applyPresetToSelection(presetId: string): Promise<void> {
-    this.closeBatchSheet();
-    if (this.batchLocked()) {
-      this.showToast('请等待当前任务完成');
-      return;
-    }
-    const ids: string[] = homeSel.ids.slice();
-    if (ids.length === 0) return;
-    const context = getContext(this) as common.UIAbilityContext;
-    const preset = presetService().load(context, presetId);
-    if (preset === null) {
-      this.showToast('配方不存在或已损坏');
-      return;
-    }
-    const presetMeta = presetService().metaOf(context, presetId);
-    const presetName = presetMeta === null ? '配方' : presetMeta.name;
-    this.bulkBusy = true;
-    this.batchRunning = true;
-    this.batchCancelling = false;
-    this.bulkCancelRequested = false;
-    this.batchOk = 0;
-    this.batchFailures = [];
-    this.batchNotes = [];
-    this.batchIndex = 0;
-    this.batchTotal = ids.length;
-    this.batchName = presetName;
-    this.batchPhase = 'apply';
-    let done = 0;
-    let failed = 0;
-    let cancelled = false;
-    const paperChanged: string[] = [];
-    try {
-      for (let i = 0; i < ids.length; i++) {
-        if (this.bulkCancelRequested) {
-          cancelled = true;
-          break;
-        }
-        this.batchIndex = i;
-        try {
-          const loaded = await this.store().loadProject(ids[i]);
-          if (loaded === null) {
-            failed++;
-            continue;
-          }
-          const plan = applyPlan(loaded.recipe, preset);
-          // v0.48.3 / FR-140：写盘前过兼容闸。配方里的胶片可能和项目现有相纸工艺不同，
-          // 旧版会原样写回去，留下一个引擎侧非法的组合；这里直接落回胶片默认相纸。
-          const compat = ensureCompatiblePaper(plan.merged.filmId, plan.merged.paperId);
-          if (compat.changed) {
-            plan.merged.paperId = compat.paperId;
-            const paper = findPaper(compat.paperId);
-            paperChanged.push(paper !== null ? paper.name : compat.paperId);
-            console.info(`[S1Home] preset compat fix id=${ids[i]} ${compat.message}`);
-          }
-          await this.store().saveRecipe(ids[i], plan.merged);
-          // v0.49.1 F5/R1：recipe 改了但 thumb.jpg 还是导入时那张，首页卡片
-          // 会因为图片 URI 没变（时间戳旧）而看不到刷新；这里同步重写缩略图。
-          await this.store().refreshThumb(ids[i]);
-          done++;
-        } catch (error) {
-          console.error(`[S1Home] apply preset FAILED id=${ids[i]} ${error instanceof Error ? error.message : error}`);
-          failed++;
-        }
-      }
-    } finally {
-      this.bulkBusy = false;
-      this.batchRunning = false;
-      this.batchCancelling = false;
-      this.bulkCancelRequested = false;
-    }
-    // v0.49.0 审查 M5：套配方时相纸被自动匹配不能静默——成功 toast 里带上改了哪张纸。
-    const compatNote = paperChanged.length > 0
-      ? ` · ${paperChanged.length} 张相纸已改为 ${paperChanged[0]}`
-      : '';
-    this.showToast(cancelled
-      ? `已完成 ${done} 张，已取消${compatNote}`
-      : (failed === 0
-        ? `已为 ${done} 张套用「${presetName}」${compatNote}`
-        : `套用成功 ${done} 张 · 失败 ${failed} 张${compatNote}`));
-    // 套配方改了 updatedAt：重读元数据，卡片缩略图/顺序跟着更新。
-    await this.reload();
-  }
-
   /**
    * 批量套配方并导出：官方配方直接传内存 body，我的配方也先 load 成 body。
    * 这样 BatchSheet 只需回传 id/来源，具体文件读取留在页面里，组件保持纯展示。
@@ -652,8 +839,6 @@ export struct S1Home {
       this.batchExporter.cancel();
       return;
     }
-    // 批量套配方没有 exporter，走同一个进度浮层的取消标记。
-    this.bulkCancelRequested = true;
     this.batchCancelling = true;
   }
 
@@ -664,14 +849,14 @@ export struct S1Home {
    * - `＋`（导入）是首页最高频的主操作，放最外侧（最右）达成「主操作在外」，也离右手拇指最近；
    * - `多选` 是低频的多步操作（进选择态后还要逐个点），靠内一档，离 `＋` 远一点避免误触。
    *
-   * 多选态换成 `[全选] [删除] [完成]`：删除带角标数量，单击仍只走底部二次确认（`bulkConfirmSheet`），
-   * 不直接删。
+   * 多选态换成 `[全选] [分享] [完成]`：删除已按用户要求只留在底部操作条（顶栏不再放破坏性动作）；
+   * 分享是 label 胶囊，选中 0 张时禁用，最多 9 张（第 10 张拒绝并 toast）。
    *
    * ★ HDS 的菜单项没有颜色入口（`@hms.hds.hdsBaseComponent.d.ets` 的 `HdsNavigationIconOptions`
    *   只有 icon / label / isEnabled / action / type，见 1520-1575），也没有长按手势字段，
    *   所以「红」只能落在 `SymbolGlyphModifier.fontColor` 上：删除用垃圾桶图标 + TRASH_RED，
    *   而不是红字胶囊；原来的长按「＋」进 RAW 也改到导入面板第三行（见 rawSourceRow）。
-   *   多选态是三项 `[全选] [删除] [完成]`（v0.32.2 补回全选）：`maxCount` 默认 3，正好放满；
+   *   多选态是三项 `[全选] [分享] [完成]`（v0.54.x）：`maxCount` 默认 3，正好放满；
    *   全选用文字胶囊而不是图标，因为三态（全选 / 全不选）必须靠文案才看得懂，图标只能表达「勾」
    *   不能表达「再点一次清空」。`[删除][完成]` 的相对顺序与位置完全没动。
    *
@@ -701,20 +886,20 @@ export struct S1Home {
           isEnabled: this.projects.length > 0,
           action: (): void => {
             if (this.batchLocked()) return;
-            homeSel.toggleAll(this.projects);
+            this.toggleSelectAll();
           }
         }
       };
-      const del: HdsNavigationMenuItemOptions = {
+      const share: HdsNavigationMenuItemOptions = {
         content: {
-          icon: new SymbolGlyphModifier($r('sys.symbol.trash')).fontColor([TRASH_RED]),
+          label: '分享',
+          type: TextStyleMode.NORMAL,
           isEnabled: count > 0,
           action: (): void => {
             if (this.batchLocked()) return;
-            this.confirmBulk = true;
+            this.shareSelected();
           }
-        },
-        badge: { count: count > 0 ? count : -1 }
+        }
       };
       const done: HdsNavigationMenuItemOptions = {
         content: {
@@ -727,7 +912,7 @@ export struct S1Home {
         }
       };
       items.push(selectAll);
-      items.push(del);
+      items.push(share);
       items.push(done);
     } else {
       const pick: HdsNavigationMenuItemOptions = {
@@ -875,9 +1060,14 @@ export struct S1Home {
     // RAW 超预算时 native 按半尺寸解码（`PreparedImage.scaledNote`）：它与「后级缩图」
     // 是两件事，提示文案要分开说，所以单独记一句。
     let halfNote = '';
+    // 超引擎硬上限被预算门拦下的张数（不是解码失败，文案要分开）。
+    let budgetRejected = 0;
     // 只有 RAW 的失败文案是给人看的（`imageService` 的四类中文）；其余格式的异常
     // 可能是英文/系统码，仍走下面「这张照片读不出来」的兜底。
     let failNote = '';
+    // 用户在「大图内存预告」里点了取消：不是失败，结尾不许说「读不出来」。
+    let cancelled = false;
+    this.ramCapped = 0;
     // 逐张处理：解码一张、落盘一张、下一张。一次性把 9 张 24MP 全解码会直接 OOM。
     for (let i = 0; i < uris.length; i++) {
       this.busyLabel = multi ? `正在导入 ${i + 1}/${uris.length}` : '正在导入';
@@ -902,7 +1092,26 @@ export struct S1Home {
         path = staged;
       }
       try {
-        const imported = await this.decodeOne(path, sourceUri);
+        // G4：解码前先算内存预算；超引擎上限的图不进解码器（DEVICE_LOST 护栏）。
+        let maxPixels = importLimitPixels(currentImportLimit());
+        try {
+          maxPixels = await this.budgetGate(path, multi);
+        } catch (error) {
+          logImport(`budget gate failed msg=${error instanceof Error ? error.message : error}`);
+        }
+        if (maxPixels < 0) {
+          // 取消：文件来源已经拷进 cacheDir 的那份副本没有第二次用途，立刻删。
+          cancelled = true;
+          discardStaged(context, path);
+          logImport(`budget cancelled by user source=${from}`);
+          break;
+        }
+        if (maxPixels === 0) {
+          budgetRejected += 1;
+          discardStaged(context, path);
+          continue;
+        }
+        const imported = await this.decodeOne(path, sourceUri, maxPixels);
         const note = imported.prepared.scaledNote ?? '';
         if (note.length > 0 && halfNote.length === 0) halfNote = note;
         if (imported.prepared.sourcePixels > OPEN_PIXELS_HIGH) {
@@ -919,6 +1128,9 @@ export struct S1Home {
         const reason = error instanceof Error ? error : new Error(`${error}`);
         // 解码失败：把真原因留在日志里（toast 只给人看一句），排查时不用猜。
         logImport(`decode failed source=${from} msg=${reason.message}`);
+        // 没走到 `createFrom`（解码就抛了）时中转副本没人删；走到了的话它已经删过，这里是空操作。
+        // 相册 uri 不在 cacheDir 里，`discardStaged` 不会碰用户的照片。
+        discardStaged(context, path);
         if (isProjectLimitError(reason)) {
           limitHit = true;
           break;
@@ -929,30 +1141,41 @@ export struct S1Home {
         failed += 1;
       }
     }
-    this.busy = false;
-    this.busyLabel = '';
-    await this.reload();
+    // H6：`reload()` 抛异常时 busy 必须已经放掉，否则首页永久停在「正在导入」。
+    try {
+      await this.reload();
+    } finally {
+      this.busy = false;
+      this.busyLabel = '';
+    }
     if (limitHit) {
       this.showToast(`已到 50 张上限，先删几张旧照片（本次导入 ${created} 张）`);
       this.drainQueued();
       return;
     }
     if (created === 0) {
-      if (readFailed > 0) {
+      const kind = importEmptyKind(cancelled, readFailed, notImage, failNote.length, budgetRejected);
+      if (kind === 'cancelled') {
+        // 用户自己点的取消：不是「读不出来」。
+        this.showToast('已取消导入');
+      } else if (kind === 'readFailed') {
         this.showToast('读取失败，换个位置再试');
-      } else if (notImage > 0) {
+      } else if (kind === 'notImage') {
         this.showToast('不是支持的图片格式');
-      } else if (failNote.length > 0) {
+      } else if (kind === 'failNote') {
         this.showImportNotice(failNote);
-      } else {
+      } else if (kind === 'unreadable') {
         this.showToast('这张照片读不出来');
       }
+      // kind === 'budget'：门里已经用系统 toast 说过具体原因（含半尺寸建议），这里不再重复。
       this.drainQueued();
       return;
     }
-    const sizeNote = oversized > 0 ? '（超 24 MP 的已缩图）' : '';
+    // 多选被本机内存压到 12 MP 的张数：没有逐张弹窗，所以结尾必须说一次。
+    const capNote = this.ramCapped > 0 ? `，${ramCapNote(this.ramCapped)}` : '';
+    const sizeNote = (oversized > 0 ? '（超 24 MP 的已缩图）' : '') + capNote;
     // 跳过的（非图片 / 拷不动）也要算进「失败」，否则多选时用户少了一张却看到全绿。
-    const bad = failed + notImage + readFailed;
+    const bad = failed + notImage + readFailed + budgetRejected;
     if (!multi) {
       // 单张：导入即进编辑器（PRD FR-24，不弹选胶片）。
       this.openEditor(firstId);
@@ -1060,6 +1283,60 @@ export struct S1Home {
   }
 
   /**
+   * 导入前的内存预算门（G4）。
+   *
+   * 返回值：`-1` = 用户取消整批；`0` = 这张超引擎上限，跳过；其余 = 本次解码的像素预算。
+   * 探测失败（RAW/TIFF 不支持）时直接放行当前档位，不让预算把能导入的图拦掉。
+   * 多选不逐张弹窗：按**真实设备内存**（`deviceRamMb`）预计峰值越过 RAM 35% 的才压到 12 MP，
+   * 并计入 `ramCapped`，由导入结尾的提示一次说清（不允许静默降档）。
+   *
+   * 为什么多选仍保留降档：导入本身是逐张解码落盘（不会同时持有多张），但落盘尺寸就是之后
+   * 进编辑器开会话的尺寸；公式估的是那次会话的峰值。内存不够的机型不在这里压，
+   * 用户点开那张时就是无预告的大内存会话。内存够的机型（8 GB 起 24 MP 不越线）不受影响。
+   */
+  private async budgetGate(path: string, multi: boolean): Promise<number> {
+    const limit = importLimitPixels(currentImportLimit());
+    if (this.isTiffUri(path) || isLibRawName(path)) return limit;
+    let dims: SourceDimensions;
+    try {
+      dims = await probeDimensions(path);
+    } catch (error) {
+      logImport(`probe skipped path=${path} msg=${error instanceof Error ? error.message : error}`);
+      return limit;
+    }
+    const plan = planImport(dims.width, dims.height, { border: false, bits: 8, limitPixels: limit });
+    if (plan.exceededEngine) {
+      this.showImportNotice(plan.reason);
+      logImport(`budget reject ${dims.width}x${dims.height} limit=${limit}`);
+      return 0;
+    }
+    const ramMb = deviceRamMb();
+    const threshold = ramThresholdMiB(ramMb);
+    if (!overRamBudget(plan.estPeakMiB, ramMb)) return limit;
+    const gb = (plan.estPeakMiB / 1024).toFixed(1);
+    const secs = plan.estSeconds.toFixed(1);
+    logImport(`budget over ${dims.width}x${dims.height} est=${plan.estPeakMiB}MiB ` +
+      `threshold=${Math.round(threshold)}MiB ram=${ramMb}MB limit=${limit}`);
+    if (multi) {
+      const budget = multiImportBudget(dims.width, dims.height, limit, ramMb);
+      if (budget.capped) this.ramCapped += 1;
+      return budget.pixels;
+    }
+    const choice = await this.getUIContext().getPromptAction().showDialog({
+      title: '大图内存预告',
+      message: `这张 ${dims.width}×${dims.height}，预计峰值 ${gb} GB，可能要 ${secs} 秒。`,
+      buttons: [
+        { text: '继续', color: DARK.accent },
+        { text: '缩小导入', color: DARK.textSecondary },
+        { text: '取消', color: DARK.textSecondary }
+      ]
+    });
+    if (choice.index === 2) return -1;
+    if (choice.index === 1) return Math.min(limit, IMPORT_LIMIT_MEMORY);
+    return limit;
+  }
+
+  /**
    * 一个 URI → 一份可落盘的 `PreparedImage`。
    *
    * 16bit TIFF 与 RAW 家族走同一条路：拷进沙箱交给 native 解码器（TIFF 走 `tiff16_reader`，
@@ -1070,7 +1347,8 @@ export struct S1Home {
    * 整段包在 `beginTempWrite/endTempWrite` 里：这期间 cacheDir 里有文件正被读写，
    * 存储页的「临时文件」清理必须跳过（M5）。
    */
-  private async decodeOne(uri: string, sourceUri: string = uri): Promise<Imported> {
+  private async decodeOne(uri: string, sourceUri: string = uri,
+    maxPixels: number = importLimitPixels(currentImportLimit())): Promise<Imported> {
     const context = getContext(this) as common.UIAbilityContext;
     // 来源本身可能已经是 cacheDir 里的中转副本（文件选择器 / 分享都会先 stageIncoming）：
     // 那一份也要在落盘后删掉，否则每次导入都在缓存里留一张原图（M8）。
@@ -1079,7 +1357,7 @@ export struct S1Home {
     try {
       // FR-20b：RAW 与 16bit TIFF 走同一条路——都要先拷进沙箱交给 native 解。
       if (!(this.isTiffUri(uri) || isLibRawName(uri))) {
-        const prepared = prepareImage(this.readPhoto(uri), 0);
+        const prepared = await prepareImageAsync(this.readPhoto(uri), 0, maxPixels);
         const exif = readSourceExif(uri);
         return {
           prepared: prepared, tifPath: '', temps: sourceTemp.length > 0 ? [sourceTemp] : [],
@@ -1093,7 +1371,7 @@ export struct S1Home {
       if (staged.length > 0) temps.push(staged);
       if (sourceTemp.length > 0) temps.push(sourceTemp);
       try {
-        const prepared = await prepareTiff(context, staged, logPath);
+        const prepared = await prepareTiff(context, staged, logPath, 'srgb', maxPixels);
         // B1：token 交出去了，由 `createFrom` 的 finally 负责 dispose；这里只管中转副本。
         // TIFF/RAW 没有 JPEG APP1，`readSourceExif` 返回空对象 → 不写 sourceExif。
         const exif = readSourceExif(staged);
@@ -1145,11 +1423,13 @@ export struct S1Home {
       this.discardTemps(temps);
       throw new Error(`只解出 ${prepared.width}×${prepared.height}，不是有效画面`);
     }
+    // v0.55.0：新项目的材料默认值与编辑器「重置」同源（`model/editorDefaults`）。
+    const defaults: MaterialDefaults = materialDefaultsFor(film);
     const recipe: Recipe = {
-      filmId: film.id,
-      paperId: defaultPaperFor(film).id,
-      print: NEUTRAL_PRINT,
-      shoot: shootDefaultsFor(film),
+      filmId: defaults.filmId,
+      paperId: defaults.paperId,
+      print: defaults.print,
+      shoot: defaults.shoot,
       sourceWidth: prepared.width,
       sourceHeight: prepared.height,
       // 位深跟着配方走：打开项目时靠它决定要不要重新解 16bit 源。
@@ -1258,6 +1538,9 @@ export struct S1Home {
     let firstId = '';
     let note = '';
     let failNote = '';
+    // 用户在「大图内存预告」里点了取消：不是失败。
+    let cancelled = false;
+    this.ramCapped = 0;
     for (let i = 0; i < uris.length; i++) {
       this.busyLabel = multi ? `正在导入 ${i + 1}/${uris.length}` : '正在导入';
       const uri = uris[i];
@@ -1266,14 +1549,34 @@ export struct S1Home {
       // 先把外部 uri 拷进 cacheDir 再读（见 imageService.stageIncoming 的理由）：
       // 分享/打开方式给的是一次性授权，解码 + 写项目这几步里它随时可能失效。
       const local = this.localizeIncoming(uri);
+      // G4：外部打开/分享同样先过预算门，避免 45 MP 直接撞 DEVICE_LOST。
+      let maxPixels = importLimitPixels(currentImportLimit());
+      try {
+        maxPixels = await this.budgetGate(local, multi);
+      } catch (error) {
+        logImport(`budget gate failed msg=${error instanceof Error ? error.message : error}`);
+      }
+      if (maxPixels < 0) {
+        // 取消：`localizeIncoming` 拷进 cacheDir 的副本没有第二次用途，立刻删
+        // （不是 staged 副本时 `discardStaged` 什么都不做）。
+        cancelled = true;
+        discardStaged(context, local);
+        logImport('budget cancelled by user source=external');
+        break;
+      }
+      if (maxPixels === 0) {
+        failNote = '超过引擎单帧上限，未导入';
+        discardStaged(context, local);
+        continue;
+      }
       // `stageIncoming` 保留原后缀（`incoming_<ts>.<ext>`），所以 TIFF/RAW 能按名字分流；
       // RAW 不走 Image Kit（只能解出内嵌预览甚至 8×8），直接交给 LibRaw。
       const special = this.isTiffUri(local) || isLibRawName(local);
       const temps: string[] = isStagedCopy(context, local) ? [local] : [];
       try {
         const prepared: PreparedImage = special
-          ? await prepareImported(context, local, logPath)
-          : prepareImage(this.readPhoto(local), 0);
+          ? await prepareImported(context, local, logPath, 'srgb', maxPixels)
+          : await prepareImageAsync(this.readPhoto(local), 0, maxPixels);
         const exif = readSourceExif(local);
         const id = await this.createFrom(prepared, defaultFilm, special ? local : '', temps,
           uri, sourceExifHasData(exif) ? exif : null);
@@ -1306,8 +1609,13 @@ export struct S1Home {
         this.openEditor(firstId);
       } else {
         const bad = uris.length - created;
-        this.showToast(bad > 0 ? `已导入 ${created} 张，${bad} 张失败` : `已导入 ${created} 张`);
+        // 多张分享同样不逐张弹窗：被本机内存压到 12 MP 的张数在这里说一次。
+        const capNote = this.ramCapped > 0 ? `，${ramCapNote(this.ramCapped)}` : '';
+        this.showToast((bad > 0 ? `已导入 ${created} 张，${bad} 张失败` : `已导入 ${created} 张`) + capNote);
       }
+    } else if (cancelled) {
+      // 用户自己点的取消：不提示「无法打开这张图片」。
+      this.showToast('已取消导入');
     } else {
       this.showImportNotice(failNote.length > 0 ? failNote : '无法打开这张图片');
     }
@@ -1352,6 +1660,60 @@ export struct S1Home {
     });
   }
 
+  // -------------------------------------------------------------------------
+  // 同组多帧对比选片（B 选片）
+  // -------------------------------------------------------------------------
+
+  /** 点卡片右下角徽标：把整组拼成 CompareItem[] 后开面板（缩略图只用 thumb.jpg）。 */
+  private openCompare(id: string): void {
+    if (this.batchLocked() || homeSel.active) return;
+    const index = this.groupOfId.get(id);
+    if (index === undefined) return;
+    const group = this.groups[index];
+    if (group.items.length < 2) return;
+    const items: CompareItem[] = [];
+    for (let i = 0; i < group.items.length; i++) {
+      const item = group.items[i];
+      const meta = this.metaById.get(item.id);
+      if (meta === undefined) continue;
+      items.push({
+        id: meta.id,
+        thumbPath: meta.thumbPath,
+        shotAt: item.shotAt,
+        importedAt: item.importedAt
+      });
+    }
+    if (items.length < 2) return;
+    this.compareItems = items;
+    this.compareTitle = group.kind === 'shot'
+      ? `同一次拍摄 · ${items.length} 张`
+      : `同一小时导入 · ${items.length} 张`;
+    this.compareVisible = true;
+  }
+
+  /** 面板里点选一格：关面板并进编辑器。 */
+  private pickFromCompare(id: string): void {
+    this.compareVisible = false;
+    this.openEditor(id);
+  }
+
+  /**
+   * 面板里长按一格：关面板，走现有删除二次确认（`actionSheet` 的 `confirmDelete` 分支）。
+   * 延迟 260ms 再开动作面板：两张 `bindSheet` 同一帧切换会互相抢窗口（批量结果页同款问题）。
+   */
+  private deleteFromCompare(id: string): void {
+    const meta = this.metaById.get(id);
+    this.compareVisible = false;
+    if (meta === undefined) return;
+    if (this.compareTimer >= 0) clearTimeout(this.compareTimer);
+    this.compareTimer = setTimeout(() => {
+      this.compareTimer = -1;
+      this.actionTarget = meta;
+      this.confirmDelete = true;
+      this.actionVisible = true;
+    }, 260);
+  }
+
   /** 分享的是 `preview.jpg`（最近一次成片）；没导出过就没有可分享的东西。 */
   private async share(): Promise<void> {
     const target = this.actionTarget;
@@ -1386,12 +1748,19 @@ export struct S1Home {
       return;
     }
     this.busy = true;
-    const message = await saveImageFileToGallery(
-      getContext(this) as common.UIAbilityContext,
-      target.previewPath,
-      `潜影 ${this.dateLabel(target.updatedAt)}`,
-      this.logPath);
-    this.busy = false;
+    let message = '';
+    try {
+      message = await saveImageFileToGallery(
+        getContext(this) as common.UIAbilityContext,
+        target.previewPath,
+        `潜影 ${this.dateLabel(target.updatedAt)}`,
+        this.logPath);
+    } catch (error) {
+      // H6：保存失败也必须把 busy 放掉，否则首页整页被遮罩挡住。
+      message = error instanceof Error ? error.message : '保存失败';
+    } finally {
+      this.busy = false;
+    }
     this.showToast(message.length === 0 ? '已保存到图库' : message);
   }
 
@@ -1513,6 +1882,15 @@ export struct S1Home {
       // 整张卡可点，高 >= 44：热区达标（AGENTS §1.2）。
       .height(72)
       .margin({ top: SPACE.s })
+      .onAreaChange((_old: Area, now: Area) => {
+        const w = Number(now.width);
+        const h = Number(now.height);
+        const gx = Number(now.globalPosition.x);
+        const gy = Number(now.globalPosition.y);
+        if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+          this.sampleRect = new TourRect(gx, gy, w, h);
+        }
+      })
       .onClick(() => {
         this.openBundledSample();
       })
@@ -1541,7 +1919,7 @@ export struct S1Home {
           if (this.batchLocked()) return;
           // 多选态里点卡片 = 切换选中，不再进编辑器（v0.29.0）。
           if (homeSel.active) {
-            homeSel.toggle(meta.id);
+            this.toggleSelect(meta.id);
           } else {
             this.openEditor(meta.id);
           }
@@ -1560,6 +1938,32 @@ export struct S1Home {
 
       // 多选覆盖层（着色 + 勾圈）常挂，内部靠 `homeSel` 自己显隐，见 CardSelectLayer。
       CardSelectLayer({ cardId: meta.id })
+
+      // 同组 ≥2 张时在右下角给一个徽标（如 ×3）：热区 44×44（AGENTS §1.2），
+      // 视觉只是一颗 22vp 的药丸。绝对定位到卡片右下角，不覆盖整张图，
+      // 所以点徽标进对比、点其它地方仍进编辑器/多选。
+      if (this.groupCount(meta.id) >= 2) {
+        Stack({ alignContent: Alignment.BottomEnd }) {
+          Text(`×${this.groupCount(meta.id)}`)
+            .fontFamily(FONT_TABULAR)
+            .fontSize(TYPE.microSize)
+            .fontColor(DARK.textPrimary)
+            .height(22)
+            .padding({ left: 7, right: 7 })
+            .borderRadius(11)
+            .backgroundColor(DARK.overlay)
+            .border({ width: 1, color: glassBorderColor('capsule') })
+        }
+        .width(44)
+        .height(44)
+        .position({ x: '100%', y: '100%' })
+        .markAnchor({ x: '100%', y: '100%' })
+        .offset({ x: -2, y: -2 })
+        .onClick(() => {
+          this.openCompare(meta.id);
+        })
+        .accessibilityText(`同组 ${this.groupCount(meta.id)} 张，打开对比选片`)
+      }
     }
     .width('100%')
     // 为什么必须给 Stack 定高：外层 Column 被行高撑满，覆盖层的 height('100%') 会跟着撑成整列，
@@ -1614,14 +2018,22 @@ export struct S1Home {
               this.card(meta)
             }
             .layoutWeight(1)
-          }, (meta: ProjectMeta) => `${meta.id}-${meta.updatedAt}`)
+          }, (meta: ProjectMeta) => `${meta.id}-${meta.updatedAt}-g${this.groupCount(meta.id)}`)
           ForEach(this.fillers(chunk.length), (slot: number) => {
             Column().layoutWeight(1)
           }, (slot: number) => `fill-${slot}`)
         }
         .width('100%')
         .alignItems(VerticalAlign.Top)
-      }, (chunk: ProjectMeta[]) => RowDataSource.keyOf(chunk))
+      }, (chunk: ProjectMeta[]) => {
+        // 行键必须带上组大小：分组变化（导入第 5 张）时卡片 id/updatedAt 都不变，
+        // 只拼 id 会让 LazyForEach 复用旧行，右下角徽标停留在 ×4（实测）。
+        let key = RowDataSource.keyOf(chunk);
+        for (let i = 0; i < chunk.length; i++) {
+          key += `g${this.groupCount(chunk[i].id)};`;
+        }
+        return key;
+      })
     }
     .width('100%')
   }
@@ -1673,6 +2085,24 @@ export struct S1Home {
     .borderRadius(RADIUS.card)
     .border({ width: 1, color: 'rgba(255,255,255,0.08)' })
     .margin({ left: SPACE.pageH, right: SPACE.pageH, bottom: 96 })
+  }
+
+  /** 同组多帧对比选片面板（B 选片，2 格 / 4 格）。 */
+  @Builder
+  compareSheet() {
+    CompareSelectSheet({
+      items: this.compareItems,
+      title: this.compareTitle,
+      onPick: (id: string): void => {
+        this.pickFromCompare(id);
+      },
+      onDelete: (id: string): void => {
+        this.deleteFromCompare(id);
+      },
+      onClose: (): void => {
+        this.compareVisible = false;
+      }
+    })
   }
 
   /** 配方 / 画质共用一个 sheet 宿主，靠 batchMode 切换内容；结果页有独立锚点。 */
@@ -1757,8 +2187,7 @@ export struct S1Home {
   @Builder
   batchResultSheet() {
     Column({ space: SPACE.s }) {
-      Text(summarizeBatch(this.batchOk, this.batchFailures, this.batchCancelled,
-        this.batchOk + this.batchFailures.length, this.batchTotal).title)
+      Text(batchSummary(this.batchOk, this.batchFailures.length))
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.sectionSize)
         .fontColor(DARK.textPrimary)
@@ -2403,6 +2832,19 @@ export struct S1Home {
           }
         })
 
+      // 零尺寸锚点：同组多帧对比选片面板。
+      Row()
+        .width(0)
+        .height(0)
+        .bindSheet(this.compareVisible, this.compareSheet(), {
+          height: SheetSize.FIT_CONTENT,
+          dragBar: false,
+          backgroundColor: DARK.bgSurface,
+          onDisappear: () => {
+            this.compareVisible = false;
+          }
+        })
+
       // 多选态底部操作条：三颗按钮，抬到 tab bar 之上。
       if (homeSel.active && !this.batchRunning) {
         this.bulkActionBar()
@@ -2446,6 +2888,35 @@ export struct S1Home {
       // 批量显影/导出期间全屏进度（覆盖底栏与顶栏，防止重复触发）。
       if (this.batchRunning) {
         this.batchProgressOverlay()
+      }
+
+      // 新手教程：只在首页前台显示。进编辑器 / 切页签 → active=false，浮层卸载、进度保留；
+      // 回首页 → 从 tourStep 继续。气泡坐标见 model/tourGeometry（底部安全线 = 屏高 − 96vp）。
+      if (this.tourOn && this.active && !this.loading) {
+        TourOverlay({
+          screen: new TourScreen(this.tourW, this.tourH, topInset(), safeBottomInset()),
+          startIndex: this.tourStep,
+          page: 'home',
+          importRect: homeImportRect(new TourScreen(this.tourW, this.tourH, topInset(), safeBottomInset())),
+          sampleRect: this.sampleRect,
+          onStepChange: (index: number) => {
+            console.info(`[TOUR] home onStepChange ${index}`);
+            this.tourStep = index;
+          },
+          onLeavePage: () => {
+            console.info('[TOUR] home onLeavePage');
+            this.tourOn = false;
+          },
+          onPrimaryAction: () => {
+            this.startTourSample();
+          },
+          onFinish: (completed: boolean) => {
+            setTourSeen(prefsTourStore(getContext(this) as common.UIAbilityContext), true);
+            tourFlow.stop();
+            this.tourOn = false;
+            this.tourStep = 0;
+          }
+        })
       }
     }
     .width('100%')

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "grade_kernel.h"
+#include "curve_parity_cases.h"
 
 namespace {
 
@@ -520,6 +521,102 @@ void test_curves() {
     }
 }
 
+// v0.55.0 / N2：曲线按真实 x 求值，与 ArkTS `evalCurve()` 对拍。
+// 期望值表 `curve_parity_cases.h` 由 `tests/arkts/curveParity.test.mjs --write` 用 ArkTS 那份
+// `evalCurve()` 生成，那个测试同时校验表与 ArkTS 当前输出一致——所以这里绿 = 两端同一条线。
+void test_curve_parity() {
+    std::printf("\n2d. 曲线 x 原样下发：native 与 ArkTS evalCurve() 对拍\n");
+    using latent_grade::detail::curve_at_grid;
+    using latent_grade::detail::curve_at_xy;
+    double worst_all = 0.0;
+    for (int c = 0; c < curve_parity::kCases; ++c) {
+        const curve_parity::Case& k = curve_parity::kTable[c];
+        double worst = 0.0;
+        double worst_grid = 0.0;
+        for (int i = 0; i < curve_parity::kProbes; ++i) {
+            worst = std::max(worst, std::fabs(curve_at_xy(k.xs, k.ys, k.v[i]) - k.want[i]));
+            if (k.on_grid) {
+                // x 在等距网格上：新公式与 v0.39 起的旧公式必须给出同一个值（老曲线画面不变）。
+                worst_grid = std::max(worst_grid,
+                                      std::fabs(curve_at_grid(k.ys, k.v[i]) - curve_at_xy(k.xs, k.ys, k.v[i])));
+            }
+        }
+        worst_all = std::max(worst_all, worst);
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "max |native - ArkTS| = %.3g", worst);
+        ok(std::string("对拍 ") + k.name + "（80 个探针，容差 1e-12）", worst <= 1e-12, buf);
+        std::printf("       %s\n", buf);
+        if (k.on_grid) {
+            std::snprintf(buf, sizeof(buf), "max |旧等距公式 - 新公式| = %.3g", worst_grid);
+            ok(std::string("网格上的旧曲线 ") + k.name + "：新旧公式一致（容差 1e-12）", worst_grid <= 1e-12, buf);
+            std::printf("       %s\n", buf);
+        }
+    }
+    // 整条链（LUT → 8bit）：横向拖过的那一例，画面上的灰阶必须落在 ArkTS 那条线上（±1 LSB）。
+    {
+        const curve_parity::Case& k = curve_parity::kTable[0];
+        latent_grade::Grade g;
+        for (int i = 0; i < 5; ++i) {
+            g.curve[0][i] = k.ys[i];
+            g.curve_x[0][i] = k.xs[i];
+        }
+        latent_grade::normalise(&g);
+        ok("横向拖过的曲线判为非中性（enabled=true）", g.enabled);
+        int worst_lsb = 0;
+        for (int i = 0; i <= 64; ++i) {
+            const double v = double(i) / 64.0;
+            const uint16_t in = uint16_t(v * 65535.0 + 0.5);
+            unsigned char out[3];
+            one_pixel(in, in, in, g, out);
+            const int want = int(curve_at_xy(k.xs, k.ys, v) * 255.0 + 0.5);
+            worst_lsb = std::max(worst_lsb, std::abs(int(out[0]) - want));
+        }
+        ok("整条链 16bit→LUT→8bit 与 ArkTS 折线一致（±1 LSB，65 个灰阶）", worst_lsb <= 1,
+           "max " + std::to_string(worst_lsb) + " LSB");
+        std::printf("       max %d LSB\n", worst_lsb);
+    }
+    // 中性：x 被挪过但每个点仍在对角线上 ⇒ 恒等 ⇒ 走 A1 的旧字节路径。
+    {
+        latent_grade::Grade g;
+        const double xs[5] = {0.0, 0.1, 0.4, 0.9, 1.0};
+        for (int ch = 0; ch < 4; ++ch) {
+            for (int i = 0; i < 5; ++i) {
+                g.curve_x[ch][i] = xs[i];
+                g.curve[ch][i] = xs[i];
+            }
+        }
+        latent_grade::normalise(&g);
+        ok("x 挪过但仍在对角线上：判中性（enabled=false）", !g.enabled);
+        const uint32_t w = 257, h = 193, stride = 272;
+        const std::vector<uint16_t> src = make_frame(w, h, stride, true);
+        std::vector<unsigned char> got(size_t(w) * h * 4, 0xAB);
+        std::vector<unsigned char> want(size_t(w) * h * 4, 0xCD);
+        latent_grade::rgba16_to_rgba8(src.data(), stride, w, h, g, got.data());
+        legacy_rgba16_to_rgba8(src.data(), stride, w, h, want.data());
+        ok("对角线曲线：逐字节等于 v0.34.x", std::memcmp(got.data(), want.data(), got.size()) == 0);
+    }
+    // 只写 curve 不写 curve_x 的调用方（旧 20 个数 ABI）：与显式写等距 x 逐字节相同。
+    {
+        const double s_curve[5] = {0.0, 0.14, 0.5, 0.86, 1.0};
+        latent_grade::Grade a, b;
+        for (int i = 0; i < 5; ++i) {
+            a.curve[0][i] = s_curve[i];
+            b.curve[0][i] = s_curve[i];
+            b.curve_x[0][i] = double(i) * 0.25;
+        }
+        latent_grade::normalise(&a);
+        latent_grade::normalise(&b);
+        const uint32_t w = 257, h = 193, stride = 272;
+        const std::vector<uint16_t> src = make_frame(w, h, stride, true);
+        std::vector<unsigned char> da(size_t(w) * h * 4, 0xAB);
+        std::vector<unsigned char> db(size_t(w) * h * 4, 0xCD);
+        latent_grade::rgba16_to_rgba8(src.data(), stride, w, h, a, da.data());
+        latent_grade::rgba16_to_rgba8(src.data(), stride, w, h, b, db.data());
+        ok("旧 ABI（只有 y）与新 ABI（等距 x + y）逐字节相同", std::memcmp(da.data(), db.data(), da.size()) == 0);
+    }
+    (void)worst_all;
+}
+
 void test_hsl() {
     std::printf("\n3. HSL 八带（v0.41.0 / B2-3）\n");
     // ① 显式全中性 hsl 数组：仍然是中性 ⇒ 走旧字节路径（A1）。
@@ -891,6 +988,7 @@ int main() {
     test_directions();
     test_lgg();
     test_curves();
+    test_curve_parity();
     test_hsl();
     test_timing();
     notice_baseline_quirk();
