@@ -15,7 +15,7 @@
 #   tapxy 540 1600         按坐标点一下
 #   swipe 540 1900 540 1200 上滑
 #   back                   返回
-# 产物：设计文档<name>.png
+# 产物：shots/<name>.png
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,7 +24,7 @@ source "${SCRIPT_DIR}/env.sh"
 
 ROOT="$SPEKTRALAB_ROOT"
 DIST="${ROOT}/dist"
-OUT="${ROOT}/../设计文档"
+OUT="${ROOT}/../shots"
 BUNDLE="com.latentfilm.app"
 ABILITY="EntryAbility"
 STEPS="${SCRIPT_DIR}/shots.txt"

@@ -51,7 +51,7 @@ LATENT 真机回归脚本（自动可验项）
   --fresh             安装前 bm uninstall（清掉项目/偏好；会删除已有项目）
   --hap <path>        指定 HAP（默认取 engine-ohos/dist 下最新的 arm64-sign.hap）
   --serial <sn>       指定真机串号（仍拒绝模拟器）
-  --out <dir>         指定输出目录（默认 测试报告<时间戳>）
+  --out <dir>         指定输出目录（默认 .qa-out/device-regress/<时间戳>）
 
 产物：
   report.md           汇总表 + 每步证据
@@ -99,7 +99,7 @@ if [[ "$HAP" != /* && ! -e "$HAP" ]]; then
   HAP="$ROOT/engine-ohos/dist/$(basename "$HAP")"
 fi
 if [[ -z "$OUT" ]]; then
-  OUT="$ROOT/测试报告$(date +%Y%m%d-%H%M%S)"
+  OUT="$ROOT/.qa-out/device-regress/$(date +%Y%m%d-%H%M%S)"
 fi
 
 # --------------------------------------------------------------- 设备发现 ---
@@ -955,7 +955,7 @@ VER=$(h shell "bm dump -n $BUNDLE" 2>/dev/null | tr -d '\r' | grep -m1 'versionN
   echo ""
   echo "判定约定：**PASS** 自动通过；**FAIL** 自动不通过；**MANUAL** 被系统 UI 拦住、证据已采样；**SKIP** 本机不适用。"
   echo ""
-  echo "> 只能人工的项见 \`设计文档\`（出图观感 / 触感 / 转场 / 系统弹窗授权 / 分享与相册 / 折叠屏）。"
+  echo "> 只能人工的项见项目文档（出图观感 / 触感 / 转场 / 系统弹窗授权 / 分享与相册 / 折叠屏）。"
   echo ""
   echo "## 汇总表"
   echo ""

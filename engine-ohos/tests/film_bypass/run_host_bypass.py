@@ -10,7 +10,7 @@ Renders four frames from one input:
   C  B + overscan_active / overscan_format=135
   D  B + print_exposure=1.5
 
-Writes 测试报告{A,B,C,D,input}.png, a run log, stats.json and
+Writes output/{A,B,C,D,input}.png, a run log, stats.json and
 report.md. Pure host-side validation; no app/ sources are touched.
 """
 import json
@@ -440,7 +440,7 @@ def write_report(st, hello):
         "%s× → 均值 %.1f" % (k, v) for k, v in st.get("print_exposure_sweep", {}).items()))
 
     lines.append("\n## 日志证据\n")
-    lines.append("完整日志：`测试报告`。关键行：\n")
+    lines.append("完整日志：`host-run.log`。关键行：\n")
     lines.append("```")
     try:
         with open(os.path.join(OUTDIR, "host-run.log"), encoding="utf-8") as f:
@@ -451,8 +451,8 @@ def write_report(st, hello):
         pass
     lines.append("```")
     lines.append("\n## 产物\n")
-    lines.append("- `测试报告` / `B.png` / `C.png` / `D.png` / `input.png`")
-    lines.append("- `测试报告`、`host-run.log`")
+    lines.append("- `A.png` / `B.png` / `C.png` / `D.png` / `input.png`")
+    lines.append("- `stats.json`、`host-run.log`")
 
     lines.append("\n## 结论（12 行）\n")
     verdicts = [

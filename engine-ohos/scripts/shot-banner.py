@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """横版宣传图（浅底 + 左侧文案 + 右侧手机截图），对应市场「预览」里那张 banner。
 
-产物：设计文档（默认 1600×1000，另出 1080×675 小图）
+产物：banner.png（默认 1600×1000，另出 1080×675 小图）
 
 用法：
   python engine-ohos/scripts/shot-banner.py

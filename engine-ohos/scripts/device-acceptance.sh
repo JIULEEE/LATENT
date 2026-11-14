@@ -45,7 +45,7 @@ usage() {
 用法: $(basename "$0") [选项]
 
   --apk <hap 路径>    要装的包（默认: engine-ohos/dist/LATENT-v0.34.5-arm64-sign.hap）
-  --out <目录>        输出目录（默认: 测试报告<YYYYmmdd-HHMMSS>）
+  --out <目录>        输出目录（默认: .qa-out/acc-<YYYYmmdd-HHMMSS>）
   --serial <串号>     设备串号（默认: hdc list targets 第一行）
   --fresh             先 bm uninstall 清数据再装（项目/偏好全清）
   --keep              结束后不 force-stop（默认也不停，占位用于对称）
@@ -117,7 +117,7 @@ fi
 
 # ------------------------------------------------------------------- 目录 ----
 if [[ -z "$OUT" ]]; then
-  OUT="$ROOT/测试报告$(date +%Y%m%d-%H%M%S)"
+  OUT="$ROOT/.qa-out/acc-$(date +%Y%m%d-%H%M%S)"
 fi
 mkdir -p "$OUT"/{dumps,shots,evidence}
 OUT=$(cd "$OUT" && pwd)

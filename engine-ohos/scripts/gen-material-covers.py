@@ -15,7 +15,7 @@
   python engine-ohos/scripts/gen-material-covers.py --check     # 只校验尺寸/体积/齐全
   python engine-ohos/scripts/gen-material-covers.py --sheet     # 只重拼 contact sheet
 输出：app/entry/src/main/resources/rawfile/spk/covers/{frame,paper}_*.png（320×400）
-      测试报告（17 张拼图，5 列，供目检）
+      产物：covers-sheet.png（17 张拼图，5 列，供目检）
 """
 import argparse
 import io

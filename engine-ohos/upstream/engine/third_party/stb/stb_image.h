@@ -7482,8 +7482,8 @@ static int stbi__pic_info(stbi__context *s, int *x, int *y, int *comp)
 // Portable Gray Map and Portable Pixel Map loader
 // by Ken Miller
 //
-// PGM: http://netpbm.sourceforge.net/设计文档
-// PPM: http://netpbm.sourceforge.net/设计文档
+// PGM: http://netpbm.sourceforge.net/doc/pgm.html
+// PPM: http://netpbm.sourceforge.net/doc/ppm.html
 //
 // Known limitations:
 //    Does not support comments in the header section
