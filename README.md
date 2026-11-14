@@ -188,4 +188,4 @@ python engine-ohos/scripts/check-ui-compliance.py                  # UI 合规�
 
 ## 反馈
 
-欢迎通过 [Issues](https://github.com/JIULEEE/SpektraLab-oh/issues) 反馈问题或提交 Pull Request。
+欢迎通过 [Issues](https://github.com/JIULEEE/LATENT/issues) 反馈问题或提交 Pull Request。

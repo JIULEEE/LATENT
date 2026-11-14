@@ -197,4 +197,4 @@ The app links it statically, so GPL-3.0 applies to the project as a whole.
 ## Feedback
 
 Issues and pull requests are welcome at
-[Issues](https://github.com/JIULEEE/SpektraLab-oh/issues).
+[Issues](https://github.com/JIULEEE/LATENT/issues).
