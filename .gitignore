@@ -4,6 +4,9 @@
 #   engine-ohos/ 引擎移植层（构建脚本、补丁、测试、upstream 引擎源码）
 # 顶层其余内容属于本地工作区（桌面 / Android 上游源码树、内部文档、AI 协作记录），
 # 一律不进版本库。
+# 例外（2026-11-17）：`doc/**/*.md` 与 `design/**/*.md` 是 AGENTS/FR 表/design 冻结表的
+# 规则来源，用 `git add -f` 入库；同目录的图片、HTML 预览仍留本地。
+# `qa_tmp/report-*.md` 作为验证记录同样 `-f` 入库，截图不跟。
 # ---------------------------------------------------------------------------
 /*
 !/.gitignore
@@ -32,6 +35,7 @@
 /engine-ohos/hap/
 /engine-ohos/tmp/
 /engine-ohos/tests/stress/logs/
+/engine-ohos/tests/arkts/.build/
 **/__pycache__/
 *.pyc
 
