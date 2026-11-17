@@ -10,9 +10,12 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '../../..');
 const ETS = join(ROOT, 'app/entry/src/main/ets');
 const D = await import(pathToFileURL(join(HERE, '.build', 'draftPolicy.ts')).href);
-const VM = readFileSync(join(ETS, 'viewmodels/EditorVM.ets'), 'utf8');
-const STORE = readFileSync(join(ETS, 'services/projectStore.ets'), 'utf8');
-const ED = readFileSync(join(ETS, 'pages/S2Editor.ets'), 'utf8');
+// Windows 工作树是 CRLF（core.autocrlf=true），跨行正则（如 cancelDraftTimer();\n）
+// 在 \r\n 下会失配、误报 0 处接线。统一把读入的源码归一成 LF 再断言。
+const lf = (p) => readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
+const VM = lf(join(ETS, 'viewmodels/EditorVM.ets'));
+const STORE = lf(join(ETS, 'services/projectStore.ets'));
+const ED = lf(join(ETS, 'pages/S2Editor.ets'));
 
 let pass = 0;
 const fails = [];

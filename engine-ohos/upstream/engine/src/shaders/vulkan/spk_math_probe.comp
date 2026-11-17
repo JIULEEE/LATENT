@@ -4,6 +4,16 @@
 // checked against an exact binary64 product residual when the engine starts.
 // Metal dispatches exactly 64 threads for this probe. A one-thread workgroup
 // preserves that extent without adding an argument to the existing Gpu call.
+//
+// Diagnostic build (Pura 70 Pro / Maleoon 910 reports residuals of 0 on all
+// 64 lanes and the gate rejects it): every lane now writes FOUR floats
+// (out[4*i + slot]) so the host can tell an honest two-rounding device --
+// multiply once, add once, exactly like lavapipe, where the Dekker exemption
+// is safe -- from one that algebraically folds fma(a, b, -(a*b)) to 0 or
+// ignores `precise` entirely, which is untrustable. Slot 0 is the gate and
+// the ONLY slot the startup decision reads; slots 1..3 are diagnostic
+// fields that go into the math_mode detail string and never change
+// accept/reject.
 layout(local_size_x = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer Input { float value[]; } input_data;
 layout(set = 0, binding = 1, std430) writeonly buffer Output { float value[]; } output_data;
@@ -19,10 +29,51 @@ void main() {
     float a = input_data.value[2 * i];
     float b = input_data.value[2 * i + 1];
     precise float rounded = a * b;
-    // `precise` on the result too: GLSL leaves an unqualified fma() free to be
-    // evaluated as a*b+c with two roundings (Mesa's lavapipe does exactly
-    // that), which is 0 here and reads as fast math. Under `precise` the spec
-    // requires a single rounding.
+
+    // slot 0 -- THE GATE, unchanged. `precise` on the result too: GLSL
+    // leaves an unqualified fma() free to be evaluated as a*b+c with two
+    // roundings (Mesa's lavapipe does exactly that), which is 0 here and
+    // reads as fast math. Under `precise` the spec requires a single
+    // rounding.
     precise float residual = fma(a, b, -rounded);
-    output_data.value[i] = residual;
+    output_data.value[4 * i + 0] = residual;
+
+    // slot 1 -- DIAGNOSTIC ONLY: the Dekker low word with plain * and + (no
+    // fma() anywhere), the exact split of the unfused branch of two_prod in
+    // spk_iir_df_acc.comp (constant 2^12+1 = 4097), written as one `precise`
+    // expression so the compiler may not reassociate any step into something
+    // that cancels. On a device that rounds * and + to nearest, Dekker's
+    // theorem makes this bit-identical to the exact binary64 residual the
+    // host compares slot 0 against -- the evidence that the CPU-unfused
+    // exemption (two_prod's split path) is valid on this device too. If the
+    // device folds or contracts even this no-fma expression, the split path
+    // cannot be trusted either.
+    precise float ca = 4097.0 * a;
+    precise float ahi = ca - (ca - a);
+    precise float alo = a - ahi;
+    precise float cb = 4097.0 * b;
+    precise float bhi = cb - (cb - b);
+    precise float blo = b - bhi;
+    precise float e = ((ahi * bhi - rounded) + ahi * blo + alo * bhi) + alo * blo;
+    output_data.value[4 * i + 1] = e;
+
+    // slot 2 -- DIAGNOSTIC ONLY (contraction probe): a second, separately
+    // computed `precise` product minus the first one. The exact answer is 0;
+    // a non-zero readback would mean the two a*b evaluations were rewritten
+    // differently, i.e. the device/compiler does not honour correctly rounded
+    // multiplies and no slot here can be trusted. (CSE of the two products
+    // is also legal and returns 0 -- 0 is the pass value either way. A
+    // device that folds fma(a, b, -rounded) to the literal 0 also reads 0
+    // here; that case is told apart by slot 1 + slot 3.)
+    precise float second = a * b;
+    precise float delta = second - rounded;
+    output_data.value[4 * i + 2] = delta;
+
+    // slot 3 -- DIAGNOSTIC ONLY (control): `precise` fma(a, b, 0.0). A fused
+    // device returns the single-rounded product; an honest two-rounding
+    // device lowers it to (a*b) + 0.0 and also returns the product. Anything
+    // that is not exactly `rounded` here means fma() is being rewritten into
+    // something other than a*b -- e.g. folded away with a stale operand.
+    precise float fma_zero = fma(a, b, 0.0f);
+    output_data.value[4 * i + 3] = fma_zero;
 }

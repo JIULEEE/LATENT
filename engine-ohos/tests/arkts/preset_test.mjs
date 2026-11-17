@@ -22,6 +22,7 @@ const FILES = [
   'shootParams',
   'frameParams',
   'gradeParams',
+  'perspectiveMath',
   'geometryParams',
   'localAdjust',
   'materials',
@@ -347,9 +348,9 @@ ok('幂等：再排一次结果不变', () => {
 // ---------------------------------------------------------------------------
 const officialText = readFileSync(OFFICIAL_JSON, 'utf8');
 
-ok('官方 official.json 能解析出 7 条且字段合法', () => {
+ok('官方 official.json 能解析出 23 条且字段合法', () => {
   const list = O.parseOfficialPresets(officialText);
-  assert.equal(list.length, 7);
+  assert.equal(list.length, 23);
   for (const preset of list) {
     assert.ok(preset.id.length > 0, preset.name);
     assert.ok(preset.name.length > 0, preset.id);
@@ -358,8 +359,10 @@ ok('官方 official.json 能解析出 7 条且字段合法', () => {
     assert.ok(preset.body.paperId.length > 0, preset.id);
     assert.ok(preset.body.print.print_exposure > 0, preset.id);
     assert.ok(Number.isFinite(preset.body.grade.contrast), preset.id);
-    assert.ok(MAT.findFilm(preset.body.filmId) !== null, `${preset.id} film ${preset.body.filmId}`);
-    assert.ok(MAT.findPaper(preset.body.paperId) !== null, `${preset.id} paper ${preset.body.paperId}`);
+    const film = MAT.findFilm(preset.body.filmId);
+    const paper = MAT.findPaper(preset.body.paperId);
+    assert.ok(film !== null && paper !== null, preset.id);
+    assert.ok(MAT.isCompatible(film, paper), `${preset.id} 黑白/彩色材料不兼容`);
   }
   const ids = new Set(list.map((p) => p.id));
   assert.equal(ids.size, list.length, 'id 必须唯一');

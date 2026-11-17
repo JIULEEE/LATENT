@@ -122,7 +122,7 @@ export struct PaperSheet {
     .borderRadius(RADIUS.card)
     .border({
       width: 1,
-      color: paper.id === this.vm.selectedPaperId ? DARK.accent : DARK.lineSubtle
+      color: paper.id === this.vm.selectedPaperId ? DARK.accentInk : DARK.lineSubtle
     })
     .onClick(() => {
       this.vm.switchPaper(paper.id);
@@ -178,7 +178,7 @@ export struct PaperSheet {
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
         .lineHeight(TYPE.microLine)
-        .fontColor(this.vm.notice.length > 0 ? DARK.accent : DARK.textSecondary)
+        .fontColor(this.vm.notice.length > 0 ? DARK.accentInk : DARK.textSecondary)
         .width('100%')
         .height(32)
 

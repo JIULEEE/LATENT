@@ -19,6 +19,7 @@ const FILES = [
   'shootParams',
   'frameParams',
   'gradeParams',
+  'perspectiveMath',
   'geometryParams',
   'localAdjust',
   'materials',

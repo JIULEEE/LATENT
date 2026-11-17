@@ -86,7 +86,7 @@ export struct CompareSelectSheet {
       Text(label)
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.captionSize)
-        .fontColor(this.gridSize === size ? DARK.bgBase : DARK.textSecondary)
+        .fontColor(this.gridSize === size ? DARK.onAccent : DARK.textSecondary)
     }
     .height(44)
     .padding({ left: SPACE.m, right: SPACE.m })
@@ -116,11 +116,12 @@ export struct CompareSelectSheet {
         Text(`${ordinal}`)
           .fontFamily(FONT_TABULAR)
           .fontSize(TYPE.microSize)
-          .fontColor(DARK.textPrimary)
+          .fontColor(DARK.overlayText)
           .width(22)
           .height(22)
           .textAlign(TextAlign.Center)
           .borderRadius(11)
+          // token-exempt: 压在照片上
           .backgroundColor('rgba(11,11,12,0.72)')
           .margin({ left: 6, top: 6 })
       }

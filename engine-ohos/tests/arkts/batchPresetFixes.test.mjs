@@ -17,7 +17,7 @@ mkdirSync(BUILD, { recursive: true });
 
 const FILES = [
   'batchMath', 'preset', 'printParams', 'shootParams', 'frameParams', 'gradeParams',
-  'geometryParams', 'localAdjust', 'materials', 'paramSpec',
+  'perspectiveMath', 'geometryParams', 'localAdjust', 'materials', 'paramSpec',
   'gateCrop', 'recipeSource', 'previewCache'
 ];
 for (const name of FILES) {
@@ -274,7 +274,7 @@ ok('接线：批量用 planGateCrop，临时几何 / 清双帧不赋回 recipe',
   assert.ok(one.includes('planGateCrop(frame.overscan_active, frame.overscan_format,'));
   assert.ok(!/recipe\.geometry\s*=[^=]/.test(one), 'runOne 仍在改 recipe.geometry');
   assert.ok(!/recipe\.frame\s*=[^=]/.test(one), 'runOne 仍在改 recipe.frame');
-  assert.ok(one.includes('this.fullDelta(recipe, frame, geometry, opened.neutral)'));
+  assert.ok(one.includes('this.fullDelta(recipe, frame, geometry, opened.neutral, direct)'));
   const delta = code(between(BATCH, 'private fullDelta(', 'private pushObject('));
   assert.ok(!delta.includes('parseGeometry(recipe.geometry)'), 'fullDelta 仍从 recipe 取几何');
 });
@@ -446,11 +446,11 @@ ok('13 只有官方配方走 cover；我的配方从样张起步', () => {
   assert.ok(c.includes("this.markPresetStage(key, this.hasBundledCover(key) ? 'cover' : 'sample');"));
   assert.ok(!c.includes("this.markPresetStage(key, 'cover');"));
 });
-ok('13 随包封面与官方配方一一对应（7 张）', () => {
+ok('13 随包封面与官方配方一一对应（23 张）', () => {
   const official = JSON.parse(readFileSync(
     join(ROOT, 'app/entry/src/main/resources/rawfile/presets/official.json'), 'utf8'));
   const list = Array.isArray(official) ? official : official.presets;
-  assert.equal(list.length, 7);
+  assert.equal(list.length, 23);
   for (const p of list) {
     const size = readFileSync(
       join(ROOT, `app/entry/src/main/resources/rawfile/presets/covers/${p.id}.jpg`)).length;
@@ -462,7 +462,7 @@ ok('14b PresetSheet 不再有 rgba( / BlurStyle. 字面量', () => {
   assert.ok(!c.includes('rgba('), '还有 rgba(');
   assert.ok(!c.includes('BlurStyle.'), '还有 BlurStyle.');
   assert.ok(c.includes(".backgroundBlurStyle(glassBlur('roundBtn'))"));
-  assert.ok(c.includes('.backgroundColor(GLASS_FILL)'));
+  assert.ok(c.includes(".backgroundColor(glassFill())"));
 });
 
 console.log(`\nbatchPresetFixes: ${pass} passed, ${fails.length} failed`);

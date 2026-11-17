@@ -38,6 +38,7 @@ import {
   hdsMaterial
 } from '@kit.UIDesignKit';
 import { DARK } from '../theme/tokens';
+import { glassFallbackBg } from '../theme/glass';
 import { cutoutInset, cutoutTopInset } from '../services/systemBars';
 
 /**
@@ -169,8 +170,9 @@ export function safeBottomInset(): number {
  * ★ v0.30.0：模拟器/无 Vulkan 设备上 `hasImmersive === false`，标题条退回「无材质」——
  *   背景是透明的，滚上来的内容直接压在标题字上（实测设置页「设置」与「使用指南」重叠）。
  *   与其让它变成两种失败态之一，不如退成一条不透明的色带：字永远看得到，只是没有磨砂。
+ *
+ * ★ skin：不再缓存成模块级常量（切皮肤后会留旧色），现读 `glassFallbackBg()`。
  */
-const GLASS_FALLBACK_BG = DARK.glassFallback;
 
 /** 统一构造三页共用的标题栏。`withMaterial` = 本机有官方沉浸材质（`hasImmersive`）。 */
 export function glassTitleBar(mainTitle: string, subTitle: string,
@@ -180,7 +182,7 @@ export function glassTitleBar(mainTitle: string, subTitle: string,
     title.subTitle = subTitle;
   }
   const content: TitleBarContentOptions = { title: title };
-  const barBg = withMaterial ? 'rgba(0,0,0,0.00)' : GLASS_FALLBACK_BG;
+  const barBg = withMaterial ? 'rgba(0,0,0,0.00)' : glassFallbackBg();
   // ★ v0.29.0：右上角动作按钮只能挂在 `content.menu`（TitleBar 上没有另一个 menu 入口）。
   // 目前只有首页用它放「选择」/「全选 · 取消」。
   if (menu !== undefined) content.menu = menu;

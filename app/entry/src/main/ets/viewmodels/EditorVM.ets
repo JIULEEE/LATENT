@@ -94,21 +94,25 @@ import {
   CropRect,
   FrameDims,
   GeometryParams,
+  KeystoneCorners,
   NEUTRAL_GEOMETRY,
   centeredCrop,
   clampGeometry,
   displayCropFor,
   displayDims,
+  effectiveCrop,
   fitCropToAspect,
   gateAspect,
   geometryDelta,
   geometryJson,
   isNeutralGeometry,
+  mapCropFromUnit,
   mockGeometryFrame,
   panCrop,
   panXOf,
   panYOf,
   parseGeometry,
+  rebaseKeystone,
   recropFor,
   sameGeometry,
   sourceCropFor,
@@ -191,6 +195,10 @@ import {
   sameLocalAdjust,
   withLocalAdjust
 } from '../model/localAdjust';
+// v0.58.x：默认态直出（无胶片 + 默认相纸 + 印相/边框/调色全中性）的判据是纯函数，
+// 引擎只收 `io.source_direct` 一个显式布尔键；离线单测见 sourceDirect.test.mjs。
+import type { SourceDirectState } from '../model/sourceDirect';
+import { shouldSourceDirect } from '../model/sourceDirect';
 import {
   ShootKey,
   ShootParams,
@@ -312,6 +320,8 @@ interface GeometryPatch {
   flipH?: boolean;
   flipV?: boolean;
   lockGate?: boolean;
+  /** A2 透视：源帧归一的四角（恒等时由 `clampGeometry` 归一成 undefined）。 */
+  keystone?: KeystoneCorners;
 }
 
 /**
@@ -326,7 +336,8 @@ function withGeometry(base: GeometryParams, patch: GeometryPatch): GeometryParam
     flipH: patch.flipH !== undefined ? patch.flipH : base.flipH,
     flipV: patch.flipV !== undefined ? patch.flipV : base.flipV,
     crop: patch.crop !== undefined ? patch.crop : base.crop,
-    lockGate: patch.lockGate !== undefined ? patch.lockGate : base.lockGate
+    lockGate: patch.lockGate !== undefined ? patch.lockGate : base.lockGate,
+    keystone: patch.keystone !== undefined ? patch.keystone : base.keystone
   };
 }
 
@@ -1035,6 +1046,12 @@ export class EditorVM {
   private exportTimer: number = -1;
   private exportSeq: number = 0;
   /**
+   * v0.57.1：在途导出锁。`cancelExport()` 只把 UI 状态置 canceled，native 渲染仍在跑；
+   * 这个锁跟的是「任务真正 settle」，期间其它导出/分享入口必须被拒，避免抢同一引擎会话。
+   */
+  private inflightJob: number = -1;
+  private jobInFlight: boolean = false;
+  /**
    * M2：按需分享（prepareShareJpeg）自己的繁忙标志。
    * 它在 rebuildShoot/flushPendingEdits 期间不占有 `exportState`，若不另设标志，
    * 用户点「保存到相册」会并发走 renderExportPixels 抢同一个引擎会话。
@@ -1092,6 +1109,11 @@ export class EditorVM {
   /** 烘进去的那块取景在未裁源图显示帧里的位置（裁切页在它之内继续裁）。 */
   private gateDisplay: CropRect = { x: 0, y: 0, w: 1, h: 1 };
   private committedPaperId: string = DEFAULT_PAPER_ID;
+  /**
+   * 引擎里当前已提交的 `io.source_direct`。引擎默认 false；`syncParams` / 印相 delta /
+   * 前期 delta 成功后回写。只在值变化时发键，否则每次印相拖动都会触发一次 pipeline 重建。
+   */
+  private committedSourceDirect: boolean = false;
   /**
    * 会话里引擎**实际**在用的 film_stock（引擎侧 id：无胶片模式下是 DEFAULT_FILM_ID）。
    * 空串 = 没有会话。v0.54.0 / A2：快路径靠它判断要不要把 `film_stock` 带进 set_params。
@@ -1372,6 +1394,45 @@ export class EditorVM {
       enlarger_illuminant: this.illuminant,
       glare_active: this.glareActive
     };
+  }
+
+  /** 默认态直出的判定输入；几何只作为契约字段，不参与条件（直出仍应用几何）。 */
+  private sourceDirectState(): SourceDirectState {
+    return {
+      noFilm: this.noFilm,
+      paperId: this.selectedPaperId,
+      // 实验开关关掉时引擎收到的边框本来就是全关（`frameForEngine`），判定必须同口径。
+      frame: frameForEngine(this.frame, this.frameSettingOn()),
+      print: this.printParams(),
+      neutralManual: this.neutralManual,
+      grade: this.grade,
+      lgg: this.lgg,
+      curves: this.curves,
+      hsl: this.hsl,
+      local: this.localAdjust,
+      shoot: this.shoot,
+      geometry: this.sessionGeometry()
+    };
+  }
+
+  /** 需要下发 `io.source_direct=true` 吗？条件全在 `model/sourceDirect`。 */
+  private sourceDirectWanted(): boolean {
+    return shouldSourceDirect(this.sourceDirectState());
+  }
+
+  /**
+   * 给 UI 判断控件是否有效：直出态下引擎不跑测光节点，`auto_exposure_method`
+   * 改了也不参与渲染。取 `sourceDirectWanted()` 而非已提交值，草稿参数一变
+   * UI 立即响应（不需要等下一次 syncParams 成功）。
+   */
+  sourceDirectActive(): boolean {
+    return this.sourceDirectWanted();
+  }
+
+  /** `source_direct` 的增量片段：值没变就一个键都不发（非 live，白发会重建 pipeline）。 */
+  private sourceDirectDelta(wanted: boolean): string {
+    if (wanted === this.committedSourceDirect) return '{}';
+    return `{"source_direct":${wanted ? 'true' : 'false'}}`;
   }
 
   /**
@@ -2328,7 +2389,11 @@ export class EditorVM {
   private async pushPrintCommit(): Promise<boolean> {
     const next = this.printParams();
     const paperId = this.selectedPaperId;
-    if (samePrint(next, this.committedPrint) && paperId === this.committedPaperId) {
+    // 印相数值没变但 `neutralManual` 翻面（手调中性滤镜后拖回原值 / 撤销回未手调）
+    // 同样会翻转默认态直出：不能在下面按「印相没变」早退，否则画面停在旧链上。
+    const direct = this.sourceDirectWanted();
+    if (samePrint(next, this.committedPrint) && paperId === this.committedPaperId &&
+      direct === this.committedSourceDirect) {
       this.dirty = false;
       return false;
     }
@@ -2345,7 +2410,7 @@ export class EditorVM {
         if (this.dropStale(job)) return false;
         return this.renderState !== 'failed';
       }
-      const delta = this.buildDelta(next, paperId);
+      const delta = this.buildDelta(next, paperId, direct);
       if (this.mock) {
         await delay(20);
       } else {
@@ -2368,6 +2433,7 @@ export class EditorVM {
       if (this.dropStale(job)) return false;
       this.committedPrint = this.printParams();
       this.committedPaperId = paperId;
+      this.committedSourceDirect = direct;
       const rendered = await this.renderLive(true, job);
       // 先停 creep 再判超车：否则被顶掉时留下一个每 140 ms 空转的 interval。
       this.stopCreep();
@@ -2395,11 +2461,16 @@ export class EditorVM {
     }
   }
 
-  private buildDelta(next: PrintParams, paperId: string): string {
+  private buildDelta(next: PrintParams, paperId: string, direct: boolean): string {
     const parts: string[] = [];
     if (paperId !== this.committedPaperId) parts.push(`"print_stock":"${paperId}"`);
     const changed = printDelta(next, this.committedPrint);
     if (changed.length > 2) parts.push(changed.slice(1, changed.length - 1));
+    // 印相层动一下就可能离开默认态：键必须和印相 delta 同一次发，引擎才会
+    // 重建 pipeline（非 live）并丢掉旧负片。
+    if (direct !== this.committedSourceDirect) {
+      parts.push(`"source_direct":${direct ? 'true' : 'false'}`);
+    }
     return `{${parts.join(',')}}`;
   }
 
@@ -2731,6 +2802,23 @@ export class EditorVM {
       sameCurves(nextCurves, this.committedCurves) && sameHsl(nextHsl, this.committedHsl)) {
       // 拖了一圈又回到已提交的值：不渲染、不进历史。
       this.dirty = false;
+      return;
+    }
+    // 调色从「非中性」回到「全中性」会翻转默认态直出：这是 SHOOT 层、非 live 的
+    // `io.source_direct`，调色快路径（regrade）不经过引擎参数，必须整条重建才能
+    // 让胶片/印相链真正退出（或重新进入）。反向（中性 → 非中性）同理。
+    if (this.sourceDirectWanted() !== this.committedSourceDirect) {
+      this.invalidateShare('grade');
+      this.markPendingRebuild();
+      await this.rebuildShoot();
+      if (this.renderState !== 'failed') {
+        this.committedGrade = next;
+        this.committedLgg = nextLgg;
+        this.committedCurves = nextCurves;
+        this.committedHsl = nextHsl;
+        this.pushHistory({ snapshot: before, layer: 'grade', label: '调色' });
+      }
+      this.scheduleRecipeSave();
       return;
     }
     const ok = await this.regradeLive('grade');
@@ -3176,7 +3264,8 @@ export class EditorVM {
         flipH: this.geometry.flipH,
         flipV: this.geometry.flipV,
         crop: fitted,
-        lockGate: this.geometry.lockGate
+        lockGate: this.geometry.lockGate,
+        keystone: this.geometry.keystone
       });
     } else if (key === 'overscan_pair' && value === false) {
       // v0.49.1 F2：关掉双帧必须同时把裁切复位到**单片门**（横幅 24:18 / 竖幅 18:24）。
@@ -3201,7 +3290,8 @@ export class EditorVM {
       flipH: this.geometry.flipH,
       flipV: this.geometry.flipV,
       crop: crop,
-      lockGate: this.geometry.lockGate
+      lockGate: this.geometry.lockGate,
+      keystone: this.geometry.keystone
     });
   }
 
@@ -3284,9 +3374,12 @@ export class EditorVM {
     this.latitudeCurvePending = '';
     // 前期 8 键 + 边框 15 键 + 几何 8 键共用同一次 setParams：引擎只认一次 invalidated。
     // 中性几何的 delta 是 '{}'，merge 后等于没发（A4：中性一个几何键都不进 set_params）。
-    const delta = mergeDelta(mergeDelta(mergeDelta(mergeDelta(shootDelta(next, this.committedShoot),
+    // 默认态直出跟着这一份走：边框/局部/宽容度一动，条件就可能翻面。
+    const direct = this.sourceDirectWanted();
+    const delta = mergeDelta(mergeDelta(mergeDelta(mergeDelta(mergeDelta(shootDelta(next, this.committedShoot),
       this.frameDeltaOrEmpty()), geometryDelta(this.sessionGeometry(), this.committedGeometry)),
-      localDelta(this.localAdjust, this.committedLocalAdjust)), curve);
+      localDelta(this.localAdjust, this.committedLocalAdjust)), curve),
+      this.sourceDirectDelta(direct));
     // 这份 delta 是按哪个「边框开关」算的：成功后连同 committedFrame 一起回写。
     const frameOn = this.frameSettingOn();
     if (delta === '{}') {
@@ -3324,6 +3417,7 @@ export class EditorVM {
       this.committedFrameOn = frameOn;
       this.committedGeometry = this.sessionGeometry();
       this.committedLocalAdjust = this.localAdjust;
+      this.committedSourceDirect = direct;
       if (curve.length > 0) this.committedLatitudeCurve = curve;
       const rendered = await this.renderLive(false, job);
       this.stopCreep();
@@ -3547,16 +3641,34 @@ export class EditorVM {
    */
   private sessionGeometry(): GeometryParams {
     if (!this.gateBaked) return this.geometry;
-    return withGeometry(this.geometry, { crop: { x: 0, y: 0, w: 1, h: 1 } });
+    const g = this.geometry;
+    const k = g.keystone;
+    // A2 透视：烘过片门后会话输入图是 `gateDisplay` 那一块（源帧空间 = sourceCropFor），
+    // quad 必须重表达在**这张图**之内再下发；裁切发满幅，超出的黑角交给 `engineCropOf()`
+    // 自动内接裁切（`toEngineKeys()` 用 `crop=FULL ∩ quad 内接框`）。
+    return {
+      quarterTurns: g.quarterTurns,
+      rotationDeg: g.rotationDeg,
+      flipH: g.flipH,
+      flipV: g.flipV,
+      crop: { x: 0, y: 0, w: 1, h: 1 },
+      lockGate: g.lockGate,
+      keystone: k !== undefined
+        ? rebaseKeystone(k, sourceCropFor(g.quarterTurns, this.gateDisplay, g.flipH, g.flipV))
+        : undefined
+    };
   }
 
   /**
    * 画面上此刻显示的那一块，在**未裁源图的显示帧**里的位置。裁切页的提案是相对「眼前这张图」的，
    * 应用时要乘在它上面（`composeCrop(vm.appliedCrop(), pending)`），结果才仍是相对源图的用户裁切。
    * 没烘片门时就是用户裁切本身（与修复前相同）。
+   * A2 透视：有 quad 时下发裁切会收成内接框（去黑角），取景框必须跟着显示同一块，
+   * 否则「所见非所得」；烘片门时再把它从会话图映射回显示帧。
    */
   appliedCrop(): CropRect {
-    return this.gateBaked ? this.gateDisplay : this.geometry.crop;
+    if (!this.gateBaked) return effectiveCrop(this.geometry);
+    return mapCropFromUnit(this.gateDisplay, effectiveCrop(this.sessionGeometry()));
   }
 
   /**
@@ -3851,6 +3963,22 @@ export class EditorVM {
   }
 
   /**
+   * 早退时收回调用方事先建好的图库资产：有 context 就交给 `abandonGalleryAsset` 删条目，
+   * 没有就只关 fd 并记一条日志（避免永久 0 字节相册条目）。
+   */
+  private async abandonEarlyGallery(gallery: GalleryTarget | null, logLine: string): Promise<void> {
+    if (gallery === null) return;
+    const ctx = this.context;
+    if (ctx !== null) {
+      await abandonGalleryAsset(ctx, gallery, this.logPath);
+      return;
+    }
+    closeGalleryTarget(gallery);
+    LogService.append(this.logPath, 'export',
+      `${logLine} uri=${gallery.uri} deleted=0 error=context null`);
+  }
+
+  /**
    * 导出一档 JPG。模拟分支直接用画布像素；真机分支走 `render(token, tier, ...)`。
    *
    * `gallery` 由调用方（ExportPanel 的 SaveButton 点击）**在点击回调里**先建好：
@@ -3860,19 +3988,24 @@ export class EditorVM {
     // 早退也必须把调用方已经建好的 fd 关掉：fd 的创建方在页面、消费方在这里，
     // 漏关就是一个永不释放的句柄 + 相册里一条 0 字节的空图（2026-11-04 审查发现）。
     if (this.exportState === 'running') {
-      closeGalleryTarget(gallery);
+      await this.abandonEarlyGallery(gallery, 'JPEG rejected reason=running');
+      return;
+    }
+    if (this.jobInFlight) {
+      await this.abandonEarlyGallery(gallery, 'JPEG rejected reason=job-inflight');
+      promptAction.showToast({ message: '上一次导出正在收尾，请稍候' });
       return;
     }
     // M2：分享准备与会话重建在飞时，导出不能同时开跑（共用 renderExportPixels）。
     const shareBusy = sharePrepBlockReason(this.prepShareBusy);
     if (shareBusy !== null) {
-      closeGalleryTarget(gallery);
+      await this.abandonEarlyGallery(gallery, 'JPEG rejected reason=share-prep-busy');
       promptAction.showToast({ message: shareBusy });
       return;
     }
     const context = this.context;
     if (context === null) {
-      closeGalleryTarget(gallery);
+      await this.abandonEarlyGallery(gallery, 'JPEG failed reason=context');
       this.exportState = 'failed';
       this.exportError = '应用上下文未就绪';
       return;
@@ -3889,12 +4022,21 @@ export class EditorVM {
     this.exportMs = 0;
     this.shareUri = '';
     this.shareName = '';
+    this.beginJob(job);
     // 参数卡跟随导出进相册：SaveButton 的临时授权只覆盖点击后的这一小段时间，
     // 所以必须在这里（与照片同一个授权窗口）把第二个资产预留出来，导出完成后再写字节。
     let cardTarget: GalleryTarget | null = null;
     if (this.cardEnabled && gallery !== null) {
-      cardTarget = await reserveGalleryAsset(
-        context, `潜影-参数卡_${Date.now()}`, this.logPath);
+      try {
+        cardTarget = await reserveGalleryAsset(
+          context, `潜影-参数卡_${Date.now()}`, this.logPath);
+      } catch (error) {
+        this.settleJob(job);
+        this.exportState = 'failed';
+        this.exportError = this.messageOf(error);
+        await this.abandonEarlyGallery(gallery, 'JPEG failed reason=card-reserve');
+        return;
+      }
     }
     const started = Date.now();
     LogService.append(this.logPath, 'export',
@@ -3911,10 +4053,10 @@ export class EditorVM {
         this.markPendingRebuild();
         await this.rebuildShoot();
         // cardTarget 由下面的 finally 统一 abandon，这里只关照片的 fd。
-        if (job !== this.exportSeq) { closeGalleryTarget(gallery); return; }
+        if (job !== this.exportSeq) { await this.abandonEarlyGallery(gallery, 'JPEG superseded after rebuild'); return; }
         if (!this.sessionOpen || this.token.length === 0) {
           this.stopExportCreep();
-          closeGalleryTarget(gallery);
+          await this.abandonEarlyGallery(gallery, 'JPEG failed reason=session');
           this.exportState = 'failed';
           this.exportError = this.renderError.length > 0
             ? `会话重建失败：${this.renderError}`
@@ -3925,7 +4067,7 @@ export class EditorVM {
         }
       }
       await this.flushPendingEdits();
-      if (job !== this.exportSeq) return;
+      if (job !== this.exportSeq) { await this.abandonEarlyGallery(gallery, 'JPEG superseded before save'); return; }
       const source: ExportSource = {
         pixelMap: this.mock ? this.pixmap : null,
         width: this.width,
@@ -3948,7 +4090,7 @@ export class EditorVM {
         upscaleToLongEdge: this.exportLongEdge(tier),
         gallery: gallery,
         keepFileCopy: AppStorage.get<boolean>('keepExportCopy') ?? false
-      }, source, this.logPath);
+      }, source, this.logPath, (): boolean => job !== this.exportSeq);
       if (job !== this.exportSeq) return;
       if (!result.ok) throw new Error(result.error ?? '导出失败');
       this.stopExportCreep();
@@ -3998,6 +4140,7 @@ export class EditorVM {
       if (cardTarget !== null) {
         await abandonGalleryAsset(context, cardTarget, this.logPath);
       }
+      this.settleJob(job);
     }
   }
 
@@ -4077,6 +4220,11 @@ export class EditorVM {
    */
   async exportDNG(): Promise<void> {
     if (this.exportState === 'running') return;
+    if (this.jobInFlight) {
+      promptAction.showToast({ message: '上一次导出正在收尾，请稍候' });
+      LogService.append(this.logPath, 'export', 'DNG rejected reason=job-inflight');
+      return;
+    }
     const shareBusy = sharePrepBlockReason(this.prepShareBusy);
     if (shareBusy !== null) {
       promptAction.showToast({ message: shareBusy });
@@ -4100,6 +4248,7 @@ export class EditorVM {
     const started = Date.now();
     this.resetExportFields();
     this.exportState = 'running';
+    this.beginJob(job);
     LogService.append(this.logPath, 'export', `DNG start film=${this.selectedFilmId}`);
     this.startExportCreep(job);
     try {
@@ -4123,7 +4272,8 @@ export class EditorVM {
       if (job !== this.exportSeq) return;
       const result = await exportDngLinear(context, this.token, this.selectedFilmId, this.logPath,
         this.selectedPaperId, frameLabelFor(this.frame.overscan_format),
-        this.sourceExif !== null ? this.sourceExif : undefined);
+        this.sourceExif !== null ? this.sourceExif : undefined,
+        (): boolean => job !== this.exportSeq);
       if (job !== this.exportSeq) return;
       if (!result.ok) throw new Error(result.error ?? 'DNG 导出失败');
       this.stopExportCreep();
@@ -4161,6 +4311,8 @@ export class EditorVM {
       this.exportMs = Date.now() - started;
       LogService.append(this.logPath, 'export',
         `DNG failed reason=${this.exportError} code=-1 ms=${this.exportMs}`);
+    } finally {
+      this.settleJob(job);
     }
   }
 
@@ -4175,6 +4327,11 @@ export class EditorVM {
    */
   async exportDI(): Promise<void> {
     if (this.exportState === 'running') return;
+    if (this.jobInFlight) {
+      promptAction.showToast({ message: '上一次导出正在收尾，请稍候' });
+      LogService.append(this.logPath, 'export', 'DI rejected reason=job-inflight');
+      return;
+    }
     // M2：DI 与 JPG/CUBE/按需分享共用同一把门，否则会和 prepareShareJpeg 抢会话。
     const shareBusy = sharePrepBlockReason(this.prepShareBusy);
     if (shareBusy !== null) {
@@ -4202,6 +4359,7 @@ export class EditorVM {
     // M2：`running` 必须在首个 await（rebuildShoot）之前置位，否则这几百毫秒空窗里
     // 分享准备可以挤进来，两个调用同时重建/渲染。
     this.exportState = 'running';
+    this.beginJob(job);
     LogService.append(this.logPath, 'export', `DI start film=${this.selectedFilmId}`);
     this.startExportCreep(job);
     try {
@@ -4231,7 +4389,8 @@ export class EditorVM {
       const tagging = loadDiTagging(context);
       const result = await exportDiTiff(context, this.token, this.selectedFilmId, this.logPath,
         this.selectedPaperId, frameLabelFor(this.frame.overscan_format), tagging,
-        this.sourceExif !== null ? this.sourceExif : undefined);
+        this.sourceExif !== null ? this.sourceExif : undefined,
+        (): boolean => job !== this.exportSeq);
       if (job !== this.exportSeq) return;
       if (!result.ok) throw new Error(result.error ?? 'DI 导出失败');
       this.stopExportCreep();
@@ -4270,6 +4429,8 @@ export class EditorVM {
       this.exportMs = Date.now() - started;
       LogService.append(this.logPath, 'export',
         `DI failed reason=${this.exportError} code=-1 ms=${this.exportMs}`);
+    } finally {
+      this.settleJob(job);
     }
   }
 
@@ -4280,6 +4441,11 @@ export class EditorVM {
    */
   async exportLUT(): Promise<void> {
     if (this.exportState === 'running') return;
+    if (this.jobInFlight) {
+      promptAction.showToast({ message: '上一次导出正在收尾，请稍候' });
+      LogService.append(this.logPath, 'export', 'CUBE rejected reason=job-inflight');
+      return;
+    }
     // M2：CUBE 与 JPG/DI/按需分享共用同一把门。
     const shareBusy = sharePrepBlockReason(this.prepShareBusy);
     if (shareBusy !== null) {
@@ -4298,10 +4464,12 @@ export class EditorVM {
     const started = Date.now();
     this.resetExportFields();
     this.exportState = 'running';
+    this.beginJob(job);
     LogService.append(this.logPath, 'export', `CUBE start paper=${this.selectedPaperId}`);
     this.startExportCreep(job);
     try {
-      const result = await exportCube(context, this.selectedPaperId, this.logPath);
+      const result = await exportCube(context, this.selectedPaperId, this.logPath,
+        (): boolean => job !== this.exportSeq);
       if (job !== this.exportSeq) return;
       if (!result.ok) throw new Error(result.error ?? '.cube 导出失败');
       this.stopExportCreep();
@@ -4335,6 +4503,8 @@ export class EditorVM {
       this.exportMs = Date.now() - started;
       LogService.append(this.logPath, 'export',
         `CUBE failed reason=${this.exportError} code=-1 ms=${this.exportMs}`);
+    } finally {
+      this.settleJob(job);
     }
   }
 
@@ -4353,6 +4523,7 @@ export class EditorVM {
     const context = this.context;
     if (context === null) return fail('应用上下文未就绪');
     if (this.exportState === 'running') return fail('正在导出，稍后再分享');
+    if (this.jobInFlight) return fail('上一次导出正在收尾，稍后再分享');
     if (this.prepShareBusy) return fail('正在准备分享，稍后再试');
     this.prepShareBusy = true;
     // MA-5：渲染/落盘期间登记写盘忙门，存储页清理 share/预览目录时必须等待。
@@ -4520,6 +4691,34 @@ export class EditorVM {
       clearInterval(this.exportTimer);
       this.exportTimer = -1;
     }
+  }
+
+  private beginJob(job: number): void { this.inflightJob = job; this.jobInFlight = true; }
+  private settleJob(job: number): void {
+    if (this.inflightJob === job) { this.inflightJob = -1; this.jobInFlight = false; }
+  }
+  isExportJobBusy(): boolean { return this.jobInFlight; }
+
+  /**
+   * v0.56.6：导出遮罩上的「取消」。
+   *
+   * ★ 语义 = **作废**在途任务，不是打断引擎：native 渲染跑在 taskpool 上会自然跑完，
+   *   结果由各导出路径既有的 `job !== this.exportSeq` 守卫丢弃；四条落盘链
+   *   （JPEG/DI/DNG/CUBE）在「引擎写完 staging、进相册/picker 之前」也各查一次取消，
+   *   已取消就不弹系统保存选择器、直接删 staging 返回 canceled 形态。
+   *   真正的引擎中断（`cancelRender`）只适用于显影重建，导出没有对应的 native 取消点。
+   */
+  cancelExport(): void {
+    if (this.exportState !== 'running') return;
+    this.exportSeq++;              // 各路径既有的 job 守卫随即作废在途任务
+    this.stopExportCreep();
+    this.exportPct = 0;
+    this.exportState = 'canceled';
+    this.exportVia = 'canceled';
+    this.exportName = '';
+    this.exportPath = '';
+    this.shareUri = '';
+    LogService.append(this.logPath, 'export', 'export: canceled by user');
   }
 
   /** 面板的「再导一张」：回到待导态，保留 tier 与参数。 */
@@ -4737,11 +4936,20 @@ export class EditorVM {
       // 审计 E：重建被 `canSkipRebuild()` 跳过时，`runRebuild()` 自己会补一次调色重算。
       await this.rebuildShoot();
     } else if (layer === 'grade') {
-      // 只动调色的那一层：重跑 16bit 缓存上的调色，**不进引擎**（锚点 A6）。
-      // 审计 F：成功后必须回写 committed 调色四组，否则「撤销后把滑杆拖回原值」
-      // 会被 `runGradeCommit()` 拿过期基线判成「没变」而跳过。
-      const ok = await this.regradeLive('undo');
-      if (ok) this.syncCommittedGrade();
+      // 撤销/重做可能把调色从「全中性」翻到「非中性」（或反过来）：`io.source_direct`
+      // 是 SHOOT 层、非 live 的键，`regradeLive` 只重跑 16bit 缓存上的调色，不会让
+      // 胶片/印相链退出或重新进入。条件翻面时必须整条重建。
+      if (this.sourceDirectWanted() !== this.committedSourceDirect) {
+        this.markPendingRebuild();
+        await this.rebuildShoot();
+        // 重建成功时 commitPrintHistoryReset() 已把调色四组落成当前值；失败则保持旧基线。
+      } else {
+        // 只动调色的那一层：重跑 16bit 缓存上的调色，**不进引擎**（锚点 A6）。
+        // 审计 F：成功后必须回写 committed 调色四组，否则「撤销后把滑杆拖回原值」
+        // 会被 `runGradeCommit()` 拿过期基线判成「没变」而跳过。
+        const ok = await this.regradeLive('undo');
+        if (ok) this.syncCommittedGrade();
+      }
     } else {
       const ok = await this.pushPrintCommit();
       if (ok) {
@@ -4999,7 +5207,9 @@ export class EditorVM {
       // v0.55.0：宽容度解算键也是会话状态；撤销 / 重置只改了曲线时不能跳过。
       this.latitudeCurve === this.committedLatitudeCurve &&
       // 重置要求引擎重查中性滤镜表：这次必须真的发一次 set_params。
-      !this.neutralRedigest;
+      !this.neutralRedigest &&
+      // 默认态直出是 SHOOT 层、非 live：条件变了就必须重建 pipeline，不能跳过。
+      this.sourceDirectWanted() === this.committedSourceDirect;
   }
 
   /** 新负片的印相参数基线：本次打开时的值就是"已提交"值。 */
@@ -5014,6 +5224,8 @@ export class EditorVM {
     // 几何：新负片就是按当前八键开的，所以它也是基线（否则第一次拖几何会发空 delta）。
     this.committedGeometry = this.sessionGeometry();
     this.committedLocalAdjust = this.localAdjust;
+    // 刚同步完的会话就是按当前条件建的：直出基线跟引擎一起落。
+    this.committedSourceDirect = this.sourceDirectWanted();
     this.pendingSnapshot = null;
     this.gradePending = null;
   }
@@ -5028,6 +5240,10 @@ export class EditorVM {
     const m = neutral !== undefined ? neutral.m : NEUTRAL_PRINT.m_filter_neutral;
     const y = neutral !== undefined ? neutral.y : NEUTRAL_PRINT.y_filter_neutral;
     this.committedPrint = engineBaselinePrint(c, m, y);
+    // 新会话的引擎参数全是默认值（`io.source_direct=false`）。基线必须回到 false，
+    // 否则「在直出状态下换图 / 导出后重建」时 `buildDelta` 会因为 wanted 与旧基线
+    // 同为 true 而**不发**这个键，新会话就悄悄跑回印相链。
+    this.committedSourceDirect = false;
     if (!this.neutralManual && neutral !== undefined) {
       this.cNeutral = c;
       this.mNeutral = m;
@@ -5150,11 +5366,15 @@ export class EditorVM {
     // v0.54.0 / A2：复用会话时换了胶片必须带 film_stock，否则引擎不重读 profile（engine.cpp:1783）。
     // 与会话里已提交的胶片相同就不带，免得每次同步都触发 stock_change 整条重建。
     const engineFilm = this.engineFilmId();
-    let delta = mergeDelta(mergeDelta(
-      mergeDelta(mergeDelta(mergeDelta(mergeDelta(mergeDelta(this.buildDelta(next, this.selectedPaperId),
+    // 默认态直出：新会话的引擎默认是 false，所以首次同步必须把 true 发进去。
+    const direct = this.sourceDirectWanted();
+    let delta = mergeDelta(mergeDelta(mergeDelta(
+      mergeDelta(mergeDelta(mergeDelta(mergeDelta(mergeDelta(
+        this.buildDelta(next, this.selectedPaperId, direct),
         shootJson(this.shoot)), this.frameJsonForSession()), this.geometryJsonForSession()),
         this.latitudeCurve), localJson(this.localAdjust)), `{"film_bypass":${this.noFilm}}`),
-      filmStockDelta(engineFilm, this.committedFilmId));
+      filmStockDelta(engineFilm, this.committedFilmId)),
+      `{"scan_film":${this.film !== null && this.film.kind === 'color-reversal'}}`);
     const sentCurve = this.latitudeCurve;
     // 重置：强制带 print_stock（值不变），引擎走 stock_change → digest() 重查中性滤镜表，
     // 回包里的 neutral 再由下面的 reconcileNeutral 写回界面读数。
@@ -5171,6 +5391,7 @@ export class EditorVM {
       this.committedPaperId = this.selectedPaperId;
       this.committedFilmId = engineFilm;
       this.committedLatitudeCurve = sentCurve;
+      this.committedSourceDirect = direct;
       return '';
     }
     let invalidated = '';
@@ -5201,6 +5422,7 @@ export class EditorVM {
     this.committedPaperId = this.selectedPaperId;
     this.committedFilmId = engineFilm;
     this.committedLatitudeCurve = sentCurve;
+    this.committedSourceDirect = direct;
     // 快路径不经 openNegative：会话里的材料已经换成当前这套，指纹跟着更新，
     // 否则 A→B（快路径）→A 时 canSkipRebuild 会拿旧指纹 A 判「已经是 A」而跳过，引擎停在 B。
     this.sessionSignature = this.currentSignature();
@@ -5506,7 +5728,7 @@ export class EditorVM {
     const src = this.prepared;
     const w = this.mock ? MOCK_WIDTH : (src !== null ? src.width : this.sourceWidth);
     const h = this.mock ? MOCK_HEIGHT : (src !== null ? src.height : this.sourceHeight);
-    const c = g.crop;
+    const c = effectiveCrop(g);
     return `p${this.preparedGen}|${w}x${h}|${g.quarterTurns}|${g.flipH ? 1 : 0}${g.flipV ? 1 : 0}|` +
       `${c.x.toFixed(5)},${c.y.toFixed(5)},${c.w.toFixed(5)},${c.h.toFixed(5)}`;
   }
@@ -5536,6 +5758,9 @@ export class EditorVM {
    * 建几何预览：源图 → 限长边 1600 → 源帧裁切 → 90° 步进旋转 → 镜像。
    * 顺序与引擎 `node_geometry` 一致（先裁后转再镜像）；源帧裁切框由 `sourceCropFor()` 从显示帧换算。
    * 模拟器没有负片，直接用 `mockGeometryFrame()` 的同一支核，保证截图里的方向与真机同解。
+   * ★ A2 透视：梯形形变本身不在预览里重采样（ArkTS 逐像素太贵，会卡 UI 线程），
+   *   预览只跟随 `effectiveCrop()` 的内接裁切（与引擎下发裁切同一块），左窗是无形变的取景。
+   *   观感一致性属渲染结论，**真机待补**。
    */
   private async buildGeoSource(): Promise<void> {
     if (this.geoSourceBusy) {
@@ -5571,7 +5796,9 @@ export class EditorVM {
         const info = pm.getImageInfoSync();
         const w = info.size.width;
         const h = info.size.height;
-        const crop = sourceCropFor(geom.quarterTurns, geom.crop, geom.flipH, geom.flipV);
+        // A2 透视：取景 = 引擎实际下发的裁切（`effectiveCrop()` 已把 quad 的内接框算进来），
+        // 这样对比左窗与成片的取景一致；quad 的几何形变这里不做（见下方注释）。
+        const crop = sourceCropFor(geom.quarterTurns, effectiveCrop(geom), geom.flipH, geom.flipV);
         const rx = Math.max(0, Math.min(w - 1, Math.round(crop.x * w)));
         const ry = Math.max(0, Math.min(h - 1, Math.round(crop.y * h)));
         const rw = Math.max(1, Math.min(w - rx, Math.round(crop.w * w)));

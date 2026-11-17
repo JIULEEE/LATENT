@@ -448,6 +448,17 @@ struct IOParams {
     /// path stay exactly as they are, so "no film" removes the stock's look
     /// without removing the darkroom. SHOOT layer: it changes the negative.
     bool film_bypass = false;
+    /// v0.58.x "default state, direct output": when the app has decided that
+    /// every visible control is at its neutral/default value -- no film, the
+    /// default paper, neutral print, no border, neutral grade/LGG/curves/HSL
+    /// and a neutral local adjustment -- it asks the engine to return the
+    /// source itself instead of running the film and print chains. Only the
+    /// geometry (crop / quarter turns / flips / straighten / keystone) is
+    /// applied, because that is what the editor's "original" is. The decision
+    /// is the app's; the engine only obeys this explicit switch, and false
+    /// (the default) leaves every existing path byte-identical. SHOOT layer,
+    /// non-live: it changes what the negative is.
+    bool source_direct = false;
     /// FR-16 local adjustment (engine MVP): one masked exposure gain applied
     /// to the linear RGB plane, before the negative is formed. Every field
     /// defaults to off/neutral, so a request that never names them renders

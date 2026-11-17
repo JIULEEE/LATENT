@@ -83,7 +83,7 @@ import { NONE_FILM_ID, FilmStock, findFilm, openFilms } from '../model/materials
 import { MaterialDefaults, materialDefaultsFor } from '../model/editorDefaults';
 import { DARK, FONT_FAMILY, FONT_TABULAR, RADIUS, SPACE, TYPE } from '../theme/tokens';
 import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar, safeBottomInset, topInset } from '../components/GlassTopBar';
-import { EdgeFadeBottom, EdgeFadeTop } from '../components/EdgeFade';
+import { EdgeFadeBottom } from '../components/EdgeFade';
 import { GlassBottomTail, GLASS_TAIL_HEIGHT } from '../components/GlassBottomTail';
 import { RowDataSource } from '../model/rowDataSource';
 import { homeImportRect, TourRect, TourScreen } from '../model/tourGeometry';
@@ -219,22 +219,22 @@ struct CardSelectLayer {
             .width('100%')
             .height('100%')
             .borderRadius(RADIUS.card)
-            .backgroundColor('rgba(226,163,58,0.20)')
+            .backgroundColor(DARK.accentGhost)
         }
         Stack() {
           if (homeSel.has(this.cardId)) {
             // 审核第 1 条：13 → 14（22vp 圆内，留 4vp 呼吸；13 已合规，这里按建议值统一）。
             SymbolGlyph($r('sys.symbol.checkmark'))
               .fontSize(14)
-              .fontColor([DARK.bgBase])
+              .fontColor([DARK.onAccent])
           }
         }
         .width(22)
         .height(22)
         .borderRadius(11)
         .margin({ left: 6, top: 6 })
-        .backgroundColor(homeSel.has(this.cardId) ? DARK.accent : 'rgba(11,11,12,0.45)')
-        .border({ width: 1.5, color: homeSel.has(this.cardId) ? DARK.accent : DARK.textPrimary })
+        .backgroundColor(homeSel.has(this.cardId) ? DARK.accent : 'rgba(11,11,12,0.45)') // token-exempt: 未选中勾圈压在照片上
+        .border({ width: 1.5, color: homeSel.has(this.cardId) ? DARK.accent : DARK.overlayText }) // token-exempt: 选中环压在照片上
       }
     }
     .width('100%')
@@ -283,6 +283,8 @@ export struct S1Home {
   /** 网格实际高度 / Scroll 视口高度（vp）：照片少时用两者差把品牌尾巴钉到屏幕底。 */
   @Local gridH: number = 0;
   @Local scrollH: number = 0;
+  /** Scroll 视口宽度（vp）：卡片解码尺寸按它算，避免按 thumb 原尺寸整张解码。 */
+  @Local scrollW: number = 0;
   /** 网格列数：按可用宽度自适应（见 calcColumns），展开屏靠加列而不是放大卡片。 */
   @Local columns: number = 4;
 
@@ -1326,7 +1328,7 @@ export struct S1Home {
       title: '大图内存预告',
       message: `这张 ${dims.width}×${dims.height}，预计峰值 ${gb} GB，可能要 ${secs} 秒。`,
       buttons: [
-        { text: '继续', color: DARK.accent },
+        { text: '继续', color: DARK.accentInk },
         { text: '缩小导入', color: DARK.textSecondary },
         { text: '取消', color: DARK.textSecondary }
       ]
@@ -1826,9 +1828,10 @@ export struct S1Home {
       Button('导入照片')
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.bodySize)
-        .fontColor(DARK.accent)
+        .fontColor(DARK.accentInk)
         .backgroundColor(Color.Transparent)
-        .border({ width: 1, color: DARK.accent })
+        // ★ Button 的 border 不带 radius 会把圆角重置成 0 —— v0.59.4 统一补 radius。
+        .border({ width: 1, color: DARK.accentInk, radius: RADIUS.control })
         .borderRadius(RADIUS.control)
         .height(44)
         .padding({ left: SPACE.xl, right: SPACE.xl })
@@ -1910,6 +1913,9 @@ export struct S1Home {
         .width('100%')
         .aspectRatio(1)
         .objectFit(ImageFit.Cover)
+        // 解码尺寸按住列宽，不用 thumb 的 480 长边：实测 480×360×4 ≈675 kB/张，
+        // 50 张就是 27 MB Graph，而卡片只显示 268×268。
+        .sourceSize({ width: this.cardDecodeEdge(), height: this.cardDecodeEdge() })
         // 为什么异步：50 张卡同时同步解码会把首帧按住 1s 以上；异步解码只影响出图时机，不影响尺寸。
         .syncLoad(false)
         .borderRadius(RADIUS.card)
@@ -1947,7 +1953,7 @@ export struct S1Home {
           Text(`×${this.groupCount(meta.id)}`)
             .fontFamily(FONT_TABULAR)
             .fontSize(TYPE.microSize)
-            .fontColor(DARK.textPrimary)
+            .fontColor(DARK.overlayText) // token-exempt: 同组张数徽标压在照片上
             .height(22)
             .padding({ left: 7, right: 7 })
             .borderRadius(11)
@@ -1986,6 +1992,20 @@ export struct S1Home {
     const content = width - 2 * SPACE.pageH;
     if (!Number.isFinite(content) || content <= 0) return this.columns;
     return Math.max(4, Math.floor((content + SPACE.s) / (HOME_CARD_MIN_W + SPACE.s)));
+  }
+
+  /**
+   * 卡片解码边长（vp）：按真实列宽算，而不是按 thumb 的 480 长边整张解码。
+   * 420vp 宽的屏上单卡 ≈91vp；480×360 解码后的像素面积是显示尺寸的 2.4 倍。
+   * 宽度还没测到时退回 HOME_CARD_MIN_W + SPACE.s（=84vp），比实际略小，只会更省。
+   */
+  private cardDecodeEdge(): number {
+    const cols = this.columns;
+    const w = this.scrollW;
+    if (!Number.isFinite(w) || w <= 0 || cols <= 0) return HOME_CARD_MIN_W + SPACE.s;
+    const content = w - 2 * SPACE.pageH;
+    const edge = (content - (cols - 1) * SPACE.s) / cols;
+    return Number.isFinite(edge) && edge > 0 ? Math.ceil(edge) : HOME_CARD_MIN_W + SPACE.s;
   }
 
   /** 每 this.columns 张一行。 */
@@ -2045,7 +2065,7 @@ export struct S1Home {
       Button('批量套配方')
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.captionSize)
-        .fontColor(DARK.accent)
+        .fontColor(DARK.accentInk)
         .backgroundColor(DARK.bgRaised)
         .borderRadius(RADIUS.control)
         .height(44)
@@ -2057,7 +2077,7 @@ export struct S1Home {
       Button('导出')
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.captionSize)
-        .fontColor(DARK.bgBase)
+        .fontColor(DARK.onAccent)
         .backgroundColor(DARK.accent)
         .borderRadius(RADIUS.control)
         .height(44)
@@ -2083,7 +2103,7 @@ export struct S1Home {
     .padding(SPACE.s)
     .backgroundColor(DARK.bgSurface)
     .borderRadius(RADIUS.card)
-    .border({ width: 1, color: 'rgba(255,255,255,0.08)' })
+    .border({ width: 1, color: DARK.lineSubtle })
     .margin({ left: SPACE.pageH, right: SPACE.pageH, bottom: 96 })
   }
 
@@ -2262,7 +2282,7 @@ export struct S1Home {
       Button('完成')
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.bodySize)
-        .fontColor(DARK.bgBase)
+        .fontColor(DARK.onAccent)
         .backgroundColor(DARK.accent)
         .borderRadius(RADIUS.control)
         .height(48)
@@ -2290,11 +2310,11 @@ export struct S1Home {
       Text(`${batchProgressText(this.batchIndex, this.batchTotal)} · ${batchPhaseLabel(this.batchPhase)}`)
         .fontFamily(FONT_TABULAR)
         .fontSize(TYPE.sectionSize)
-        .fontColor(DARK.textPrimary)
+        .fontColor(DARK.overlayText)
       Text(this.batchName.length > 0 ? this.batchName : '准备中')
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.bodySize)
-        .fontColor(DARK.textSecondary)
+        .fontColor(DARK.overlayTextDim)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
       Button(this.batchCancelling ? '正在完成当前项…' : '取消')
@@ -2302,6 +2322,8 @@ export struct S1Home {
         .fontSize(TYPE.bodySize)
         .fontColor(DARK.textPrimary)
         .backgroundColor(DARK.bgRaised)
+        // ★ Button 的 border 不带 radius 会把圆角重置成 0 —— v0.59.4 统一补 radius。
+        .border({ width: 1, color: DARK.lineStrong, radius: RADIUS.control })
         .borderRadius(RADIUS.control)
         .height(44)
         .padding({ left: SPACE.xl, right: SPACE.xl })
@@ -2314,7 +2336,7 @@ export struct S1Home {
     .width('100%')
     .height('100%')
     .justifyContent(FlexAlign.Center)
-    .backgroundColor('rgba(11,11,12,0.86)')
+    .backgroundColor(DARK.overlay)
   }
 
   /** 批量删除的二次确认（先删列表项/缩略图，再统一 reload，见 deleteSelected）。 */
@@ -2524,7 +2546,7 @@ export struct S1Home {
           if (film.id === NONE_FILM_ID) {
             Text('常用')
               .fontSize(TYPE.microSize)
-              .fontColor(DARK.accent)
+              .fontColor(DARK.accentInk)
           }
         }
         .width('100%')
@@ -2558,12 +2580,12 @@ export struct S1Home {
     Row({ space: SPACE.m }) {
       SymbolGlyph(icon)
         .fontSize(22)
-        .fontColor([this.lastImportSource === source ? DARK.accent : DARK.textSecondary])
+        .fontColor([this.lastImportSource === source ? DARK.accentInk : DARK.textSecondary])
       Column({ space: 2 }) {
         Text(title)
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.bodySize)
-          .fontColor(this.lastImportSource === source ? DARK.accent : DARK.textPrimary)
+          .fontColor(this.lastImportSource === source ? DARK.accentInk : DARK.textPrimary)
         Text(desc)
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
@@ -2576,7 +2598,7 @@ export struct S1Home {
         Text('上次')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
-          .fontColor(DARK.accent)
+          .fontColor(DARK.accentInk)
       }
     }
     .width('100%')
@@ -2721,6 +2743,9 @@ export struct S1Home {
               if (Number.isFinite(w) && w > 0) {
                 const n = this.calcColumns(w);
                 if (n !== this.columns) this.columns = n;
+                if (Number.isFinite(w) && w > 0 && Math.abs(w - this.scrollW) > 0.5) {
+                  this.scrollW = w;
+                }
               }
             })
             .scrollBar(BarState.Off)
@@ -2785,9 +2810,8 @@ export struct S1Home {
         }
       })
 
-      // 上下滚动软边（R10）：照片卡片在玻璃条下沿/窗口底边不被硬切。
+      // 底部滚动软边（R10）：照片卡片在窗口底边不被硬切。
       // 位置是「HdsNavigation 的兄弟、toast 与导入遮罩的下层」：软边只压内容，不压提示。
-      EdgeFadeTop()
       EdgeFadeBottom()
 
       // 零尺寸锚点：多选删除的二次确认要有个宿主。0×0 不占布局、不挡触摸，
@@ -2856,7 +2880,8 @@ export struct S1Home {
           .fontSize(TYPE.captionSize)
           .fontColor(DARK.textPrimary)
           .padding({ left: SPACE.l, right: SPACE.l, top: SPACE.s, bottom: SPACE.s })
-          .backgroundColor(DARK.overlay)
+          .backgroundColor(DARK.bgRaised)
+          .border({ width: 1, color: DARK.lineSubtle })
           .borderRadius(RADIUS.control)
           .margin({ bottom: 120 })
           .transition(TransitionEffect.OPACITY)
@@ -2873,17 +2898,17 @@ export struct S1Home {
           Text(this.busyLabel.length > 0 ? this.busyLabel : '正在导入')
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.bodySize)
-            .fontColor(DARK.textPrimary)
+            .fontColor(DARK.overlayText)
             .letterSpacing(1)
           Text('解码原图 · 生成预览')
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.microSize)
-            .fontColor(DARK.textTertiary)
+            .fontColor(DARK.overlayTextDim)
         }
         .width('100%')
         .height('100%')
         .justifyContent(FlexAlign.Center)
-        .backgroundColor('rgba(11,11,12,0.78)')
+        .backgroundColor(DARK.overlay)
       }
       // 批量显影/导出期间全屏进度（覆盖底栏与顶栏，防止重复触发）。
       if (this.batchRunning) {

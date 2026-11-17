@@ -23,6 +23,7 @@ import {
   fitCropToAspect,
   gateAspect,
   isNeutralGeometry,
+  rebaseKeystone,
   sourceCropFor
 } from './geometryParams';
 import { FRAME_FORMATS, frameRatioFor } from './frameParams';
@@ -87,7 +88,8 @@ export function planGateCrop(active: boolean, format: string, width: number, hei
       flipH: geometry.flipH,
       flipV: geometry.flipV,
       crop: fitCropToAspect(geometry.crop, dims.width, dims.height, aspect),
-      lockGate: geometry.lockGate
+      lockGate: geometry.lockGate,
+      keystone: geometry.keystone
     };
     return { kind: 'geometry', aspect: aspect, geometry: fitted, refit: true };
   }
@@ -105,7 +107,8 @@ export function planGateCrop(active: boolean, format: string, width: number, hei
     flipH: geometry.flipH,
     flipV: geometry.flipV,
     crop: centeredCrop(width, height, aspect, 0),
-    lockGate: geometry.lockGate
+    lockGate: geometry.lockGate,
+    keystone: geometry.keystone
   };
   return { kind: 'geometry', aspect: aspect, geometry: gated, refit: false };
 }
@@ -192,13 +195,17 @@ export function planGateFrame(active: boolean, format: string, width: number, he
   const display = keep ? geometry.crop
     : fitCropToAspect(geometry.crop, dims.width, dims.height, aspect);
   const rect = sourceCropFor(geometry.quarterTurns, display, geometry.flipH, geometry.flipV);
+  // A2 透视：烘过片门后会话输入图是 `rect` 这一块，quad 必须重表达在**这张图**之内
+  // （与 EditorVM.sessionGeometry() 同一算法，避免两条路径各写一份而漂移）。
   const session: GeometryParams = {
     quarterTurns: geometry.quarterTurns,
     rotationDeg: geometry.rotationDeg,
     flipH: geometry.flipH,
     flipV: geometry.flipV,
     crop: FULL_CROP,
-    lockGate: geometry.lockGate
+    lockGate: geometry.lockGate,
+    keystone: geometry.keystone !== undefined
+      ? rebaseKeystone(geometry.keystone, rect) : undefined
   };
   return { kind: 'bake', aspect: aspect, rect: rect, display: display, session: session,
     centered: false, refit: !keep, key: rectKey(aspect, rect) };

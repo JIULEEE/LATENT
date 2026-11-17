@@ -86,7 +86,7 @@ export struct BatchSheet {
         Text(item.name.substring(0, 1))
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.sectionSize)
-          .fontColor(DARK.accent)
+          .fontColor(DARK.accentInk)
       }
       .width(48)
       .height(48)
@@ -116,7 +116,7 @@ export struct BatchSheet {
     .padding({ left: SPACE.s, right: SPACE.s })
     .backgroundColor(this.rowBackground(`official:${item.id}`))
     .borderRadius(RADIUS.card)
-    .border({ width: this.rowBorder(`official:${item.id}`), color: DARK.accent })
+    .border({ width: this.rowBorder(`official:${item.id}`), color: DARK.accentInk })
     .onClick(() => {
       this.selectedKey = `official:${item.id}`;
     })
@@ -168,7 +168,7 @@ export struct BatchSheet {
     .padding({ left: SPACE.s, right: SPACE.s })
     .backgroundColor(this.rowBackground(`mine:${item.id}`))
     .borderRadius(RADIUS.card)
-    .border({ width: this.rowBorder(`mine:${item.id}`), color: DARK.accent })
+    .border({ width: this.rowBorder(`mine:${item.id}`), color: DARK.accentInk })
     .onClick(() => {
       this.selectedKey = `mine:${item.id}`;
     })
@@ -268,7 +268,7 @@ export struct BatchSheet {
         Button('开始')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.bodySize)
-          .fontColor(DARK.bgBase)
+          .fontColor(DARK.onAccent)
           .backgroundColor(DARK.accent)
           .borderRadius(RADIUS.control)
           .height(48)

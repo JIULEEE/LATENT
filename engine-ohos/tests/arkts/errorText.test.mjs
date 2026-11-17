@@ -1,11 +1,13 @@
 // errorText.ets 的离线回归：node --experimental-strip-types engine-ohos/tests/arkts/errorText.test.mjs
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const ROOT = join(HERE, '../../..');
 const mod = await import(pathToFileURL(join(HERE, '.build', 'errorText.ts')).href);
-const { explainError, friendlyError, isKnownError } = mod;
+const { explainError, friendlyError, isKnownError, explainUnsupported } = mod;
 
 let n = 0;
 let fail = 0;
@@ -89,6 +91,81 @@ for (const raw of raws) {
 // 11. 状态行文案
 eq(friendlyError('VK_ERROR_DEVICE_LOST'), '重建失败 · 显存不足', '状态行文案');
 eq(friendlyError(''), '重建失败 · 引擎未启动', '状态行空输入');
+
+// 12. math probe 族 action 文案（真机 Pura 70 Pro 精度门禁拒绝，不得再写「换机测试」）
+{
+  const say = explainError('Vulkan math probe: fma is not fused');
+  eq(say.title, '设备 GPU 精度不达标', 'math probe title');
+  ok(say.action.indexOf('换机测试') < 0, 'math probe action 不含「换机测试」');
+  ok(say.action.indexOf('乘加精度') >= 0, 'math probe action 说明乘加精度');
+  ok(say.action.indexOf('引擎诊断') >= 0, 'math probe action 指向引擎诊断');
+}
+
+// 13. unsupported 面板分流（explainUnsupported）：三类错误族各说各话
+{
+  const probe = explainUnsupported('Vulkan math probe: fma is not fused · device=Adreno (TM) 740');
+  ok(probe.head.indexOf('GPU 精度自检未通过') === 0, 'math probe → 精度自检未通过');
+  ok(probe.head.indexOf('缺少 Vulkan') < 0, 'math probe 不再谎称缺少 Vulkan');
+  ok(probe.head.indexOf('Vulkan math probe') > 0, 'detail 原文继续贴在后面');
+  eq(probe.note, '这台设备的 GPU 未通过本引擎的精度自检，为防成片偏色已停止渲染', 'math probe 说明行');
+  eq(probe.a11y, '当前设备不支持引擎渲染，GPU 精度自检未通过', 'math probe a11y');
+
+  const absent = explainUnsupported('no Vulkan device available');
+  ok(absent.head.indexOf('缺少 Vulkan') === 0, 'no Vulkan → 缺少 Vulkan');
+  eq(absent.note, '模拟器与部分设备缺少 Vulkan 驱动，无法出图', 'no Vulkan 说明行');
+
+  const loader = explainUnsupported('failed to load vulkan loader');
+  ok(loader.head.indexOf('缺少 Vulkan') === 0, 'vulkan loader → 缺少 Vulkan');
+
+  const create = explainUnsupported('vkCreateInstance returned -9');
+  ok(create.head.indexOf('缺少 Vulkan') === 0, 'vkCreateInstance → 缺少 Vulkan（大小写不敏感）');
+
+  const other = explainUnsupported('resources not deployed');
+  ok(other.head.indexOf('引擎初始化失败') === 0, '其它 → 引擎初始化失败');
+  ok(other.head.includes('resources not deployed'), '其它族也带原话');
+  ok(other.note.length > 0 && other.a11y.indexOf('引擎初始化失败') > 0, '其它族三段齐全');
+
+  const empty = explainUnsupported('');
+  eq(empty.head, '引擎初始化失败', '空 detail 只有族名，不带尾点');
+  eq(explainUnsupported('VULKAN MATH PROBE: fused? no').head.indexOf('GPU'), 0, '大小写不敏感（大写 detail）');
+}
+
+// 13b. family 字段：状态行单行短句用的纯族名（不带 ` · detail` 尾巴）
+{
+  eq(explainUnsupported('Vulkan math probe: fma is not fused · device=Maleoon').family, 'GPU 精度自检未通过', 'family math probe');
+  eq(explainUnsupported('no Vulkan device available').family, '缺少 Vulkan', 'family no vulkan');
+  eq(explainUnsupported('').family, '引擎初始化失败', 'family 空 detail');
+  eq(explainUnsupported('resources not deployed').family, '引擎初始化失败', 'family 未知族');
+  // 状态行接线：unsupportedNow 分支必须走 family，不得再硬编码「缺少 Vulkan」
+  const s2 = readFileSync(join(ROOT, 'app/entry/src/main/ets/pages/S2Editor.ets'), 'utf8');
+  const sn = s2.slice(s2.indexOf('private statusNote()'));
+  ok(sn.includes('当前设备不支持引擎渲染（${explainUnsupported(this.vm.engineDetail).family}）'), 'statusNote 状态行走 family 分流');
+  ok(!sn.includes("return '当前设备不支持引擎渲染（缺少 Vulkan）'"), 'statusNote 不再硬编码缺少 Vulkan');
+}
+
+// 14. 接线：页面真的调用分流函数（编译抓不到"忘了用"，这里盯源码字符串）
+{
+  const s2 = readFileSync(join(ROOT, 'app/entry/src/main/ets/pages/S2Editor.ets'), 'utf8');
+  const start = s2.indexOf('unsupportedNotice() {');
+  ok(start > 0, 'S2Editor 有 unsupportedNotice');
+  const body = s2.slice(start, start + 3200);
+  ok(body.includes('explainUnsupported(this.vm.engineDetail).head'), 'S2Editor 小字行走分流');
+  ok(body.includes('explainUnsupported(this.vm.engineDetail).note'), 'S2Editor 说明行走分流');
+  ok(body.includes('.accessibilityText(explainUnsupported(this.vm.engineDetail).a11y)'), 'S2Editor a11y 走分流');
+  ok(!body.includes('`缺少 Vulkan · '), 'S2Editor 不再拼固定的「缺少 Vulkan ·」');
+
+  const diag = readFileSync(join(ROOT, 'app/entry/src/main/ets/pages/DiagnosticsPage.ets'), 'utf8');
+  const fs2 = diag.indexOf('private fullText(): string {');
+  ok(fs2 > 0, 'DiagnosticsPage 有 fullText');
+  const fbody = diag.slice(fs2, fs2 + 900);
+  ok(fbody.includes('this.headerLines()'), 'fullText 头部插入 headerLines');
+  const hi = diag.indexOf('private headerLines()');
+  ok(hi > 0, 'DiagnosticsPage 有 headerLines');
+  const hbody = diag.slice(hi, hi + 1700);
+  for (const needle of ['app=', 'device=', 'os=', 'time=', 'getBundleInfoForSelfSync', 'deviceInfo.brand', 'deviceInfo.productModel', 'deviceInfo.osFullName', 'deviceInfo.sdkApiVersion']) {
+    ok(hbody.includes(needle), `headerLines 含 ${needle}`);
+  }
+}
 
 if (fail > 0) {
   console.log(`errorText: ${n - fail}/${n} 通过，${fail} 失败`);

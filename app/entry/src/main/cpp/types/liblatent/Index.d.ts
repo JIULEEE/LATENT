@@ -19,7 +19,10 @@ export const openSession: (
   rgba: ArrayBuffer, width: number, height: number, paramsJson: string, logPath: string) => string;
 export const setParams: (token: string, paramsJson: string) => string;
 /**
- * `grade`（6 个数，`GRADE_KEYS` 顺序）、`lgg`（9 个数，v0.38.0，`LGG_KEYS` 顺序：
+ * `grade`（6…24 个数，`GRADE_KEYS` 顺序：前 6 个必填 temperature/tint/contrast/brightness/
+ * saturation/vibrance；v0.59.13 起可选的 6…9 是 black_point, white_point, vignette,
+ * vignette_mid；v0.59.16 起可选的 10…11 是 highlights, shadows；v0.59.17 起可选的 12…23 是
+ * 4 区平衡 balance_hue/sat/lum × master/shadows/midtones/highlights——不足对应长度时缺的键按中性算）、`lgg`（9 个数，v0.38.0，`LGG_KEYS` 顺序：
  * liftR/G/B, gammaR/G/B, gainR/G/B）、`curves`（40 个数 = 4 通道 × 5 控制点的 x,y 交错，v0.55.0；仍收 v0.39.0 的 20 个 y，`curveToArray()` 顺序：
  * rgb 5 / r 5 / g 5 / b 5）、`hsl`（24 个数，v0.41.0，`hslToArray()` 顺序：
  * [红橙黄绿青蓝紫品红] × [色相, 饱和, 明度]，色相 ±30°、后两者 −100…100）都是可选；

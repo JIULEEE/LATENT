@@ -23,6 +23,8 @@ import { prefsTourStore, restartTourFlow } from '../services/tour';
 import { pageCurve, pageMotionDuration } from '../components/motion';
 import { hapticTick, initHaptics } from '../services/haptics';
 import { DARK, FONT_FAMILY } from '../theme/tokens';
+// 底栏兜底底色随皮肤（v0.57.2：页面内浮层不再写死深色），唯一出口在 theme/glass。
+import { glassFill } from '../theme/glass';
 // 底栏几何的唯一来源在 `components/GlassBottomTail.ets`（尾巴要与条高/下沿距同源，否则就是 v0.35.1 那个 bug）。
 import { TAB_BAR_HEIGHT, TAB_BAR_LIFT } from '../components/GlassBottomTail';
 
@@ -137,7 +139,7 @@ struct MainPage {
         // ★ v0.30.1：统一读 safeBottomInset()（= max(避让区, 28)）。隐藏系统栏后避让区归零时
         //   胶囊不能落到 14vp（手势热区里）；这里与 S2Editor 共用同一个出口。
         barBottomMargin: Math.round(BAR_BOTTOM_MARGIN + safeBottomInset()),
-        lightColor: 'rgba(232,163,61,0.10)',
+        lightColor: DARK.accentGhost,
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.IMMERSIVE,
           materialLevel: hdsMaterial.MaterialLevel.EXQUISITE
@@ -147,7 +149,7 @@ struct MainPage {
     return {
       barWidth: width,
       barBottomMargin: Math.round(BAR_BOTTOM_MARGIN + safeBottomInset()),
-      lightColor: 'rgba(232,163,61,0.10)'
+      lightColor: DARK.accentGhost
     };
   }
 
@@ -156,7 +158,7 @@ struct MainPage {
     if (this.hasImmersive) {
       return { radius: 0, color: 'rgba(0,0,0,0)' };
     }
-    return { radius: 36, saturation: 1.45, brightness: 1.05, color: 'rgba(20,20,22,0.30)' };
+    return { radius: 36, saturation: 1.45, brightness: 1.05, color: glassFill() };
   }
 
   /**
@@ -169,12 +171,12 @@ struct MainPage {
     Column({ space: 4 }) {
       SymbolGlyph(this.currentTab === idx ? selected : normal)
         .fontSize(TAB_ICON_SIZE)
-        .fontColor([this.currentTab === idx ? DARK.accent : DARK.textSecondary])
+        .fontColor([this.currentTab === idx ? DARK.accentInk : DARK.textSecondary])
       Text(text)
         .fontSize(TAB_LABEL_SIZE)
         .lineHeight(TAB_LABEL_LINE)
         .fontFamily(FONT_FAMILY)
-        .fontColor(this.currentTab === idx ? DARK.accent : DARK.textSecondary)
+        .fontColor(this.currentTab === idx ? DARK.accentInk : DARK.textSecondary)
     }
     .width('100%')
     .height('100%')

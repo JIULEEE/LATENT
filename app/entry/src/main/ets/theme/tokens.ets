@@ -1,8 +1,9 @@
 /**
  * 做什么：LATENT 设计 token，唯一颜色/字号/间距来源。
- * 依赖谁：设计文档 §4。
+ * 依赖谁：设计文档 §4、theme/default（负片纯数据快照）。
  * 被谁用：所有页面与组件。
  */
+import { NEGATIVE_DEFAULT } from './default';
 
 export interface ColorTokens {
   bgBase: string;
@@ -19,6 +20,10 @@ export interface ColorTokens {
   warn: string;
   warnText: string;
   overlay: string;
+  /** 压在 DARK.overlay / 玻璃 overlay 上的主文字，四档都是浅色，不随深浅反转。 */
+  overlayText: string;
+  /** 同上，次级文字。 */
+  overlayTextDim: string;
   /** 非模态浮层的遮罩（设计文档 §1.3：全站只允许 overlay 0.72 与 scrim 0.32 两档）。 */
   scrim: string;
   /** 玻璃底色（唯一一份）：胶囊 / 面板 / 徽标 / 圆钮。 */
@@ -33,28 +38,68 @@ export interface ColorTokens {
    * 以后若着色板，两个页面会一起变，不会再出现「一页真玻璃一页近黑条」。
    */
   glassFallback: string;
+  /**
+   * 文字级琥珀：深色皮肤等于 `accent`；浅色皮肤必须用深化后的琥珀，
+   * 否则琥珀压浅底过不了 4.5:1（对比度由 palette.test.mjs 逐套验算）。
+   */
+  accentInk: string;
+  /** 琥珀填充钮上的字色（深色皮肤用整页底色）。 */
+  onAccent: string;
+  /**
+   * 药丸选中态底色。与 `pillText`、`wash` 成对使用：
+   * 三者共同保证「选中 = 最大对比」在深/浅皮肤都成立（design/18 的选中态反转律）——
+   * 深色皮肤选中底取亮白、浅色皮肤选中底取墨黑，选中字永远压在该底上 ≥ 4.5:1。
+   */
+  pillFill: string;
+  /** 药丸选中态文字色（压在 `pillFill` 上）；与 `pillFill` 成对，保证选中态最大对比。 */
+  pillText: string;
+  /** 惰性药丸/未选中填充的浅色底：深色=白 6%，浅色=墨 6%；与选中态 `pillFill` 成对区分。 */
+  wash: string;
+  /** 编辑器判片舞台底色：四套皮肤同值 #0F0F11，不随皮肤漂移。 */
+  stage: string;
 }
 
-export const DARK: ColorTokens = {
-  bgBase: '#0B0B0C',
-  bgSurface: '#141416',
-  bgRaised: '#1B1B1E',
-  lineSubtle: '#242427',
-  lineStrong: '#3A3A3E',
-  textPrimary: '#EDEDEF',
-  textSecondary: '#9BA3A8',
-  textTertiary: '#9CA2A8',
-  accent: '#E8A33D',
-  accentPressed: '#C98528',
-  accentGhost: 'rgba(232,163,61,0.12)',
-  warn: '#C9584A',
-  warnText: '#D26354',
-  overlay: 'rgba(0,0,0,0.72)',
-  scrim: 'rgba(0,0,0,0.32)',
-  glassFill: 'rgba(20,20,22,0.34)',
-  glassBorder: 'rgba(255,255,255,0.06)',
-  glassFallback: '#0B0B0C'
-};
+/**
+ * ★ 这是「当前生效皮肤」的活对象：`theme/active.ets#applyTheme()` 会把所选皮肤的
+ *   字段逐个拷贝进来。页面继续只读 `DARK.*`，所以现网默认（负片）视觉与行为不变。
+ *
+ * @ObservedV2 + @Trace：切皮肤时原地改字段，所有读 `DARK.*` 的 V2 组件自动重绘。
+ * `DARK` 这个名字沿用历史，语义是「当前生效色板」，不专指深色皮肤。
+ *
+ * 字段初值一律读 `NEGATIVE_DEFAULT`（单一来源），不要在本文件再抄一遍色值。
+ */
+@ObservedV2
+export class LiveTokens implements ColorTokens {
+  @Trace bgBase: string = NEGATIVE_DEFAULT.bgBase;
+  @Trace bgSurface: string = NEGATIVE_DEFAULT.bgSurface;
+  @Trace bgRaised: string = NEGATIVE_DEFAULT.bgRaised;
+  @Trace lineSubtle: string = NEGATIVE_DEFAULT.lineSubtle;
+  @Trace lineStrong: string = NEGATIVE_DEFAULT.lineStrong;
+  @Trace textPrimary: string = NEGATIVE_DEFAULT.textPrimary;
+  @Trace textSecondary: string = NEGATIVE_DEFAULT.textSecondary;
+  @Trace textTertiary: string = NEGATIVE_DEFAULT.textTertiary;
+  @Trace accent: string = NEGATIVE_DEFAULT.accent;
+  @Trace accentPressed: string = NEGATIVE_DEFAULT.accentPressed;
+  @Trace accentGhost: string = NEGATIVE_DEFAULT.accentGhost;
+  @Trace warn: string = NEGATIVE_DEFAULT.warn;
+  @Trace warnText: string = NEGATIVE_DEFAULT.warnText;
+  @Trace overlay: string = NEGATIVE_DEFAULT.overlay;
+  @Trace overlayText: string = NEGATIVE_DEFAULT.overlayText;
+  @Trace overlayTextDim: string = NEGATIVE_DEFAULT.overlayTextDim;
+  @Trace scrim: string = NEGATIVE_DEFAULT.scrim;
+  @Trace glassFill: string = NEGATIVE_DEFAULT.glassFill;
+  @Trace glassBorder: string = NEGATIVE_DEFAULT.glassBorder;
+  @Trace glassFallback: string = NEGATIVE_DEFAULT.glassFallback;
+  @Trace accentInk: string = NEGATIVE_DEFAULT.accentInk;
+  @Trace onAccent: string = NEGATIVE_DEFAULT.onAccent;
+  @Trace pillFill: string = NEGATIVE_DEFAULT.pillFill;
+  @Trace pillText: string = NEGATIVE_DEFAULT.pillText;
+  @Trace wash: string = NEGATIVE_DEFAULT.wash;
+  @Trace stage: string = NEGATIVE_DEFAULT.stage;
+}
+
+/** 当前生效皮肤（活对象）。名字沿用 DARK 以保持调用点零改动；语义见上方注释。 */
+export const DARK: LiveTokens = new LiveTokens();
 
 export interface TypeTokens {
   displaySize: number;

@@ -19,6 +19,7 @@ import {
   TextStyleMode
 } from '@kit.UIDesignKit';
 import { DARK, FONT_FAMILY, METRICS, RADIUS, SPACE, TYPE } from '../theme/tokens';
+import { glassBlur, glassFillColor } from '../theme/glass';
 import {
   findMarketFilm,
   findMarketFrame,
@@ -30,7 +31,7 @@ import {
 import { canonicalIds, availableIds, loadHidden, loadOrder, MarketKind, saveOrder } from '../services/marketConfig';
 import { hapticBoundary, hapticSelect } from '../services/haptics';
 import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar, safeBottomInset } from '../components/GlassTopBar';
-import { EdgeFadeBottom, EdgeFadeTop } from '../components/EdgeFade';
+import { EdgeFadeBottom } from '../components/EdgeFade';
 import { GlassBottomTail, TAB_BAR_HEIGHT, TAB_BAR_LIFT, TAIL_BREATH, tabBarReserve } from '../components/GlassBottomTail';
 // 详情是**同页全屏覆盖层**，它的进/出场按页面级转场规格走（审核第 3/4 条：≥200ms、纯淡入淡出）。
 import { pageCurve, pageMotionDuration } from '../components/motion';
@@ -1350,15 +1351,9 @@ export struct S7Market {
   // -------------------------------------------------------------------------
   // 外观
   // -------------------------------------------------------------------------
-
-  /** 有没有官方沉浸材质：有就给真玻璃，没有就靠更厚的模糊 + 更实的底色。 */
-  private glassColor(): string {
-    return this.hasImmersive ? 'rgba(24,24,26,0.55)' : 'rgba(20,20,22,0.92)';
-  }
-
-  private glassBlur(): BlurStyle {
-    return this.hasImmersive ? BlurStyle.COMPONENT_THICK : BlurStyle.COMPONENT_ULTRA_THICK;
-  }
+  // 玻璃参数唯一出口在 `theme/glass.ets`（设计文档 §1.4 / §2.1 规则 5）：
+  // 本页悬浮件（菜单/条/弹层/提示/圆钮）统一 `glassBlur('overlay', hasImmersive)` +
+  // `glassFillColor('overlay', hasImmersive)`，原页内私有 glassColor()/glassBlur() 已删。
 
   // -------------------------------------------------------------------------
   // 组件
@@ -1373,16 +1368,16 @@ export struct S7Market {
     Row({ space: SPACE.m }) {
       SymbolGlyph(icon)
         .fontSize(20)
-        .fontColor([this.kind === k ? DARK.accent : DARK.textSecondary])
+        .fontColor([this.kind === k ? DARK.accentInk : DARK.textSecondary])
       Text(label)
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.bodySize)
-        .fontColor(this.kind === k ? DARK.accent : DARK.textPrimary)
+        .fontColor(this.kind === k ? DARK.accentInk : DARK.textPrimary)
         .layoutWeight(1)
       if (this.kind === k) {
         SymbolGlyph($r('sys.symbol.checkmark'))
           .fontSize(16)
-          .fontColor([DARK.accent])
+          .fontColor([DARK.accentInk])
       }
     }
     .width('100%')
@@ -1428,8 +1423,8 @@ export struct S7Market {
       .width(KIND_MENU_W)
       .padding({ top: SPACE.xs, bottom: SPACE.xs })
       .margin({ top: glassBarInset() - 4, right: SPACE.pageH })
-      .backgroundColor(this.glassColor())
-      .backgroundBlurStyle(this.glassBlur())
+      .backgroundColor(glassFillColor('overlay', this.hasImmersive))
+      .backgroundBlurStyle(glassBlur('overlay', this.hasImmersive))
       .borderRadius(RADIUS.card)
       .border({ width: 1, color: DARK.lineSubtle })
       .shadow({ radius: 18, color: 'rgba(0,0,0,0.45)', offsetY: 6 })
@@ -1541,13 +1536,13 @@ export struct S7Market {
       Text(`${count} ${this.unit()}`)
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
-        .fontColor(DARK.textTertiary)
+        .fontColor(DARK.textSecondary)
     }
     .width('100%')
     .height(32)
     .padding({ left: SPACE.pageH, right: SPACE.pageH })
-    .backgroundColor(this.glassColor())
-    .backgroundBlurStyle(this.glassBlur())
+    .backgroundColor(glassFillColor('overlay', this.hasImmersive))
+    .backgroundBlurStyle(glassBlur('overlay', this.hasImmersive))
     .border({ width: { bottom: 1 }, color: { bottom: DARK.lineSubtle } })
   }
 
@@ -1558,7 +1553,7 @@ export struct S7Market {
         Text('✓')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
-          .fontColor(DARK.bgBase)
+          .fontColor(DARK.onAccent)
           .fontWeight(FontWeight.Bold)
       }
     }
@@ -1569,7 +1564,7 @@ export struct S7Market {
     // 未开放材料用虚线框 + 弱描边：不能勾，也不能看起来像「勾了又没生效」。
     .border({
       width: 1,
-      color: enabled ? (on ? DARK.accent : DARK.lineStrong) : DARK.lineSubtle,
+      color: enabled ? (on ? DARK.accentInk : DARK.lineStrong) : DARK.lineSubtle,
       style: enabled ? BorderStyle.Solid : BorderStyle.Dashed
     })
   }
@@ -1878,8 +1873,8 @@ export struct S7Market {
     .width('100%')
     // v0.32.1：右侧轨道随悬浮胶囊一起删。
     .padding({ left: SPACE.pageH, right: SPACE.pageH })
-    .backgroundColor(this.glassColor())
-    .backgroundBlurStyle(this.glassBlur())
+    .backgroundColor(glassFillColor('overlay', this.hasImmersive))
+    .backgroundBlurStyle(glassBlur('overlay', this.hasImmersive))
     .border({ width: { top: 1 }, color: { top: DARK.lineSubtle } })
   }
 
@@ -1926,13 +1921,14 @@ export struct S7Market {
           Text('本机渲染失败')
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.microSize)
-            .fontColor('#5A5A5E')
+            .fontColor('#5A5A5E') // token-exempt: 白底模拟画布上的降级文案
             .textAlign(TextAlign.Center)
         }
         .width('100%')
         .height('100%')
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
+        // token-exempt: 模拟照片画布
         .backgroundColor(Color.White)
       } else {
         Column({ space: SPACE.s }) {
@@ -1955,6 +1951,7 @@ export struct S7Market {
       Text(caption)
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
+        // token-exempt: 叠在照片上
         .fontColor('#FFFFFF')
         .padding({ left: SPACE.xs, right: SPACE.xs, top: 1, bottom: 1 })
         .borderRadius(RADIUS.control)
@@ -1987,8 +1984,8 @@ export struct S7Market {
         .height(40)
         .borderRadius(20)
         .justifyContent(FlexAlign.Center)
-        .backgroundColor(this.glassColor())
-        .backgroundBlurStyle(this.glassBlur())
+        .backgroundColor(glassFillColor('overlay', this.hasImmersive))
+        .backgroundBlurStyle(glassBlur('overlay', this.hasImmersive))
         .border({ width: 1, color: DARK.lineSubtle })
         .flexShrink(0)
         .responseRegion({ x: 0, y: -2, width: 44, height: 44 })
@@ -2085,7 +2082,7 @@ export struct S7Market {
           .height(METRICS.touchMin)
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.bodySize)
-          .fontColor(DARK.bgBase)
+          .fontColor(DARK.onAccent)
           .backgroundColor(DARK.accent)
           .borderRadius(RADIUS.control)
           .onClick(() => {
@@ -2170,7 +2167,8 @@ export struct S7Market {
       Stack({ alignContent: Alignment.TopStart }) {
         if (this.presetStageOf(card.key) === 'cache' && this.presetThumbOf(card.key).length > 0) {
           // 一级：已渲好的 320px 缓存图。
-          Image(this.presetThumbOf(card.key))
+          // 沙箱裸路径 Image 不认（会走 $rawfile/资源查找并报 `GetAsset failed`），必须补 `file://`。
+          Image(`file://${this.presetThumbOf(card.key)}`)
             .width('100%')
             .height(PRESET_THUMB_H)
             .objectFit(ImageFit.Cover)
@@ -2244,7 +2242,7 @@ export struct S7Market {
         Text(card.official ? '官方' : '我的')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
-          .fontColor(card.official ? DARK.accent : DARK.textSecondary)
+          .fontColor(card.official ? DARK.accentInk : DARK.textSecondary)
           .padding({ left: SPACE.xs, right: SPACE.xs, top: 1, bottom: 1 })
           .borderRadius(2)
           .backgroundColor(card.official ? DARK.accentGhost : DARK.bgBase)
@@ -2254,7 +2252,7 @@ export struct S7Market {
           Text('示例')
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.microSize)
-            .fontColor(DARK.bgBase)
+            .fontColor(DARK.onAccent)
             .padding({ left: SPACE.xs, right: SPACE.xs, top: 1, bottom: 1 })
             .borderRadius(2)
             .backgroundColor(DARK.accent)
@@ -2358,7 +2356,7 @@ export struct S7Market {
       Column()
         .width('100%')
         .height('100%')
-        .backgroundColor('rgba(0,0,0,0.55)')
+        .backgroundColor(DARK.overlay)
         .onClick(() => {
           this.menuCardKey = '';
         })
@@ -2368,7 +2366,7 @@ export struct S7Market {
           Text((this.presetCardByKey(this.menuCardKey) as PresetCard).name)
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.captionSize)
-            .fontColor(DARK.textSecondary)
+            .fontColor(DARK.textPrimary)
             .width('100%')
             .padding({ left: SPACE.l, right: SPACE.l, top: SPACE.m, bottom: SPACE.m })
             .maxLines(1)
@@ -2387,8 +2385,8 @@ export struct S7Market {
         }
         .width('100%')
         .padding({ bottom: TAB_BAR_HEIGHT })
-        .backgroundColor(this.glassColor())
-        .backgroundBlurStyle(this.glassBlur())
+        .backgroundColor(glassFillColor('overlay', this.hasImmersive))
+        .backgroundBlurStyle(glassBlur('overlay', this.hasImmersive))
         .borderRadius({ topLeft: RADIUS.card, topRight: RADIUS.card })
         .border({ width: 1, color: DARK.lineSubtle })
       }
@@ -2404,7 +2402,7 @@ export struct S7Market {
       Text(label)
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.bodySize)
-        .fontColor(primary ? DARK.accent : DARK.textPrimary)
+        .fontColor(primary ? DARK.accentInk : DARK.textPrimary)
         .layoutWeight(1)
     }
     .width('100%')
@@ -2429,8 +2427,8 @@ export struct S7Market {
         .height(40)
         .borderRadius(20)
         .justifyContent(FlexAlign.Center)
-        .backgroundColor(this.glassColor())
-        .backgroundBlurStyle(this.glassBlur())
+        .backgroundColor(glassFillColor('overlay', this.hasImmersive))
+        .backgroundBlurStyle(glassBlur('overlay', this.hasImmersive))
         .border({ width: 1, color: DARK.lineSubtle })
         .flexShrink(0)
         .responseRegion({ x: 0, y: -2, width: 44, height: 44 })
@@ -2458,7 +2456,8 @@ export struct S7Market {
             Stack({ alignContent: Alignment.Center }) {
               if (this.presetStageOf(this.presetDetailKey) === 'cache'
                 && this.presetThumbOf(this.presetDetailKey).length > 0) {
-                Image(this.presetThumbOf(this.presetDetailKey))
+                // 沙箱裸路径 Image 不认，必须补 `file://`（卡片同款）。
+                Image(`file://${this.presetThumbOf(this.presetDetailKey)}`)
                   .width('100%')
                   .height('100%')
                   .objectFit(ImageFit.Contain)
@@ -2509,7 +2508,7 @@ export struct S7Market {
                 Text('示例')
                   .fontFamily(FONT_FAMILY)
                   .fontSize(TYPE.microSize)
-                  .fontColor(DARK.bgBase)
+                  .fontColor(DARK.onAccent)
                   .padding({ left: SPACE.xs, right: SPACE.xs, top: 1, bottom: 1 })
                   .borderRadius(2)
                   .backgroundColor(DARK.accent)
@@ -2534,7 +2533,7 @@ export struct S7Market {
                 .fontFamily(FONT_FAMILY)
                 .fontSize(TYPE.microSize)
                 .fontColor((this.presetCardByKey(this.presetDetailKey) as PresetCard).official
-                  ? DARK.accent : DARK.textSecondary)
+                  ? DARK.accentInk : DARK.textSecondary)
                 .padding({ left: SPACE.xs, right: SPACE.xs, top: 1, bottom: 1 })
                 .borderRadius(2)
                 .border({ width: 1, color: DARK.lineSubtle })
@@ -2578,7 +2577,7 @@ export struct S7Market {
                 .height(METRICS.touchMin)
                 .fontFamily(FONT_FAMILY)
                 .fontSize(TYPE.bodySize)
-                .fontColor(DARK.bgBase)
+                .fontColor(DARK.onAccent)
                 .backgroundColor(DARK.accent)
                 .borderRadius(RADIUS.control)
                 .onClick(() => {
@@ -2594,7 +2593,8 @@ export struct S7Market {
                 .fontSize(TYPE.bodySize)
                 .fontColor(DARK.textPrimary)
                 .backgroundColor(DARK.bgRaised)
-                .border({ width: 1, color: DARK.lineStrong })
+                // ★ Button 的 border 不带 radius 会把圆角重置成 0 —— v0.59.4 统一补 radius。
+                .border({ width: 1, color: DARK.lineStrong, radius: RADIUS.control })
                 .borderRadius(RADIUS.control)
                 .onClick(() => {
                   this.copyToMine(this.presetCardByKey(this.presetDetailKey) as PresetCard, false);
@@ -2609,7 +2609,8 @@ export struct S7Market {
                 .fontSize(TYPE.bodySize)
                 .fontColor(DARK.textPrimary)
                 .backgroundColor(DARK.bgRaised)
-                .border({ width: 1, color: DARK.lineStrong })
+                // ★ Button 的 border 不带 radius 会把圆角重置成 0 —— v0.59.4 统一补 radius。
+                .border({ width: 1, color: DARK.lineStrong, radius: RADIUS.control })
                 .borderRadius(RADIUS.control)
                 .onClick(() => {
                   this.exportPreset(this.presetCardByKey(this.presetDetailKey) as PresetCard);
@@ -2621,7 +2622,8 @@ export struct S7Market {
                 .fontSize(TYPE.bodySize)
                 .fontColor(DARK.textPrimary)
                 .backgroundColor(DARK.bgRaised)
-                .border({ width: 1, color: DARK.lineStrong })
+                // ★ Button 的 border 不带 radius 会把圆角重置成 0 —— v0.59.4 统一补 radius。
+                .border({ width: 1, color: DARK.lineStrong, radius: RADIUS.control })
                 .borderRadius(RADIUS.control)
                 .onClick(() => {
                   this.sharePreset(this.presetCardByKey(this.presetDetailKey) as PresetCard);
@@ -2637,7 +2639,8 @@ export struct S7Market {
                 .fontSize(TYPE.bodySize)
                 .fontColor(DARK.warnText)
                 .backgroundColor(Color.Transparent)
-                .border({ width: 1, color: DARK.warnText })
+                // ★ Button 的 border 不带 radius 会把圆角重置成 0 —— v0.59.4 统一补 radius。
+                .border({ width: 1, color: DARK.warnText, radius: RADIUS.control })
                 .borderRadius(RADIUS.control)
                 .onClick(() => {
                   this.confirmDelete(this.presetCardByKey(this.presetDetailKey) as PresetCard);
@@ -2669,7 +2672,7 @@ export struct S7Market {
       Column()
         .width('100%')
         .height('100%')
-        .backgroundColor('rgba(0,0,0,0.55)')
+        .backgroundColor(DARK.overlay)
         .onClick(() => {
           this.renameId = '';
         })
@@ -2710,7 +2713,7 @@ export struct S7Market {
             .height(METRICS.touchMin)
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.bodySize)
-            .fontColor(DARK.bgBase)
+            .fontColor(DARK.onAccent)
             .backgroundColor(DARK.accent)
             .borderRadius(RADIUS.control)
             .onClick(() => {
@@ -2721,8 +2724,8 @@ export struct S7Market {
       }
       .width('86%')
       .padding(SPACE.l)
-      .backgroundColor(this.glassColor())
-      .backgroundBlurStyle(this.glassBlur())
+      .backgroundColor(glassFillColor('overlay', this.hasImmersive))
+      .backgroundBlurStyle(glassBlur('overlay', this.hasImmersive))
       .borderRadius(RADIUS.card)
       .border({ width: 1, color: DARK.lineSubtle })
     }
@@ -2760,9 +2763,8 @@ export struct S7Market {
       .width('100%')
       .height('100%')
 
-      // 上下滚动软边（R10）：材料卡在玻璃条下沿/窗口底边不被硬切。
+      // 底部滚动软边（R10）：材料卡在窗口底边不被硬切。
       // 层级压在 HdsNavigation 之上、kindMenu 与详情面板之下（后两者要能盖住它）。
-      EdgeFadeTop()
       EdgeFadeBottom()
 
       // ★ v0.32.1：类别从「右下角竖排三颗悬浮胶囊」改成标题栏的「下拉」
@@ -2798,8 +2800,8 @@ export struct S7Market {
             .fontColor(DARK.textPrimary)
             .padding({ left: SPACE.m, right: SPACE.m, top: SPACE.s, bottom: SPACE.s })
             .borderRadius(RADIUS.pill)
-            .backgroundColor(this.glassColor())
-            .backgroundBlurStyle(this.glassBlur())
+            .backgroundColor(glassFillColor('overlay', this.hasImmersive))
+            .backgroundBlurStyle(glassBlur('overlay', this.hasImmersive))
             .border({ width: 1, color: DARK.lineSubtle })
         }
         .width('100%')

@@ -107,12 +107,12 @@ export struct CurveEditor {
     return (1 - this.pointY(i)) * PLOT;
   }
 
-  /** 通道色：主曲线琥珀，单通道用 R/G/B 各自的淡色（在深底上都够亮）。 */
+  /** 通道色：主曲线随皮肤用 accentInk；单通道固定色在深浅底上都可辨。 */
   private channelColor(ch: string): string {
     if (ch === 'r') return '#E06B5A';
     if (ch === 'g') return '#69B87C';
     if (ch === 'b') return '#5C8FD6';
-    return DARK.accent;
+    return DARK.accentInk;
   }
 
   private gridLines(): number[] {

@@ -11,6 +11,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import latent from 'liblatent.so';
 import { logRender } from './engineLog';
 import { regradeCacheTag } from '../model/renderLifecycle';
+import { isPositiveFilmId } from '../model/materials';
 import {
   CubeReport,
   DiReport,
@@ -163,7 +164,12 @@ export function exportLog(targetPath: string): number {
 
 /** 扁平参数 key，与 spk_open 的期望一致；不要嵌套、不要改 key 名。 */
 export function paramsJson(params: RenderParams): string {
-  return JSON.stringify(params);
+  // 反转片必须 scan_film=true；调用方显式给了就不覆盖。
+  if (params.scan_film !== undefined) return JSON.stringify(params);
+  // ArkTS 不支持对象展开（EditorVM.ets:328 有注），用 JSON 复制一份再补键。
+  const out: RenderParams = JSON.parse(JSON.stringify(params)) as RenderParams;
+  out.scan_film = isPositiveFilmId(out.film_stock);
+  return JSON.stringify(out);
 }
 
 /**
@@ -358,7 +364,8 @@ export async function setSessionParams(token: string, delta: string): Promise<Se
 
 /**
  * 调色参数过线程边界时永远是数字数组：
- * - `grade`：**长度 6**（下标见 `model/gradeParams.GRADE_KEYS`）；
+ * - `grade`：**长度 6…24**（下标见 `model/gradeParams.GRADE_KEYS`；v0.59.16 起 10/11 是 highlights/shadows，
+ *   v0.59.17 起 12…23 是 4 区平衡）；
  * - `lgg`（v0.38.0）：**长度 9**（lift R/G/B, gamma R/G/B, gain R/G/B，见 `LGG_KEYS`）；
  * - `curves`：**长度 40**（rgb / r / g / b 各 5 个控制点的 x,y 交错，v0.55.0，见 `curveToArray()`；native 仍收 v0.39.0 的 20 个 y）；
  * - `hsl`（v0.41.0）：**长度 24**（八带 × 色相/饱和/明度，见 `hslToArray()`）。

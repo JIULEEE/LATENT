@@ -54,8 +54,16 @@ while [[ $# -gt 0 ]]; do
         *)                die "未知参数: $1" ;;
     esac
 done
-if [[ "$APP" == "1" && -z "${HAS_NAME:-}" ]]; then
+# `APP_JSON` 在 `--app` 时**无条件**赋值：它既是产物命名的输入，也是下面版本一致性
+# 门禁的输入。早先只在「`--app` 且没给 `--name`」的分支里赋值，于是
+# `build-hap.sh --app --name LATENT-v0.59.9-arm64` 会让门禁整块跳过 —— 而手工指定
+# 版本号产物名恰恰是版本号最容易与代码错位的场景。`--name` 现在只覆盖 `NAME`。
+APP_JSON=""
+if [[ "$APP" == "1" ]]; then
     APP_JSON="$(cd "${ROOT}/.." && pwd)/app/AppScope/app.json5"
+    [[ -f "$APP_JSON" ]] || die "找不到 ${APP_JSON}"
+fi
+if [[ "$APP" == "1" && -z "${HAS_NAME:-}" ]]; then
     APP_VER=$(awk -F'"' '/"versionName"/{print $4; exit}' "$APP_JSON")
     [[ -n "$APP_VER" ]] || die "读不到 ${APP_JSON} 的 versionName"
     NAME="LATENT-v${APP_VER}-arm64"
@@ -204,6 +212,61 @@ else
     SIGNED="${HAP_DIR}/entry/build/default/outputs/default/entry-signed.hap"
 fi
 [[ -f "$UNSIGNED" ]] || die "没有找到 unsigned HAP: $UNSIGNED"
+
+# ---- 版本一致性校验（2026-11-16 事故后新增）-------------------------------
+# 事故：0.59.7 的 unsigned 包在 20:56 被构建，当时 `pages/*.ets` 已经是 0.59.8 的代码，
+# 而 `app/AppScope/app.json5` 到 21:00 才改成 5908 —— 包里 `module.json` 写着 0.59.7，
+# `modules.abc` 里却是 0.59.8 的符号。从包内版本号完全看不出来，被当成 0.59.7 发布依据。
+#
+# ★ 注意：比对「app.json5 的 versionName」与「包内 module.json 的 versionName」**抓不住这个事故**
+#   —— hvigor 会用 app.json5 重新生成 module.json，两边永远相等（2026-11-16 实测验证：
+#   把 app.json5 改成 0.59.9 后构建，包内也是 0.59.9，校验照样通过）。
+#   真正要抓的是「代码已经改了，但版本号没跟着改」，判据必须是**代码是否比版本号新**。
+#
+# 判据：随包发布的**源码**（.ets + 原生 .cpp/.h/.hpp + shader 源）里最新一个的 mtime
+#       若晚于 app.json5 的 mtime，说明改了代码却没动版本号 —— 这必然产出
+#       「版本号旧、代码新」的包。
+#       放行方式：改 app.json5（哪怕只 bump 第三位），mtime 自然更新到代码之后。
+# ★ v0.59.10 扩展：原先只扫 `app/entry/src/main/ets`。引擎 `pipeline.cpp` / App
+#   `grade_kernel.h` 这类原生改动同样会进包（`liblatent.so` / libentry），只扫 .ets
+#   意味着「改引擎、不 bump 版本号」可以完整绕过门禁 —— 与 0.59.7 事故同型。
+#   范围只含**进包的源码**：测试（`engine-ohos/tests`、`upstream/engine/tests`）不在内，
+#   改测试不应强迫升版本号。
+#
+# ★ 位置：必须在 `cp` 到 dist **之前**。门禁的价值在于「坏包不落盘」；放在 cp 之后，
+#   红了也只是在已经覆盖掉的 `dist/LATENT-v<旧版本>-...hap` 上多打一行 ERROR ——
+#   那正是 0.59.7 事故的形态（旧版本名的文件被新代码覆盖）。`die()` 是纯 exit 1，
+#   没有回滚 trap，所以唯一可靠的做法是根本不写。
+if [[ "$APP" == 1 && -n "${APP_JSON:-}" && -f "$APP_JSON" ]]; then
+    log "版本一致性"
+    src_roots=()
+    for d in "${ROOT}/../app/entry/src/main/ets" \
+             "${ROOT}/../app/entry/src/main/cpp" \
+             "${ROOT}/upstream/engine/src" \
+             "${ROOT}/upstream/engine/include"; do
+        [[ -d "$d" ]] && src_roots+=("$d")
+    done
+    if (( ${#src_roots[@]} > 0 )); then
+        newest_src=$(find "${src_roots[@]}" -type f \
+            \( -name '*.ets' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \
+               -o -name '*.comp' -o -name '*.vert' -o -name '*.frag' -o -name '*.glsl' \) \
+            -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1)
+        if [[ -n "$newest_src" ]]; then
+            src_mtime="${newest_src%% *}"
+            src_file="${newest_src#* }"
+            json_mtime=$(stat -c %Y "$APP_JSON" 2>/dev/null || echo 0)
+            # 用整数秒比较：mtime 有小数，shell 比不了
+            src_sec="${src_mtime%%.*}"
+            if [[ "$src_sec" -gt "$json_mtime" ]]; then
+                echo "  最新源码    : ${src_file}"
+                echo "  源码 mtime  : $(date -d "@${src_sec}" '+%H:%M:%S')"
+                echo "  app.json5   : ${APP_JSON#${ROOT}/../} ($(date -d "@${json_mtime}" '+%H:%M:%S'))"
+                die "改了代码但没改版本号：${src_file##*/} 比 app.json5 新，会产出「版本号旧、代码新」的包（历史事故：0.59.7 包混进 0.59.8 代码）。先 bump app.json5 的 versionName/versionCode 再构建。"
+            fi
+        fi
+    fi
+    echo "  app.json5 不比源码（.ets / .cpp / .h / shader）旧（版本号已跟上代码）"
+fi
 
 mkdir -p "$DIST"
 cp -f "$UNSIGNED" "${DIST}/${NAME}-unsigned.hap"

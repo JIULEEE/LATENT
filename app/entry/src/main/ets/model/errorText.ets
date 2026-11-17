@@ -66,7 +66,7 @@ const RULES: Rule[] = [
     // 引擎启动自检：Adreno/Maleoon 的 float 精度兜底
     match: ['math probe', 'product residual'],
     title: '设备 GPU 精度不达标',
-    action: '这台设备的 Vulkan 实现无法跑本引擎，请换机测试'
+    action: '该 GPU 的乘加精度未达引擎要求，已停止渲染以防偏色；请在设置→引擎诊断导出日志反馈机型'
   },
   {
     match: ['not created', 'engine not created', 'no session', 'session not open'],
@@ -133,4 +133,55 @@ export function isKnownError(raw: string): boolean {
     }
   }
   return false;
+}
+
+/** 编辑器 unsupported 面板按错误族分流后的文案（族名 + 三段展示）。 */
+export interface UnsupportedSay {
+  /** 小字第一行：`<族名> · <detail 原文>`（detail 为空时只有族名）。 */
+  head: string;
+  /** 下方说明行。 */
+  note: string;
+  /** 整块面板的 accessibilityText 全文。 */
+  a11y: string;
+  /** 纯族名（不带 detail 尾巴），给状态行这类单行短句场景用（v0.56.x：真机 math probe 被误报「缺少 Vulkan」）。 */
+  family: string;
+}
+
+/** 真·无 Vulkan 族的特征片段（detail 小写后逐个比对）。 */
+const VULKAN_ABSENT_NEEDLES: string[] = ['no vulkan', 'vulkan loader', 'vkcreateinstance'];
+
+/**
+ * 引擎启动失败 detail → unsupported 面板文案分流。
+ *
+ * 为什么要分流：真机 Pura 70 Pro 的引擎启动失败实际是 math probe 精度门禁拒绝
+ * （detail 以 `Vulkan math probe` 开头），旧版一律显示「缺少 Vulkan」，
+ * 误导用户也误导远程排障。三条族：
+ * - 含 `math probe`（不区分大小写）→ 「GPU 精度自检未通过」；
+ * - 含 no Vulkan / vulkan loader / vkCreateInstance → 保持「缺少 Vulkan」；
+ * - 其它 → 「引擎初始化失败」（不再武断写「缺少 Vulkan」）。
+ * 纯字符串函数，无 @kit import，Node 侧 `errorText.test.mjs` 直接跑同一份代码。
+ */
+export function explainUnsupported(detail: string): UnsupportedSay {
+  const raw = detail === undefined || detail === null ? '' : detail;
+  const lower = tidy(raw).toLowerCase();
+  let family = '引擎初始化失败';
+  let note = '引擎在这台设备上没能启动，可点「重试」或到设置 › 引擎诊断查看原因';
+  if (lower.indexOf('math probe') >= 0) {
+    family = 'GPU 精度自检未通过';
+    note = '这台设备的 GPU 未通过本引擎的精度自检，为防成片偏色已停止渲染';
+  } else {
+    for (const needle of VULKAN_ABSENT_NEEDLES) {
+      if (lower.indexOf(needle) >= 0) {
+        family = '缺少 Vulkan';
+        note = '模拟器与部分设备缺少 Vulkan 驱动，无法出图';
+        break;
+      }
+    }
+  }
+  return {
+    head: raw.length > 0 ? `${family} · ${raw}` : family,
+    note: note,
+    a11y: `当前设备不支持引擎渲染，${family}`,
+    family: family
+  };
 }

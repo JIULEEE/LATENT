@@ -50,7 +50,7 @@ export struct GroupHelpSheet {
         Text('知道了')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.captionSize)
-          .fontColor(DARK.bgBase)
+          .fontColor(DARK.onAccent)
           .backgroundColor(DARK.accent)
           .borderRadius(RADIUS.control)
           .padding({ left: SPACE.m, right: SPACE.m, top: SPACE.s, bottom: SPACE.s })

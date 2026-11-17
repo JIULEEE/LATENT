@@ -350,7 +350,8 @@ export async function exportJpeg(
   context: common.UIAbilityContext,
   request: ExportRequest,
   source: ExportSource,
-  logPath: string
+  logPath: string,
+  isCanceled?: () => boolean
 ): Promise<ExportResult> {
   const started = Date.now();
   bindSaveDialogContext(context);
@@ -419,6 +420,20 @@ export async function exportJpeg(
         ` opacity=${watermark.opacity}`);
     }
     const exif = await buildExifMeta(source, request, width, height, renderMs, logPath);
+    // v0.56.6 导出取消：渲染已经完成、还没进相册/picker——用户按了「取消」就作废这次导出。
+    // abandonGalleryAsset 会关 fd 并尝试立即删除；删不掉才写入 pending 清单，
+    // 等下一次 SaveButton 临时授权窗口补删（cleanupPendingAssets 只处理这份清单）。
+    if (isCanceled !== undefined && isCanceled()) {
+      if (gallery.target !== null) {
+        await abandonGalleryAsset(context, gallery.target, logPath);
+        gallery.target = null;
+      }
+      LogService.append(logPath, 'export', 'jpeg canceled before save');
+      return {
+        ok: true, uri: '', path: '', name: '', via: 'canceled', shareUri: '',
+        bytes: 0, width: width, height: height, ms: Date.now() - started, canceled: true
+      };
+    }
     const saved = await saveJpeg(context, pixelMap, name, request, gallery, logPath, exif);
     LogService.append(logPath, 'export',
       `save via=${saved.via} name=${saved.name} bytes=${saved.bytes}` +
@@ -1313,7 +1328,8 @@ export async function exportDiTiff(
   paperId: string = '',
   frameFormat: string = '',
   tagging: DiTagMode = 'linear',
-  sourceExif?: SourceExif
+  sourceExif?: SourceExif,
+  isCanceled?: () => boolean
 ): Promise<DiExportResult> {
   const started = Date.now();
   bindSaveDialogContext(context);
@@ -1341,6 +1357,23 @@ export async function exportDiTiff(
       throw new Error('engine wrote 0 bytes');
     }
     const engine = report.engine;
+    // v0.56.6 导出取消：staging 已写完、还没进相册/picker——用户按了「取消」就删掉 staging，
+    // 绝不留下用户看不见的「导出结果」，也不弹保存选择器（与 picker 取消路径同一口径）。
+    if (isCanceled !== undefined && isCanceled()) {
+      exportLogInfo(logPath, `DI canceled before save film=${filmId}`);
+      try {
+        fs.unlinkSync(path);
+      } catch (inner) {
+        // 已删除或未创建
+      }
+      return {
+        ok: true, path: '', name: '', bytes: 0, width: report.width ?? 0,
+        height: report.height ?? 0, elapsedMs: Date.now() - started,
+        meanCode: report.mean_code ?? [], encoding: engine?.encoding ?? '',
+        primaries: engine?.primaries ?? '', paper: engine?.printing_density_paper ?? '',
+        tagging: engineTag, via: 'canceled', uri: '', galleryError: '', canceled: true
+      };
+    }
     const gallery = await saveDiTiffToGallery(context, path, `${stem}`, logPath);
     // 默认不留副本（用户要求删掉「导出同时保留文件副本」）；开关是调试用的。
     const keepCopy = AppStorage.get<boolean>('keepExportCopy') ?? false;
@@ -1461,7 +1494,8 @@ export async function exportDngLinear(
   logPath: string,
   paperId: string = '',
   frameFormat: string = '',
-  sourceExif?: SourceExif
+  sourceExif?: SourceExif,
+  isCanceled?: () => boolean
 ): Promise<DiExportResult> {
   const started = Date.now();
   bindSaveDialogContext(context);
@@ -1487,6 +1521,23 @@ export async function exportDngLinear(
     // 写盘器自报的条带/峰值内存行（`dng: rows=64 peak_mb=…`）——真机排内存时就看这一行。
     if (report.log !== undefined && report.log.length > 0) {
       exportLogInfo(logPath, report.log);
+    }
+    // v0.56.6 导出取消：staging 已写完、还没弹保存选择器——按 picker 取消同一口径：
+    // 删 staging、返回 canceled 形态，绝不弹选择器。
+    if (isCanceled !== undefined && isCanceled()) {
+      try {
+        fs.unlinkSync(path);
+      } catch (inner) {
+        // 未创建
+      }
+      exportLogInfo(logPath, `DNG canceled before save film=${filmId}`);
+      return {
+        ok: true, path: '', name: '', bytes: 0, width: report.width ?? 0,
+        height: report.height ?? 0, elapsedMs: Date.now() - started,
+        meanCode: report.mean_code ?? [], encoding: report.engine?.encoding ?? '',
+        primaries: report.engine?.primaries ?? '', paper: report.engine?.printing_density_paper ?? '',
+        tagging: 'linear', via: 'canceled', uri: '', galleryError: '', canceled: true
+      };
     }
     let picked = '';
     const outcome = await saveToUserLocation(name, 'image/x-adobe-dng',
@@ -1608,7 +1659,8 @@ function tiffMeta(filmId: string, paperId: string, frameFormat: string,
 export async function exportCube(
   context: common.UIAbilityContext,
   printStock: string,
-  logPath: string
+  logPath: string,
+  isCanceled?: () => boolean
 ): Promise<CubeExportResult> {
   const stamp = timeStamp();
   bindSaveDialogContext(context);
@@ -1623,6 +1675,18 @@ export async function exportCube(
     const report = await exportPrintCube(printStock, path);
     if (!report.ok) throw new Error(`${report.stage ?? 'cube'}: ${report.error ?? 'failed'}`);
     const bytes = report.bytes ?? 0;
+    // v0.56.6 导出取消：staging 已写完、还没弹保存选择器——删 staging 返回 canceled，
+    // 不弹选择器（与 picker 取消同一口径）。
+    if (isCanceled !== undefined && isCanceled()) {
+      try {
+        fs.unlinkSync(path);
+      } catch (inner) {
+        // 已删除或未创建
+      }
+      LogService.append(logPath, 'export', `CUBE canceled before save stock=${printStock}`);
+      return { ok: true, path: '', name: '', uri: '', bytes: 0, size: report.size ?? 0,
+        first: report.first ?? [], canceled: true };
+    }
     // 引擎只能写 ASCII 沙箱路径；成品必须由用户选位置落盘。
     let picked = '';
     const outcome = await saveToUserLocation(name, 'text/plain', async (uri: string): Promise<void> => {

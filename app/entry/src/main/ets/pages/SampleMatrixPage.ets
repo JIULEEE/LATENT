@@ -25,7 +25,7 @@ import {
   TextStyleMode
 } from '@kit.UIDesignKit';
 import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar } from '../components/GlassTopBar';
-import { EdgeFadeBottom, EdgeFadeTop } from '../components/EdgeFade';
+import { EdgeFadeBottom } from '../components/EdgeFade';
 import { DARK, FONT_FAMILY, METRICS, RADIUS, SPACE, TYPE } from '../theme/tokens';
 import { pageCurve } from '../components/motion';
 
@@ -233,7 +233,7 @@ struct SampleMatrixPage {
     Text(`${label} ${count}`)
       .fontFamily(FONT_FAMILY)
       .fontSize(TYPE.captionSize)
-      .fontColor(this.group === value ? DARK.bgBase : DARK.textSecondary)
+      .fontColor(this.group === value ? DARK.onAccent : DARK.textSecondary)
       .backgroundColor(this.group === value ? DARK.accent : DARK.bgRaised)
       .borderRadius(RADIUS.pill)
       .height(30)
@@ -362,7 +362,7 @@ struct SampleMatrixPage {
   }
 
   build() {
-    // ★ R10：外面这层 Stack 只为了摆上下两条滚动软边（components/EdgeFade.ets）。
+    // ★ R10：外面这层 Stack 只为了摆底部滚动软边（components/EdgeFade.ets）。
     Stack() {
     HdsNavigation() {
       Column() {
@@ -434,8 +434,7 @@ struct SampleMatrixPage {
     .width('100%')
     .height('100%')
 
-      // 上下滚动软边（R10）：格子卡片在玻璃条下沿/窗口底边不被硬切。
-      EdgeFadeTop()
+      // 底部滚动软边（R10）：格子卡片在窗口底边不被硬切。
       EdgeFadeBottom()
     }
     .width('100%')

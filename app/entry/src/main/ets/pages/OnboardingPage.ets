@@ -167,7 +167,7 @@ struct OnboardingPage {
         Stack() {
           SymbolGlyph($r('sys.symbol.plus'))
             .fontSize(28)
-            .fontColor([DARK.accent])
+            .fontColor([DARK.accentInk])
         }
         .width(56)
         .height(56)
@@ -208,7 +208,7 @@ struct OnboardingPage {
             .height(90)
             .objectFit(ImageFit.Cover)
             .borderRadius(RADIUS.control)
-            .border({ width: 1.5, color: DARK.accent })
+            .border({ width: 1.5, color: DARK.accentInk })
           Text('胶片')
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.microSize)
@@ -304,7 +304,7 @@ struct OnboardingPage {
           .fontSize(16)
           .width(16)
           .height(16)
-          .fontColor([DARK.accent])
+          .fontColor([DARK.accentInk])
       }
       .width(16)
       .height(16)
@@ -373,7 +373,7 @@ struct OnboardingPage {
           Text(step.kicker)
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.microSize)
-            .fontColor(DARK.accent)
+            .fontColor(DARK.accentInk)
             .letterSpacing(1)
           Text(step.title)
             .fontFamily(FONT_FAMILY)
@@ -478,9 +478,10 @@ struct OnboardingPage {
           Button(this.index >= STEPS.length - 1 ? '开始使用' : '下一步')
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.bodySize)
-            .fontColor(DARK.bgBase)
+            .fontColor(DARK.onAccent)
             .backgroundColor(DARK.accent)
-            .borderRadius(RADIUS.control)
+            // v0.59.4：引导主按钮与教程气泡按钮统一成胶囊（用户：「都改成椭圆的那种」）。
+            .borderRadius(RADIUS.pill)
             .height(METRICS.touchMin)
             .width('100%')
             .onClick(() => {

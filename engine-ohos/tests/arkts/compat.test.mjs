@@ -87,6 +87,21 @@ ok('FR-140 兼容闸：彩色胶片 × 黑白纸 → 切回该胶片的默认彩
   assert.equal(missing.paperId, 'ilford_multigrade_iv_rc');
 });
 
+// ---- 反转片 scan_film（v0.59.12）：profile type=positive 必须让引擎跳过负片→相纸印相 ----
+ok('反转片判定：Velvia / Kodachrome / Ektachrome / Provia 为 true', () => {
+  for (const id of ['fujifilm_velvia_100', 'kodak_kodachrome_64',
+    'kodak_ektachrome_100', 'fujifilm_provia_100f']) {
+    assert.equal(M.isPositiveFilmId(id), true, `${id} 应为反转片`);
+  }
+});
+
+ok('反转片判定：负片 / 电影负片 / 无胶片 / 印片正片为 false', () => {
+  for (const id of ['kodak_portra_400', 'cinestill_800t', 'none',
+    'kodak_2383', 'kodak_2393', 'not_a_film']) {
+    assert.equal(M.isPositiveFilmId(id), false, `${id} 不应算反转片`);
+  }
+});
+
 console.log(`\ncompat.test: ${pass} passed, ${fails.length} failed`);
 if (fails.length > 0) {
   console.error(`FAILED: ${fails.join(', ')}`);

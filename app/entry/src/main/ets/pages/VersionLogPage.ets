@@ -3,13 +3,13 @@
  * 依赖谁：model/changelog（纯数据）、components/GlassTopBar、components/EdgeFade、theme/tokens、components/motion。
  * 被谁用：pages/AboutPage.ets 的「版本更新记录」入口行。
  *
- * 结构照 AboutPage：HdsNavigation + Scroll + glassTitleBar + 上下软边，转场只做淡入淡出。
+ * 结构照 AboutPage：HdsNavigation + Scroll + glassTitleBar + 底部软边，转场只做淡入淡出。
  * 列表默认全部收起，只显示版本号与日期；点某一版才展开该版条目。手风琴：展开新的自动收起旧的。
  * 展开内容直接写在 build() 的 if 里（不是带参 @Builder），避免 ArkUI V2 下带参 @Builder 不重建的老坑。
  */
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar } from '../components/GlassTopBar';
-import { EdgeFadeBottom, EdgeFadeTop } from '../components/EdgeFade';
+import { EdgeFadeBottom } from '../components/EdgeFade';
 import { pageCurve } from '../components/motion';
 import { RELEASE_NOTES, ReleaseNote } from '../model/changelog';
 import { DARK, FONT_FAMILY, FONT_TABULAR, METRICS, RADIUS, SPACE, TYPE } from '../theme/tokens';
@@ -63,7 +63,7 @@ struct VersionLogPage {
                     Text('当前版本')
                       .fontFamily(FONT_FAMILY)
                       .fontSize(TYPE.microSize)
-                      .fontColor(DARK.accent)
+                      .fontColor(DARK.accentInk)
                       .backgroundColor(DARK.accentGhost)
                       .borderRadius(RADIUS.pill)
                       .padding({ left: SPACE.s, right: SPACE.s, top: SPACE.xs, bottom: SPACE.xs })
@@ -138,7 +138,7 @@ struct VersionLogPage {
               .backgroundColor(DARK.bgSurface)
               .borderRadius(RADIUS.card)
               // 当前版本用强调色细描边区分；其余版本不描边。
-              .border({ width: note.current ? 1 : 0, color: note.current ? DARK.accent : DARK.bgSurface })
+              .border({ width: note.current ? 1 : 0, color: note.current ? DARK.accentInk : DARK.bgSurface })
               // 卡片任意位置都可切换；头部行已有同逻辑，内层命中后外层不会重复触发。
               .onClick(() => {
                 this.toggleVersion(note.version);
@@ -170,8 +170,7 @@ struct VersionLogPage {
       .width('100%')
       .height('100%')
 
-      // 上下滚动软边：卡片不硬切在玻璃条下沿与窗口底边。
-      EdgeFadeTop()
+      // 底部滚动软边：卡片不硬切在窗口底边。
       EdgeFadeBottom()
     }
     .width('100%')

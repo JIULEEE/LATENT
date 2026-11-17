@@ -41,9 +41,12 @@ import { DARK, FONT_FAMILY, RADIUS, SPACE, TYPE } from '../theme/tokens';
 import type { ImportLimit } from '../model/imageBudget';
 import { loadImportLimit, saveImportLimit } from '../services/imageService';
 import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar } from '../components/GlassTopBar';
-import { EdgeFadeBottom, EdgeFadeTop } from '../components/EdgeFade';
+import { EdgeFadeBottom } from '../components/EdgeFade';
 import { GlassBottomTail } from '../components/GlassBottomTail';
+import { ThemePicker } from '../components/ThemePicker';
 import { applySystemBarsOf, IMMERSIVE_KEY } from '../services/systemBars';
+// v0.56.1：加入 QQ 群反馈入口，拉起链（QQ 深链 → 浏览器回落）统一走全应用外链出口 services/openUrl。
+import { joinQQGroup, QQ_GROUP_NUMBER } from '../services/openUrl';
 
 /** 悬浮胶囊底栏的垂直避让（与 S2Editor 的 SCROLL_BOTTOM_PAD 一致）。 */
 
@@ -116,7 +119,7 @@ export struct S6Settings {
    */
   @Event onRestartTour: () => void = () => {};
   @Local version: string = '1.0.0';
-  /** 「关于」卡里的版本号/构建号两行（= bundleInfo 的 versionName / versionCode）。 */
+  /** 版本号 / 构建号：玻璃条显示前者，「关于」行右侧显示 `v版本 · 构建`（= bundleInfo 的两值）。 */
   @Local versionName: string = '';
   @Local buildNo: string = '';
   @Local allow24mp: boolean = false;
@@ -150,7 +153,11 @@ export struct S6Settings {
   @Local pendingLimit: ImportLimit = 'standard';
   /** 存储与清理入口行：可清理字节数（明细在二级页里逐项列出）。 */
   @Local storageBytes: number = 0;
-  /** 「实验性功能」总开关：关着时前期面板不渲染边框/背印两组（不是置灰）。 */
+  /**
+   * 「胶片边框与日期背印」总开关（AppStorage 键名沿用 `experimentalUi`）：关着时**下发给引擎**的
+   * 边框/背印一律关闭，配方本身不改，重新打开即恢复（model/frameParams#frameForEngine）。
+   * 开关在「指南与显示偏好」卡里，不在关于页。
+   */
   @Local experimentalUi: boolean = true;
   /** 「沉浸全屏」：打开后系统栏（状态栏 + 底部导航条）真的不画。默认关。 */
   @Local immersive: boolean = false;
@@ -218,7 +225,7 @@ export struct S6Settings {
     AppStorage.setOrCreate<string>('importLimit', storedLimit);
     AppStorage.setOrCreate<boolean>('importOriginal', storedLimit !== 'memory');
     this.importLimit = storedLimit;
-    // v0.48.0：实验性开关默认开（边框/日期背印是产品卖点）；用户手动关才落 preferences。
+    // v0.48.0：「胶片边框与日期背印」默认开（是产品卖点）；用户手动关才落 preferences。
     this.experimentalUi = AppStorage.get<boolean>('experimentalUi') ?? true;
     // 「沉浸全屏」同理：EntryAbility 冷启动已回填，这里只在直接进入本页（热重启）时兜底读 preferences。
     this.immersive = AppStorage.get<boolean>(IMMERSIVE_KEY) ?? loadImmersiveFullscreen(context);
@@ -379,14 +386,14 @@ export struct S6Settings {
         Text(spec.value)
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.bodySize)
-          .fontColor(spec.accent ? DARK.accent : DARK.textTertiary)
+          .fontColor(spec.accent ? DARK.accentInk : DARK.textTertiary)
       }
 
       if (spec.chevron) {
         // v0.46.1 审核合规：审核工具按控件的实际渲染框判定，chevron_right 字形本身宽
         // 只有 7vp（fontSize 15 时），直接写 <8vp 被驳回。外包 16×16vp 的居中容器，
         // 控件实测尺寸恒为 16×16vp；字号同步升到 16 使箭头视觉重量与 15fp 正文匹配。
-        // 行高 SETTINGS_ROW_HEIGHT (56vp) 不变。
+        // 行高 SETTINGS_ROW_HEIGHT (48vp) 不变。
         Stack() {
           SymbolGlyph($r('sys.symbol.chevron_right'))
             .fontSize(16)
@@ -443,7 +450,7 @@ export struct S6Settings {
             Text('✓')
               .fontFamily(FONT_FAMILY)
               .fontSize(TYPE.bodySize)
-              .fontColor(DARK.accent)
+              .fontColor(DARK.accentInk)
           }
         }
         .width('100%')
@@ -473,11 +480,11 @@ export struct S6Settings {
       Text(label)
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
-        .fontColor(this.importLimit === limit ? DARK.bgBase : DARK.textPrimary)
+        .fontColor(this.importLimit === limit ? DARK.onAccent : DARK.textPrimary)
       Text(note)
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
-        .fontColor(this.importLimit === limit ? DARK.bgBase : DARK.textTertiary)
+        .fontColor(this.importLimit === limit ? DARK.onAccent : DARK.textTertiary)
     }
     .layoutWeight(1)
     .height(52)
@@ -486,7 +493,7 @@ export struct S6Settings {
     .borderRadius(10)
     .border({
       width: 1,
-      color: this.importLimit === limit ? DARK.accent : DARK.lineSubtle
+      color: this.importLimit === limit ? DARK.accentInk : DARK.lineSubtle
     })
     .onClick(() => {
       this.chooseImportLimit(limit);
@@ -522,7 +529,7 @@ export struct S6Settings {
           .layoutWeight(1)
           .height(44)
           .fontSize(TYPE.bodySize)
-          .fontColor(DARK.bgBase)
+          .fontColor(DARK.onAccent)
           .backgroundColor(DARK.accent)
           .onClick(() => {
             this.setImportLimit(this.pendingLimit);
@@ -536,12 +543,13 @@ export struct S6Settings {
   }
 
   build() {
-    // v0.27.0 按用户要求重排（用户：「把高级和诊断收进关于里面去」）：
-    //   导入与显示 → 导出 → 存储与清理 → 关于（版本/构建/文档/指南/诊断/日志/实验性开关）
-    // 「高级与诊断」不再是一级卡片，整块并进「关于」。任何开关的持久化键与行为都没动。
+    // v0.27.0 起一级页按用户要求重排，当前卡片顺序：
+    //   导入与显示 → 指南与显示偏好 → 导出 → 存储与清理 → 加入 QQ 群 → 关于。
+    // 「高级与诊断」、文档与许可、致谢全部在「关于」二级页（pages/AboutDetailPage）；
+    // 「胶片边框与日期背印」是观感开关，留在本页「指南与显示偏好」卡里。
     // 标题与版本号搬进液态玻璃条：官方沉浸材质只挂在 `HdsNavigation.titleBar` 上。
     //
-    // ★ R10：外面这层 Stack 只为了摆上下两条滚动软边（components/EdgeFade.ets）。
+    // ★ R10：外面这层 Stack 只为了摆底部滚动软边（components/EdgeFade.ets）。
     //   蒙层必须是滚动容器的**兄弟**，不能塞进 HdsNavigation 里 —— 沉浸材质要求「直接子节点
     //   就是滚动容器」（见 GlassTopBar 头注释）。HdsNavigation 的属性链一行没改。
     Stack() {
@@ -645,14 +653,18 @@ export struct S6Settings {
           .margin({ top: SPACE.m })
 
           // v0.30.0 用户原话：「把使用指南、编辑界面说明、输入色彩空间、胶片边框与日期背印移到外面来」。
-          // 四项都是「怎么看 / 怎么调」的用户向入口，原来夹在「关于」卡的版本号与诊断行之间，
-          // 既翻不到也不该跟版本号同组。顺序按「刚上手 → 查参数 → 调色彩 → 调观感」排。
+          // 本卡都是「怎么看 / 怎么调」的用户向入口，原来夹在「关于」卡的版本号与诊断行之间，
+          // 既翻不到也不该跟版本号同组。顺序按「刚上手 → 查参数 → 调色彩 → 调观感」排，
+          // 后续追加的皮肤选择与新手教程也按这个口径放在本卡。
           Column() {
             Text('指南与显示偏好')
               .fontSize(TYPE.microSize)
               .fontColor(DARK.textTertiary)
               .letterSpacing(1.2)
               .width('100%')
+              .margin({ bottom: SPACE.s })
+
+            ThemePicker()
               .margin({ bottom: SPACE.s })
 
             this.settingsRow({
@@ -987,6 +999,28 @@ export struct S6Settings {
           .borderRadius(RADIUS.card)
           .margin({ top: SPACE.m })
 
+          // v0.56.1 用户原话：「在设置里面加一个加入qq群反馈问题吧，就是可以拉起qq，然后进入加群的界面」。
+          // 单独一张卡、一级页一行；拉起链（QQ 深链 → 浏览器回落 → toast）收在 services/openUrl#joinQQGroup。
+          // 复用 settingsRow：chevron 16×16 容器与 48vp 行高自动满足审核 §1.1/§1.2，冻结数值未动。
+          Column() {
+            this.settingsRow({
+              title: '加入 QQ 群反馈',
+              sub: `群号 ${QQ_GROUP_NUMBER} · 点击拉起 QQ 加入【潜影交流群】`,
+              value: '',
+              accent: false,
+              chevron: true,
+              dim: false,
+              action: () => {
+                joinQQGroup(getContext(this) as common.UIAbilityContext);
+              }
+            })
+          }
+          .width('100%')
+          .padding(SPACE.l)
+          .backgroundColor(DARK.bgSurface)
+          .borderRadius(RADIUS.card)
+          .margin({ top: SPACE.m })
+
           // v0.30.0 用户原话：「做一个关于的二级界面，点击关于下转到新的界面，然后把这些关于的
           // 功能全部放进去」。一级页只剩一行入口，右侧直接写出版本号+构建号（原来要点进去才看得到）。
           // 版本号 / 构建号 / 文档与许可 / 许可与致谢 / 高级与诊断全部搬进 pages/AboutDetailPage。
@@ -1067,8 +1101,7 @@ export struct S6Settings {
     .width('100%')
     .height('100%')
 
-      // 上下滚动软边：卡片在玻璃条下沿/窗口底边被硬切一半的那条边（R10）。
-      EdgeFadeTop()
+      // 底部滚动软边：卡片在窗口底边被硬切一半的那条边（R10）。
       EdgeFadeBottom()
     }
     .width('100%')

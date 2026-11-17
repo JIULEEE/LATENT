@@ -367,7 +367,7 @@ Json m_hello(const Request&) {
     for (const char* m : {"hello", "ping", "shutdown", "params_schema", "print_lut_catalog", "memory_report",
                           "probe", "thumbnail", "warm_up", "open", "redecode", "close", "set_params", "get_params", "solve", "render",
                           "scene_latitude", "overscan_geometry", "preview_stock_lut", "cancel", "progress",
-                          "export_image", "export_cube", "export_di", "write_image"})
+                          "export_image", "export_cube", "export_di", "render_di", "write_image"})
         methods.push(str(m));
     r.set("methods", std::move(methods));
     return r;
@@ -666,6 +666,26 @@ Json m_render(const Request& q, std::vector<uint8_t>& payload) {
     return r;
 }
 
+Json m_render_di(const Request& q, std::vector<uint8_t>& payload) {
+    // The app's DNG / DI export entry (`spk_render_digital_intermediate`), so
+    // the host can check that a `source_direct` session still exports a real
+    // Cineon negative rather than the encoded canvas frame. `format=rgba16`
+    // with no display keeps the raw DI codes.
+    auto s = find_session(q.params);
+    Result result;
+    char* reply = nullptr;
+    const spk_status st = spk_render_digital_intermediate(s->handle, &result.r, &reply);
+    if (st != SPK_OK) { if (reply) spk_string_free(reply); engine_fail(st, "digital_intermediate"); }
+    Json info = take_json(reply);
+    Json image;
+    package_pixels(result.r, s->output_space, q.params, image, payload);
+    Json r = Json::object();
+    r.set("image", std::move(image));
+    r.set("di", std::move(info));
+    r.set("negative_was_cached", Json(result.r.negative_was_cached != 0));
+    return r;
+}
+
 Json m_scene_latitude(const Request& q) {
     auto s = find_session(q.params);
     const Json& request = q.params.at("request");
@@ -928,6 +948,7 @@ void dispatch(const Request& q) {
     else if (m == "write_image") result = m_write_image(q);
     else if (m == "export_cube") result = m_export_cube(q);
     else if (m == "export_di") result = m_export_di(q);
+    else if (m == "render_di") result = m_render_di(q, payload);
     else throw HostError{"unsupported", "unknown method '" + m + "'"};
     respond_ok(q.id, std::move(result), payload.data(), payload.size());
 }

@@ -50,7 +50,7 @@ struct TierRow {
       .width(18)
       .height(18)
       .borderRadius(9)
-      .border({ width: 1, color: this.active ? DARK.accent : DARK.lineStrong })
+      .border({ width: 1, color: this.active ? DARK.accentInk : DARK.lineStrong })
 
       Column({ space: 1 }) {
         Text(this.title)
@@ -373,12 +373,12 @@ export struct ExportPanel {
     Text(shareActionLabel(this.shareBusy))
       .fontFamily(FONT_FAMILY)
       .fontSize(TYPE.bodySize)
-      .fontColor(DARK.accent)
+      .fontColor(DARK.accentInk)
       .height(METRICS.touchMin)
       .width('100%')
       .textAlign(TextAlign.Center)
       .borderRadius(RADIUS.control)
-      .border({ width: 1, color: DARK.accent })
+      .border({ width: 1, color: DARK.accentInk })
       .backgroundColor(DARK.accentGhost)
       .enabled(!this.shareBusy)
       .opacity(this.shareBusy ? 0.55 : 1)
@@ -413,11 +413,11 @@ export struct ExportPanel {
       SaveButton({ icon: SaveIconStyle.FULL_FILLED, text: label, buttonType: ButtonType.Normal })
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.bodySize)
-        .fontColor(DARK.accent)
+        .fontColor(DARK.accentInk)
         .backgroundColor(DARK.accentGhost)
         .borderRadius(RADIUS.control)
         .borderWidth(1)
-        .borderColor(DARK.accent)
+        .borderColor(DARK.accentInk)
         .height(METRICS.touchMin)
         .width('100%')
         .onClick((event: ClickEvent, result: SaveButtonOnClickResult) => {
@@ -463,11 +463,11 @@ export struct ExportPanel {
         // 「仍要导出」同样是保存动作，也走 SaveButton：否则拿不到临时授权。
         SaveButton({ icon: SaveIconStyle.LINES, text: SaveDescription.SAVE, buttonType: ButtonType.Normal })
           .fontSize(TYPE.captionSize)
-          .fontColor(DARK.accent)
+          .fontColor(DARK.accentInk)
           .backgroundColor(Color.Transparent)
           .borderRadius(RADIUS.control)
           .borderWidth(1)
-          .borderColor(DARK.accent)
+          .borderColor(DARK.accentInk)
           .height(44)
           .onClick((event: ClickEvent, result: SaveButtonOnClickResult) => {
             if (result !== SaveButtonOnClickResult.SUCCESS) {
@@ -502,7 +502,7 @@ export struct ExportPanel {
           .fontFamily(FONT_FAMILY)
           .fontFeature(FONT_TABULAR)
           .fontSize(TYPE.captionSize)
-          .fontColor(DARK.accent)
+          .fontColor(DARK.accentInk)
       }
       .width('100%')
 
@@ -552,11 +552,11 @@ export struct ExportPanel {
         .width('100%')
       Text('重新导出')
         .fontSize(TYPE.captionSize)
-        .fontColor(DARK.accent)
+        .fontColor(DARK.accentInk)
         .height(36)
         .padding({ left: SPACE.l, right: SPACE.l })
         .borderRadius(RADIUS.control)
-        .border({ width: 1, color: DARK.accent })
+        .border({ width: 1, color: DARK.accentInk })
         .textAlign(TextAlign.Center)
         .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
         .onClick(() => {
@@ -609,11 +609,11 @@ export struct ExportPanel {
         if (!this.savedToGallery()) {
           Text('打开所在位置')
             .fontSize(TYPE.captionSize)
-            .fontColor(this.canOpen() ? DARK.accent : DARK.textTertiary)
+            .fontColor(this.canOpen() ? DARK.accentInk : DARK.textTertiary)
             .height(36)
             .padding({ left: SPACE.l, right: SPACE.l })
             .borderRadius(RADIUS.control)
-            .border({ width: 1, color: this.canOpen() ? DARK.accent : DARK.lineSubtle })
+            .border({ width: 1, color: this.canOpen() ? DARK.accentInk : DARK.lineSubtle })
             .textAlign(TextAlign.Center)
             .enabled(this.canOpen())
             .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
@@ -670,11 +670,11 @@ export struct ExportPanel {
       Row({ space: SPACE.s }) {
         Text('重试')
           .fontSize(TYPE.captionSize)
-          .fontColor(DARK.accent)
+          .fontColor(DARK.accentInk)
           .height(36)
           .padding({ left: SPACE.xl, right: SPACE.xl })
           .borderRadius(RADIUS.control)
-          .border({ width: 1, color: DARK.accent })
+          .border({ width: 1, color: DARK.accentInk })
           .textAlign(TextAlign.Center)
           .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
           .onClick(() => {

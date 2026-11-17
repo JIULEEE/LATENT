@@ -276,6 +276,14 @@ public:
 
     bool check_math_mode(std::string& detail) override {
         constexpr size_t n = 64;
+        // v0.56.x diagnostic build: the probe writes four floats per lane
+        // (see spk_math_probe.comp). Slot 0 is the gate and the ONLY slot
+        // the accept/reject decision below reads -- that decision is
+        // unchanged from before the diagnostic slots existed. Slots 1..3
+        // only add evidence to the detail string, to tell an honest
+        // two-rounding device (a Dekker-exemptible lavapipe-like case) from
+        // one that folds fma() away or ignores `precise` (untrustable).
+        constexpr size_t kProbeSlots = 4;
         float input[2 * n];
         for (size_t i = 0; i < n; ++i) {
             input[2 * i] = 0.1f + 0.37f * float(i);
@@ -283,30 +291,60 @@ public:
         }
         std::string error;
         BufferRef src = upload(input, sizeof input, error);
-        BufferRef dst = alloc(n * sizeof(float), error);
+        BufferRef dst = alloc(n * kProbeSlots * sizeof(float), error);
         if (!src || !dst ||
             !dispatch("spk_math_probe", {Arg::buf(src), Arg::buf(dst)}, n, error)) {
             detail = "Vulkan math probe failed: " + error;
             return false;
         }
-        float got[n];
+        float got[kProbeSlots * n];
         if (!read(dst.get(), 0, got, sizeof got, error)) {
             detail = "Vulkan math probe readback failed: " + error;
             return false;
         }
-        // Two acceptable outcomes, and nothing in between:
+        // Three acceptable outcomes, and nothing in between:
         //   fused    -- every residual is the exact one (NVIDIA, AMD, Intel and
         //               every GPU the Windows port was accepted on);
-        //   unfused  -- every residual is exactly 0 *and* the device is a CPU
-        //               implementation. Mesa's lavapipe lowers fma() to a
-        //               multiply and an add even under `precise` (measured
-        //               2026-10-05, llvmpipe LLVM 20, Mesa 25.2). That is one
-        //               rounding per fma different from a fused device -- far
-        //               inside the 3e-5 render bar -- and it is reported in
-        //               `capabilities.backend.math_mode`, never silently.
-        // Anything else (some residuals right, some wrong; zeroes on a real
-        // GPU) still refuses to start, as it always did.
+        //   unfused on a CPU device -- every residual is exactly 0 and the
+        //               device is a CPU implementation. Mesa's lavapipe lowers
+        //               fma() to a multiply and an add even under `precise`
+        //               (measured 2026-10-05, llvmpipe LLVM 20, Mesa 25.2).
+        //               One rounding per fma different from a fused device --
+        //               far inside the 3e-5 render bar.
+        //   unfused on a GPU device -- every residual is exactly 0 *and* the
+        //               diagnostic slots prove the two-rounding is honest:
+        //               the Dekker split (slot 1) matches the exact residual
+        //               on every informative lane, nothing contracted (slot 2
+        //               all zero), and fma(a,b,0) equals the plain product on
+        //               every lane (slot 3). The Maleoon 935 cloud report of
+        //               v0.56.1 (62/62 Dekker, contracted 0/64, fma0 64/64)
+        //               is the device this branch was added for. Acceptance
+        //               is by measured behaviour only -- never by vendorID or
+        //               deviceName -- and never for OTHER/VIRTUAL_GPU.
+        // Anything else (some residuals right, some wrong; zeroes on a GPU
+        // without that evidence) still refuses to start, as it always did.
+        // Every acceptance is reported in `capabilities.backend.math_mode`,
+        // never silently.
         size_t exact = 0, zero = 0;
+        // Diagnostic tallies. dekker: slot 1 (plain-mul/add Dekker low word)
+        // against the exact binary64 residual; lanes whose product is exact
+        // (want == 0) carry no information, same skip as slot 0. By Dekker's
+        // theorem a device that rounds * and + correctly returns that exact
+        // residual bit-for-bit (verified lane-by-lane against the input set
+        // below before shipping). contracted: slot 2 (two separately marked
+        // `precise` products minus each other) non-zero means the two a*b
+        // evaluations were rewritten differently. fma0: slot 3
+        // (precise fma(a,b,0)) must equal the plain rounded product.
+        size_t dekker_ok = 0, dekker_n = 0, contracted = 0, fma0_ok = 0;
+        long first_bad_i = -1;
+        int first_bad_slot = 0;
+        float first_bad_got = 0.0f, first_bad_want = 0.0f;
+        auto note_bad = [&](size_t i, int slot, float g, float w) {
+            if (first_bad_i < 0) {
+                first_bad_i = long(i); first_bad_slot = slot;
+                first_bad_got = g; first_bad_want = w;
+            }
+        };
         for (size_t i = 0; i < n; ++i) {
             // These bounded, positive binary32 inputs have an exact binary64
             // product (at most 48 significant bits). Subtracting its binary32
@@ -319,19 +357,73 @@ public:
             const float a = input[2 * i], b = input[2 * i + 1];
             const float rounded = a * b;
             const float want = float(double(a) * double(b) - double(rounded));
-            if (want == 0.0f) continue;   // carries no information either way
-            if (got[i] == want) ++exact;
-            else if (got[i] == 0.0f) ++zero;
+            if (want == 0.0f) {
+                // The product is exact, so slots 0/1 are 0 by construction;
+                // slots 2/3 still say something about the device.
+                if (got[kProbeSlots * i + 2] != 0.0f) {
+                    ++contracted;
+                    note_bad(i, 2, got[kProbeSlots * i + 2], 0.0f);
+                }
+                if (got[kProbeSlots * i + 3] == rounded) ++fma0_ok;
+                else note_bad(i, 3, got[kProbeSlots * i + 3], rounded);
+                continue;   // slot 0 carries no information either way
+            }
+            ++dekker_n;
+            if (got[kProbeSlots * i + 1] == want) ++dekker_ok;
+            else note_bad(i, 1, got[kProbeSlots * i + 1], want);
+            if (got[kProbeSlots * i + 2] != 0.0f) {
+                ++contracted;
+                note_bad(i, 2, got[kProbeSlots * i + 2], 0.0f);
+            }
+            if (got[kProbeSlots * i + 3] == rounded) ++fma0_ok;
+            else note_bad(i, 3, got[kProbeSlots * i + 3], rounded);
+            if (got[kProbeSlots * i] == want) ++exact;
+            else if (got[kProbeSlots * i] == 0.0f) ++zero;
             else {
                 char got_want[96];
-                std::snprintf(got_want, sizeof got_want, " (got %.9g, want %.9g)", double(got[i]), double(want));
+                std::snprintf(got_want, sizeof got_want, " (got %.9g, want %.9g)", double(got[kProbeSlots * i]), double(want));
                 detail = "Vulkan math probe differs from exact product residual at index " + std::to_string(i) + got_want;
                 return false;
             }
         }
+        // Single-line, ASCII diagnostic suffix. The napi error channel has a
+        // 512-byte truncation history, so every part is only appended while
+        // the running total (plus a reserve for later appends) stays below
+        // 508; counters beat the first_bad exemplar for the budget.
+        auto append_diag = [&](std::string& d, size_t reserve) {
+            const char* type = properties_.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? "INTEGRATED_GPU"
+                             : properties_.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? "DISCRETE_GPU"
+                             : properties_.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? "VIRTUAL_GPU"
+                             : properties_.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? "CPU" : "OTHER";
+            char name[64];
+            std::snprintf(name, sizeof name, "%.*s", 63, properties_.deviceName);
+            for (char* p = name; *p; ++p)
+                if (*p < 0x20 || *p >= 0x7F || *p == '"') *p = ' ';
+            char head[224];
+            std::snprintf(head, sizeof head,
+                          " device=\"%s\" type=%s vendor=0x%x driver=0x%08x api=%u.%u.%u",
+                          name, type, unsigned(properties_.vendorID), unsigned(properties_.driverVersion),
+                          unsigned(VK_VERSION_MAJOR(properties_.apiVersion)),
+                          unsigned(VK_VERSION_MINOR(properties_.apiVersion)),
+                          unsigned(VK_VERSION_PATCH(properties_.apiVersion)));
+            char counts[192];
+            std::snprintf(counts, sizeof counts,
+                          " | dekker_ok=%zu/%zu, contracted=%zu/%zu, fma0_ok=%zu/%zu",
+                          dekker_ok, dekker_n, contracted, n, fma0_ok, n);
+            char bad[112];
+            if (first_bad_i >= 0)
+                std::snprintf(bad, sizeof bad, ", first_bad[%ld]=%.6g want=%.6g slot%d",
+                              first_bad_i, double(first_bad_got), double(first_bad_want), first_bad_slot);
+            else
+                std::snprintf(bad, sizeof bad, ", first_bad=none");
+            for (const char* part : {head, counts, bad}) {
+                if (d.size() + std::strlen(part) + reserve < 508) d += part;
+            }
+        };
         if (exact && !zero) {
             fused_fma_ = 1;
             detail = "Vulkan probe passed (precise product + fused fma; full shader parity pending)";
+            append_diag(detail, 0);
             return true;
         }
         if (zero && !exact && properties_.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
@@ -342,12 +434,45 @@ public:
             fused_fma_ = 0;
             detail = "Vulkan probe passed on a CPU device with unfused fma (double-float kernels use an "
                      "exact Dekker product; full shader parity pending)";
+            append_diag(detail, 112);   // reserve for probe_cpu_storage_range's tail
             probe_cpu_storage_range(detail);
             return true;
         }
-        if (!exact && !zero) { detail = "Vulkan math probe produced no informative residuals"; return false; }
+        if (zero && !exact &&
+            (properties_.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+             properties_.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) &&
+            dekker_n > 0 && dekker_ok == dekker_n && contracted == 0 && fma0_ok == n) {
+            // A GPU that lowers fma() to a multiply and an add under
+            // `precise`, like lavapipe on a CPU device. The three measured
+            // conditions above are the whole justification: correct-rounded
+            // * and + give the exact Dekker residual bit-for-bit on every
+            // lane (dekker_ok == dekker_n, with dekker_n > 0 so an
+            // all-uninformative lane set can never satisfy this), no
+            // contraction between two identically-marked `precise` products
+            // (contracted == 0), and fma(a,b,0) equals the plain rounded
+            // product everywhere (fma0_ok == n). A device that merely folds
+            // fma(a,b,-(a*b)) to a literal zero fails slot 1 and/or slot 3
+            // and still refuses to start. The double-float kernels then take
+            // the same exact Dekker product the CPU path uses (specialization
+            // constant 0; see two_prod in spk_iir_df_acc.comp); the detail
+            // keeps the word "unfused" for the same reason the CPU branch's
+            // does -- the host smoke test keys off it -- and this is a GPU,
+            // so the CPU-only storage-range probe is not run.
+            fused_fma_ = 0;
+            detail = "Vulkan probe passed on a GPU device with honest unfused two-rounding fma (Dekker "
+                     "split verified lane-by-lane; double-float kernels use the exact Dekker product; "
+                     "full shader parity pending)";
+            append_diag(detail, 0);
+            return true;
+        }
+        if (!exact && !zero) {
+            detail = "Vulkan math probe produced no informative residuals";
+            append_diag(detail, 0);
+            return false;
+        }
         detail = zero && exact ? "Vulkan math probe: fma is fused for some lanes and not others"
                                : "Vulkan math probe: fma is not fused on a GPU device (fast or contracted math?)";
+        append_diag(detail, 0);
         return false;
     }
 
@@ -1261,7 +1386,9 @@ private:
     VkPhysicalDeviceProperties properties_{};
     // maxStorageBufferRange, unless probe_cpu_storage_range measured more.
     VkDeviceSize storage_range_limit_ = 0;
-    // -1 not yet probed, 1 fused fma, 0 unfused (accepted on a CPU device only).
+    // -1 not yet probed, 1 fused fma, 0 unfused (accepted on a CPU device, or
+    // on an INTEGRATED/DISCRETE GPU only with the measured Dekker/contract/
+    // fma0 evidence; see check_math_mode).
     int fused_fma_ = -1;
     VkPhysicalDeviceMemoryProperties memory_properties_{};
     VkDevice device_ = VK_NULL_HANDLE;

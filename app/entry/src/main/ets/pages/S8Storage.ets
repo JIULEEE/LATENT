@@ -23,7 +23,7 @@ import { editorVM } from '../viewmodels/EditorVM';
 import { DARK, FONT_FAMILY, FONT_TABULAR, METRICS, RADIUS, SPACE, TYPE } from '../theme/tokens';
 import { pageCurve } from '../components/motion';
 import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar } from '../components/GlassTopBar';
-import { EdgeFadeBottom, EdgeFadeTop } from '../components/EdgeFade';
+import { EdgeFadeBottom } from '../components/EdgeFade';
 
 @Entry
 @ComponentV2
@@ -227,7 +227,7 @@ struct S8Storage {
           Text(this.scanning ? '统计中…' : formatBytes(this.cleanableBytes()))
             .fontFamily(FONT_TABULAR)
             .fontSize(TYPE.titleSize)
-            .fontColor(this.cleanableBytes() > 0 ? DARK.accent : DARK.textSecondary)
+            .fontColor(this.cleanableBytes() > 0 ? DARK.accentInk : DARK.textSecondary)
         }
         .alignItems(HorizontalAlign.End)
       }
@@ -281,7 +281,8 @@ struct S8Storage {
           .fontColor(DARK.textPrimary)
           .backgroundColor(Color.Transparent)
           .borderRadius(RADIUS.control)
-          .border({ width: 1, color: DARK.lineStrong })
+          // ★ Button 的 border 不带 radius 会把圆角重置成 0 —— v0.59.4 统一补 radius。
+          .border({ width: 1, color: DARK.lineStrong, radius: RADIUS.control })
           .height(METRICS.touchMin)
           .width('100%')
           .enabled(this.busyId.length === 0 && this.cleanableBytes() > 0)
@@ -332,7 +333,7 @@ struct S8Storage {
             .fontColor(t.bytes > 0 ? DARK.textPrimary : DARK.textTertiary)
           Text(this.actionLabel(t))
             .fontSize(TYPE.microSize)
-            .fontColor(this.canAct(t) ? DARK.accent : DARK.textTertiary)
+            .fontColor(this.canAct(t) ? DARK.accentInk : DARK.textTertiary)
             .padding({ left: SPACE.xs, right: SPACE.xs, top: 2, bottom: 2 })
             .onClick(() => {
               if (!this.canAct(t)) return;
@@ -443,7 +444,7 @@ struct S8Storage {
   }
 
   build() {
-    // ★ R10：外面这层 Stack 只为了摆上下两条滚动软边（components/EdgeFade.ets）：
+    // ★ R10：外面这层 Stack 只为了摆底部滚动软边（components/EdgeFade.ets）：
     //   蒙层必须是滚动容器的**兄弟**，不能塞进 HdsNavigation 里（沉浸材质要求直接子节点是滚动容器）。
     Stack() {
     HdsNavigation() {
@@ -484,8 +485,7 @@ struct S8Storage {
     .width('100%')
     .height('100%')
 
-      // 上下滚动软边（R10）：缓存卡片在玻璃条下沿/窗口底边不被硬切。
-      EdgeFadeTop()
+      // 底部滚动软边（R10）：缓存卡片在窗口底边不被硬切。
       EdgeFadeBottom()
     }
     .width('100%')

@@ -113,6 +113,7 @@ export struct FilmSheet {
       .alignItems(HorizontalAlign.Start)
       .padding({ left: 6, right: 6, top: 4, bottom: 4 })
       .width('100%')
+      // token-exempt: 压在缩略图上
       .backgroundColor('rgba(11,11,12,0.74)')
       if (film.id === this.vm.selectedFilmId) {
         Column()
@@ -125,6 +126,8 @@ export struct FilmSheet {
     .height(this.level === 1 ? 148 : 112)
     .borderRadius(RADIUS.card)
     .clip(true)
+    // 胶片卡底图是深色缩略图（照片 + rgba(11,11,12,0.74) 压暗条），属固定深色 chrome。
+    // token-exempt: 深色缩略图上的选中框，琥珀在深底可见，不用主题面的 accentInk。
     .border({
       width: 1,
       color: film.id === this.vm.selectedFilmId ? DARK.accent : DARK.lineSubtle
@@ -396,7 +399,7 @@ export struct FilmSheet {
             Text(this.vm.notice.length > 0 ? this.vm.notice : '约 2.8 s 重建')
               .fontSize(TYPE.microSize)
               .lineHeight(TYPE.microLine)
-              .fontColor(this.vm.notice.length > 0 ? DARK.accent : DARK.textSecondary)
+              .fontColor(this.vm.notice.length > 0 ? DARK.accentInk : DARK.textSecondary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }

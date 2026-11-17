@@ -15,6 +15,8 @@ const PAGES_JSON = readFileSync(join(ROOT, 'app/entry/src/main/resources/base/pr
 const ABOUT = readFileSync(join(ETS, 'pages/AboutPage.ets'), 'utf8');
 const PAGE = readFileSync(join(ETS, 'pages/VersionLogPage.ets'), 'utf8');
 const MODEL = readFileSync(join(ETS, 'model/changelog.ets'), 'utf8');
+const APP_JSON = JSON.parse(readFileSync(join(ROOT, 'app/AppScope/app.json5'), 'utf8'));
+const CURRENT_VERSION = APP_JSON.app.versionName;
 
 let passed = 0;
 const fails = [];
@@ -60,8 +62,8 @@ ok('恰好一条 current: true', () => {
 ok('current 是最新那条', () => {
   assert.equal(RELEASE_NOTES[0].current, true);
 });
-ok('current 版本号为 0.56.0', () => {
-  assert.equal(RELEASE_NOTES[0].version, '0.56.0');
+ok(`current 版本号为 ${CURRENT_VERSION}`, () => {
+  assert.equal(RELEASE_NOTES[0].version, CURRENT_VERSION);
 });
 ok('日期格式为 YYYY-MM-DD', () => {
   for (const n of RELEASE_NOTES) assert.match(n.date, /^\d{4}-\d{2}-\d{2}$/, n.version);

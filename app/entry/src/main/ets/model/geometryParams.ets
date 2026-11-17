@@ -26,6 +26,16 @@
  *   逆变换则是**先转回、再镜像**。漏掉镜像时，开着水平翻转拖到左边会裁到源帧右边
  *   （用户报告：「我选中的地方在左边，结果他给我裁切的结果是图片右边的」）。
  */
+import {
+  maxInscribedForQuad,
+  PERS_UNIT_RECT,
+  persClampQuadCoords,
+  persDragCorner,
+  persMapQuadToUnit,
+  persQuadValid
+} from './perspectiveMath';
+import type { PersQuad, PersRect } from './perspectiveMath';
+
 /** 像素尺寸（不引 `model/types`，本文件保持零依赖）。 */
 export interface FrameDims {
   width: number;
@@ -38,6 +48,26 @@ export interface CropRect {
   y: number;
   w: number;
   h: number;
+}
+
+/** 归一化二维点。画面内是 0..1；A2 透视允许越界到 [-0.5, 1.5]（`params.cpp:243-250`）。 */
+export interface KeystonePoint {
+  x: number;
+  y: number;
+}
+
+/**
+ * A2 透视（梯形校正）四角：**入射帧（未旋转 / 未镜像源帧）的四角**落在校正输出帧里的
+ * 归一化位置 —— 与引擎 `core/keystone.hpp` 逐字一致，也与 `geometry_crop_*` 同空间。
+ * identity（不校正）= tl(0,0) tr(1,0) br(1,1) bl(0,1)（`params.cpp:243-250`，范围 [-0.5,1.5]）。
+ * ★ 坐标存**源帧**（引擎空间），不是显示帧：旋转 / 镜像只改 `quarterTurns` / `flip_*`，
+ *   quad 本身不动，透视就跟着画面内容走（UI 用 `keystoneToDisplay()` 换算手柄位置）。
+ */
+export interface KeystoneCorners {
+  tl: KeystonePoint;
+  tr: KeystonePoint;
+  br: KeystonePoint;
+  bl: KeystonePoint;
 }
 
 /** 一次几何调整的全部状态。`crop` 只当**显示帧**坐标用，发引擎前一律过 `sourceCropFor()`. */
@@ -58,9 +88,16 @@ export interface GeometryParams {
    * 所以 UI 必须给出明确提示（设计文档 §7.1）。
    */
   lockGate: boolean;
+  /**
+   * A2 透视（梯形校正）四角（可选字段：老配方没有 = identity，`parseGeometry` 兜底）。
+   * 坐标 = **未旋转 / 未镜像源帧**归一化（与引擎 `node_geometry` 的 H 输入空间、
+   * `geometry_crop_*` 同空间，范围 [-0.5,1.5]）。identity 时**不存**这个字段（保持配方字节兼容）。
+   * `toEngineKeys()` 会把它与裁切框求交后算自动内接矩形，黑角不进成片。
+   */
+  keystone?: KeystoneCorners;
 }
 
-/** 引擎八键的名字 + 量纲（与 params.cpp:61-68 一字不差）。 */
+/** 引擎八键 + A2 透视八键（键名与 params.cpp:61-68 / 243-250 一字不差）。 */
 export interface GeometryKeys {
   geometry_crop_x: number;
   geometry_crop_y: number;
@@ -70,6 +107,15 @@ export interface GeometryKeys {
   geometry_quarter_turns: number;
   geometry_flip_h: boolean;
   geometry_flip_v: boolean;
+  /** A2 透视四角（源帧归一化，identity = 单位方框）。始终下发，identity 也发。 */
+  geometry_keystone_tl_x: number;
+  geometry_keystone_tl_y: number;
+  geometry_keystone_tr_x: number;
+  geometry_keystone_tr_y: number;
+  geometry_keystone_br_x: number;
+  geometry_keystone_br_y: number;
+  geometry_keystone_bl_x: number;
+  geometry_keystone_bl_y: number;
 }
 
 /** mock 渲染（模拟器没有 Vulkan）里裁切+旋转后的帧。 */
@@ -104,6 +150,95 @@ export const GEOMETRY_KEY_NAMES: string[] = [
   'geometry_flip_h',
   'geometry_flip_v'
 ];
+
+/** A2 透视八键（`params.cpp:243-250`，全是 F / SHOOT / live=false / [-0.5,1.5]）。 */
+export const KEYSTONE_KEY_NAMES: string[] = [
+  'geometry_keystone_tl_x',
+  'geometry_keystone_tl_y',
+  'geometry_keystone_tr_x',
+  'geometry_keystone_tr_y',
+  'geometry_keystone_br_x',
+  'geometry_keystone_br_y',
+  'geometry_keystone_bl_x',
+  'geometry_keystone_bl_y'
+];
+
+/** identity 四角（源帧归一化）。每次返回新对象：调用方可以安全改点。 */
+export function identityKeystone(): KeystoneCorners {
+  return {
+    tl: { x: 0, y: 0 },
+    tr: { x: 1, y: 0 },
+    br: { x: 1, y: 1 },
+    bl: { x: 0, y: 1 }
+  };
+}
+
+/** 四角 → 扁平结构（perspectiveMath 的入参形状）。 */
+function quadOfKeystone(k: KeystoneCorners): PersQuad {
+  return {
+    tl_x: k.tl.x, tl_y: k.tl.y,
+    tr_x: k.tr.x, tr_y: k.tr.y,
+    br_x: k.br.x, br_y: k.br.y,
+    bl_x: k.bl.x, bl_y: k.bl.y
+  };
+}
+
+/** 扁平结构 → 四角（**新对象**）。 */
+function keystoneOfQuad(q: PersQuad): KeystoneCorners {
+  return {
+    tl: { x: q.tl_x, y: q.tl_y },
+    tr: { x: q.tr_x, y: q.tr_y },
+    br: { x: q.br_x, y: q.br_y },
+    bl: { x: q.bl_x, y: q.bl_y }
+  };
+}
+
+/** 是否 identity（逐坐标 ≤ EPS；`undefined` 也算 identity）。 */
+export function isKeystoneIdentity(k: KeystoneCorners | undefined): boolean {
+  if (k === undefined) return true;
+  const q = quadOfKeystone(k);
+  return Math.abs(q.tl_x) <= EPS && Math.abs(q.tl_y) <= EPS &&
+    Math.abs(q.tr_x - 1) <= EPS && Math.abs(q.tr_y) <= EPS &&
+    Math.abs(q.br_x - 1) <= EPS && Math.abs(q.br_y - 1) <= EPS &&
+    Math.abs(q.bl_x) <= EPS && Math.abs(q.bl_y - 1) <= EPS;
+}
+
+/** 两个四角是否相同（缺省 = identity；逐坐标 ≤ EPS）。 */
+function sameKeystone(a: KeystoneCorners | undefined, b: KeystoneCorners | undefined): boolean {
+  if (a === undefined && b === undefined) return true;
+  const qa = quadOfKeystone(a !== undefined ? a : identityKeystone());
+  const qb = quadOfKeystone(b !== undefined ? b : identityKeystone());
+  return Math.abs(qa.tl_x - qb.tl_x) <= EPS && Math.abs(qa.tl_y - qb.tl_y) <= EPS &&
+    Math.abs(qa.tr_x - qb.tr_x) <= EPS && Math.abs(qa.tr_y - qb.tr_y) <= EPS &&
+    Math.abs(qa.br_x - qb.br_x) <= EPS && Math.abs(qa.br_y - qb.br_y) <= EPS &&
+    Math.abs(qa.bl_x - qb.bl_x) <= EPS && Math.abs(qa.bl_y - qb.bl_y) <= EPS;
+}
+
+/**
+ * 读入 / 写入前的规范化：非有限值 → identity（丢弃字段）；坐标夹进 [-0.5,1.5]；
+ * 不可过引擎闸（凸性 / 面积 ≥25%）→ identity（与引擎 `keystone_sanitize` 同结果，
+ * 避免把非法 quad 发给引擎再被静默改成 identity 造成「拖了没反应」）。
+ * identity → `undefined`，保持老配方 / 中性快照的序列化形状不变。
+ */
+function normalizeKeystone(raw: KeystoneCorners | undefined): KeystoneCorners | undefined {
+  if (raw === undefined) return undefined;
+  const p = raw as KeystoneCorners;
+  if (p.tl === undefined || p.tr === undefined || p.br === undefined || p.bl === undefined) {
+    return undefined;
+  }
+  const xs: number[] = [p.tl.x, p.tr.x, p.br.x, p.bl.x];
+  const ys: number[] = [p.tl.y, p.tr.y, p.br.y, p.bl.y];
+  for (let i = 0; i < 4; i++) {
+    if (typeof xs[i] !== 'number' || !isFinite(xs[i]) ||
+      typeof ys[i] !== 'number' || !isFinite(ys[i])) {
+      return undefined;
+    }
+  }
+  const q = persClampQuadCoords(quadOfKeystone(p));
+  if (!persQuadValid(q)) return undefined;
+  const k = keystoneOfQuad(q);
+  return isKeystoneIdentity(k) ? undefined : k;
+}
 
 /**
  * G1：配方 / UI / 持久化层的**最小裁切边长**。
@@ -184,13 +319,25 @@ export function isDegenerateCrop(rect: CropRect): boolean {
 }
 
 export function clampGeometry(geom: GeometryParams): GeometryParams {
+  const keystone = normalizeKeystone(geom.keystone);
+  if (keystone === undefined) {
+    return {
+      quarterTurns: normTurns(geom.quarterTurns),
+      rotationDeg: clamp(finite(geom.rotationDeg, 0), -45, 45),
+      flipH: geom.flipH === true,
+      flipV: geom.flipV === true,
+      crop: clampCrop(geom.crop),
+      lockGate: geom.lockGate !== false
+    };
+  }
   return {
     quarterTurns: normTurns(geom.quarterTurns),
     rotationDeg: clamp(finite(geom.rotationDeg, 0), -45, 45),
     flipH: geom.flipH === true,
     flipV: geom.flipV === true,
     crop: clampCrop(geom.crop),
-    lockGate: geom.lockGate !== false
+    lockGate: geom.lockGate !== false,
+    keystone: keystone
   };
 }
 
@@ -341,10 +488,214 @@ export function recropFor(prev: GeometryParams, turns: number, flipH: boolean, f
   return displayCropFor(turns, src, flipH, flipV);
 }
 
-/** 参数 → 引擎八键（crop 已换算到源帧；rotation_deg / quarter_turns 原样传）。 */
+// ---------------------------------------------------------------------------
+// A2 透视：源帧 ↔ 显示帧的点变换、拖角约束、自动内接裁切
+//
+// 引擎的 quad 是「入射帧四角在校正输出帧（= 未裁源帧归一化空间）里的位置」，
+// 与 `geometry_crop_*` 同空间；界面上的手柄却跟着**显示帧**转。两者之间的点变换
+// 与 `sourceCropFor()` / `displayCropFor()` 的矩形变换必须**逐点同序**：
+//   显示 → 源：先镜像、再逆着 90° 转；源 → 显示：先正向转、再镜像。
+// 顺序反了的表现：转了 90° 后拖动某个角，画面里动的是另一个角。
+// ---------------------------------------------------------------------------
+
+/** 显示帧归一化点 → 源帧归一化点（与 `sourceCropFor` 的矩形变换同序）。 */
+export function sourcePointFromDisplay(turns: number, flipH: boolean, flipV: boolean,
+  x: number, y: number): KeystonePoint {
+  let px = flipH ? 1 - x : x;
+  let py = flipV ? 1 - y : y;
+  const t = normTurns(turns);
+  if (t === 1) {
+    const tx = px;
+    px = py;
+    py = 1 - tx;
+  } else if (t === 2) {
+    px = 1 - px;
+    py = 1 - py;
+  } else if (t === 3) {
+    const tx = px;
+    px = 1 - py;
+    py = tx;
+  }
+  return { x: px, y: py };
+}
+
+/** 源帧归一化点 → 显示帧归一化点（`sourcePointFromDisplay` 的逆）。 */
+export function displayPointFromSource(turns: number, flipH: boolean, flipV: boolean,
+  x: number, y: number): KeystonePoint {
+  let px = x;
+  let py = y;
+  const t = normTurns(turns);
+  if (t === 1) {
+    const tx = px;
+    px = 1 - py;
+    py = tx;
+  } else if (t === 2) {
+    px = 1 - px;
+    py = 1 - py;
+  } else if (t === 3) {
+    const tx = px;
+    px = py;
+    py = 1 - tx;
+  }
+  if (flipH) px = 1 - px;
+  if (flipV) py = 1 - py;
+  return { x: px, y: py };
+}
+
+/** 整组四角：源帧 → 显示帧（每个角的**标号**保持不变 = 同一支源帧角）。 */
+export function keystoneToDisplay(k: KeystoneCorners, turns: number,
+  flipH: boolean, flipV: boolean): KeystoneCorners {
+  const tl = displayPointFromSource(turns, flipH, flipV, k.tl.x, k.tl.y);
+  const tr = displayPointFromSource(turns, flipH, flipV, k.tr.x, k.tr.y);
+  const br = displayPointFromSource(turns, flipH, flipV, k.br.x, k.br.y);
+  const bl = displayPointFromSource(turns, flipH, flipV, k.bl.x, k.bl.y);
+  return { tl: tl, tr: tr, br: br, bl: bl };
+}
+
+/** 整组四角：显示帧 → 源帧（`keystoneToDisplay` 的逆）。 */
+export function keystoneFromDisplay(k: KeystoneCorners, turns: number,
+  flipH: boolean, flipV: boolean): KeystoneCorners {
+  const tl = sourcePointFromDisplay(turns, flipH, flipV, k.tl.x, k.tl.y);
+  const tr = sourcePointFromDisplay(turns, flipH, flipV, k.tr.x, k.tr.y);
+  const br = sourcePointFromDisplay(turns, flipH, flipV, k.br.x, k.br.y);
+  const bl = sourcePointFromDisplay(turns, flipH, flipV, k.bl.x, k.bl.y);
+  return { tl: tl, tr: tr, br: br, bl: bl };
+}
+
+/**
+ * 拖一个角（0=tl / 1=tr / 2=br / 3=bl）到**源帧**坐标 (x,y)。
+ * 结果必过 `keystone_valid`（范围 / 凸性 / 面积 ≥25%）：非法目标沿线段二分回退。
+ */
+export function dragKeystoneCorner(k: KeystoneCorners, corner: number,
+  x: number, y: number): KeystoneCorners {
+  return keystoneOfQuad(persDragCorner(quadOfKeystone(k), corner, x, y));
+}
+
+/**
+ * 把四角重新表达在 `rect`（源帧归一化窗口）之内：`(x - rect.x) / rect.w`。
+ * 片门取景烘进会话图后，发给引擎的 quad 必须相对**烘过的那张图**（`sessionGeometry()` 用）。
+ */
+export function rebaseKeystone(k: KeystoneCorners, rect: CropRect): KeystoneCorners {
+  const win: PersRect = { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
+  return keystoneOfQuad(persMapQuadToUnit(quadOfKeystone(k), win));
+}
+
+/**
+ * 四角在**显示帧裁切框内**的归一化位置（0..1 = 框内；<0 或 >1 = 框外）。
+ *
+ * 透视手柄的坐标基准：手柄画在「用户裁切框」（`geometry.crop`，不是自动内接框）上，
+ * 与 `dragKeystoneInCrop()` 严格互逆 → 拖动时手柄 1:1 跟手，不随内接裁切量变化而漂移。
+ * 返回的四角仍按**源帧角标**（tl/tr/br/bl）排列，画多边形前要用 `displayCornerOrder()` 重排。
+ */
+export function keystoneInCrop(k: KeystoneCorners, turns: number, flipH: boolean, flipV: boolean,
+  crop: CropRect): KeystoneCorners {
+  const c = clampCrop(crop);
+  const d = keystoneToDisplay(k, turns, flipH, flipV);
+  const toLocal = (p: KeystonePoint): KeystonePoint => {
+    return { x: (p.x - c.x) / c.w, y: (p.y - c.y) / c.h };
+  };
+  return { tl: toLocal(d.tl), tr: toLocal(d.tr), br: toLocal(d.br), bl: toLocal(d.bl) };
+}
+
+/**
+ * 手柄拖动的逆运算：把**显示帧裁切框内**的归一化点 (u,v) 落到源帧角 `corner`，
+ * 结果必过 `keystone_valid`（范围 / 凸性 / 面积），非法目标沿线段回退（见 `dragKeystoneCorner`）。
+ */
+export function dragKeystoneInCrop(k: KeystoneCorners, corner: number, turns: number,
+  flipH: boolean, flipV: boolean, crop: CropRect, u: number, v: number): KeystoneCorners {
+  const c = clampCrop(crop);
+  const p = sourcePointFromDisplay(turns, flipH, flipV, c.x + u * c.w, c.y + v * c.h);
+  return dragKeystoneCorner(k, corner, p.x, p.y);
+}
+
+/**
+ * 显示帧里四角的**绘制顺序**：返回源帧角标数组，按显示帧 tl→tr→br→bl 排。
+ *
+ * 为什么需要：镜像会反转多边形绕向（源帧 tl→tr→br→bl 在 flipH 后是 tr→tl→bl→br），
+ * 照源帧标号连四条边会画出「蝴蝶结」自交。用单位方框的像反查每个显示角对应哪个源角，
+ * 四条边永远按显示顺序首尾相连。
+ */
+export function displayCornerOrder(turns: number, flipH: boolean, flipV: boolean): number[] {
+  const ux: number[] = [0, 1, 1, 0];
+  const uy: number[] = [0, 0, 1, 1];
+  const mx: number[] = [0, 0, 0, 0];
+  const my: number[] = [0, 0, 0, 0];
+  for (let j = 0; j < 4; j++) {
+    const p = displayPointFromSource(turns, flipH, flipV, ux[j], uy[j]);
+    mx[j] = p.x;
+    my[j] = p.y;
+  }
+  const out: number[] = [0, 1, 2, 3];
+  for (let s = 0; s < 4; s++) {
+    let best = -1;
+    let bestD = 1e9;
+    for (let j = 0; j < 4; j++) {
+      const dx = mx[j] - ux[s];
+      const dy = my[j] - uy[s];
+      const d = dx * dx + dy * dy;
+      if (d < bestD) {
+        bestD = d;
+        best = j;
+      }
+    }
+    out[s] = best;
+  }
+  return out;
+}
+
+/** 内接裁切的下限：引擎硬下限 1e-4，不能用 UI 的 5%（极端梯形下会顶出 quad → 黑角）。 */
+function clampEngineCrop(rect: CropRect): CropRect {
+  const w = clamp(finite(rect.w, 1), ENGINE_MIN_CROP, 1);
+  const h = clamp(finite(rect.h, 1), ENGINE_MIN_CROP, 1);
+  const x = clamp(finite(rect.x, 0), 0, 1 - w);
+  const y = clamp(finite(rect.y, 0), 0, 1 - h);
+  return { x: x, y: y, w: w, h: h };
+}
+
+/**
+ * 发给引擎的 crop（**源帧**）：透视激活时 = quad ∩ 用户裁切框内的最大轴对齐内接矩形。
+ * 黑角（H 采样出 [0,1]² 的区域）因此全部落在 crop 之外，成片没有黑边 / 拉边。
+ * identity quad ⇒ 就是原来的 `sourceCropFor()`，逐字节不变（A4 锚点）。
+ */
+function engineCropOf(g: GeometryParams): CropRect {
+  const src = sourceCropFor(g.quarterTurns, g.crop, g.flipH, g.flipV);
+  if (g.keystone === undefined) return src;
+  const area: PersRect = { x: src.x, y: src.y, w: src.w, h: src.h };
+  const inset = maxInscribedForQuad(quadOfKeystone(g.keystone), PERS_UNIT_RECT, area);
+  if (inset === null) return src;
+  return clampEngineCrop({ x: inset.x, y: inset.y, w: inset.w, h: inset.h });
+}
+
+/**
+ * 用户此刻**实际看到的**那一块（显示帧归一化）：透视激活时引擎输出是自动内接矩形，
+ * 不是存盘的 `crop`。裁切页 / 透视手柄的坐标基准、`appliedCrop()` 必须读这里；
+ * 存盘的 `crop` 保持用户裁切不动（下次还能改回来）。
+ */
+export function effectiveCrop(geom: GeometryParams): CropRect {
+  const g = clampGeometry(geom);
+  if (g.keystone === undefined) return g.crop;
+  const src = engineCropOf(g);
+  return clampCrop(displayCropFor(g.quarterTurns, src, g.flipH, g.flipV));
+}
+
+/** 把 `inner`（单位方框归一化）放进 `win`：`x → win.x + x·win.w`。 */
+export function mapCropFromUnit(win: CropRect, inner: CropRect): CropRect {
+  return {
+    x: win.x + inner.x * win.w,
+    y: win.y + inner.y * win.h,
+    w: inner.w * win.w,
+    h: inner.h * win.h
+  };
+}
+
+/**
+ * 参数 → 引擎键（crop 已换算到源帧；透视激活时 crop 是自动内接矩形）。
+ * 透视八键**恒下发**（identity 也发单位方框），这样 delta 能表达「从透视回到 identity」。
+ */
 export function toEngineKeys(geom: GeometryParams): GeometryKeys {
   const g = clampGeometry(geom);
-  const src = sourceCropFor(g.quarterTurns, g.crop, g.flipH, g.flipV);
+  const src = engineCropOf(g);
+  const q = quadOfKeystone(g.keystone !== undefined ? g.keystone : identityKeystone());
   return {
     geometry_crop_x: src.x,
     geometry_crop_y: src.y,
@@ -353,11 +704,19 @@ export function toEngineKeys(geom: GeometryParams): GeometryKeys {
     geometry_rotation_deg: g.rotationDeg,
     geometry_quarter_turns: g.quarterTurns,
     geometry_flip_h: g.flipH,
-    geometry_flip_v: g.flipV
+    geometry_flip_v: g.flipV,
+    geometry_keystone_tl_x: q.tl_x,
+    geometry_keystone_tl_y: q.tl_y,
+    geometry_keystone_tr_x: q.tr_x,
+    geometry_keystone_tr_y: q.tr_y,
+    geometry_keystone_br_x: q.br_x,
+    geometry_keystone_br_y: q.br_y,
+    geometry_keystone_bl_x: q.bl_x,
+    geometry_keystone_bl_y: q.bl_y
   };
 }
 
-/** 与引擎 `GeometryParams::is_identity()` 同判据：八项全等于默认值。 */
+/** 与引擎 `GeometryParams::is_identity()` 同判据：八项全等默认值 + 透视四角是单位方框。 */
 export function isNeutralKeys(keys: GeometryKeys): boolean {
   return Math.abs(keys.geometry_crop_x) < EPS &&
     Math.abs(keys.geometry_crop_y) < EPS &&
@@ -366,14 +725,24 @@ export function isNeutralKeys(keys: GeometryKeys): boolean {
     Math.abs(keys.geometry_rotation_deg) < EPS &&
     keys.geometry_quarter_turns === 0 &&
     !keys.geometry_flip_h &&
-    !keys.geometry_flip_v;
+    !keys.geometry_flip_v &&
+    Math.abs(keys.geometry_keystone_tl_x) < EPS &&
+    Math.abs(keys.geometry_keystone_tl_y) < EPS &&
+    Math.abs(keys.geometry_keystone_tr_x - 1) < EPS &&
+    Math.abs(keys.geometry_keystone_tr_y) < EPS &&
+    Math.abs(keys.geometry_keystone_br_x - 1) < EPS &&
+    Math.abs(keys.geometry_keystone_br_y - 1) < EPS &&
+    Math.abs(keys.geometry_keystone_bl_x) < EPS &&
+    Math.abs(keys.geometry_keystone_bl_y - 1) < EPS;
 }
 
 /**
  * ★ A4 恒等锚点：为 true 时**一个几何键都不发**给 `set_params`（也只在这时才是这个含义），
  * 引擎走 `pipeline.cpp:607` 的短路，输出与 v0.35.3 逐字节相同。
+ * 透视非 identity 一定不中性 —— 先短路，避免 UI 每次重绘都跑一遍内接矩形求解。
  */
 export function isNeutralGeometry(geom: GeometryParams): boolean {
+  if (geom.keystone !== undefined && !isKeystoneIdentity(geom.keystone)) return false;
   return isNeutralKeys(toEngineKeys(geom));
 }
 
@@ -388,7 +757,8 @@ export function sameGeometry(a: GeometryParams, b: GeometryParams): boolean {
     a.flipH === b.flipH &&
     a.flipV === b.flipV &&
     a.lockGate === b.lockGate &&
-    sameCrop(a.crop, b.crop);
+    sameCrop(a.crop, b.crop) &&
+    sameKeystone(a.keystone, b.keystone);
 }
 
 /**
@@ -423,11 +793,37 @@ export function geometryDelta(next: GeometryParams, prev: GeometryParams): strin
   if (a.geometry_flip_v !== b.geometry_flip_v) {
     parts.push(`"geometry_flip_v":${a.geometry_flip_v}`);
   }
+  // A2 透视八键：逐键比较。identity → 非 identity 时通常 8 条全变；
+  // 非 identity → identity 时同样逐键发回 0/1，引擎才会真的把 warp 关掉。
+  if (Math.abs(a.geometry_keystone_tl_x - b.geometry_keystone_tl_x) > 1e-9) {
+    parts.push(`"geometry_keystone_tl_x":${a.geometry_keystone_tl_x.toFixed(6)}`);
+  }
+  if (Math.abs(a.geometry_keystone_tl_y - b.geometry_keystone_tl_y) > 1e-9) {
+    parts.push(`"geometry_keystone_tl_y":${a.geometry_keystone_tl_y.toFixed(6)}`);
+  }
+  if (Math.abs(a.geometry_keystone_tr_x - b.geometry_keystone_tr_x) > 1e-9) {
+    parts.push(`"geometry_keystone_tr_x":${a.geometry_keystone_tr_x.toFixed(6)}`);
+  }
+  if (Math.abs(a.geometry_keystone_tr_y - b.geometry_keystone_tr_y) > 1e-9) {
+    parts.push(`"geometry_keystone_tr_y":${a.geometry_keystone_tr_y.toFixed(6)}`);
+  }
+  if (Math.abs(a.geometry_keystone_br_x - b.geometry_keystone_br_x) > 1e-9) {
+    parts.push(`"geometry_keystone_br_x":${a.geometry_keystone_br_x.toFixed(6)}`);
+  }
+  if (Math.abs(a.geometry_keystone_br_y - b.geometry_keystone_br_y) > 1e-9) {
+    parts.push(`"geometry_keystone_br_y":${a.geometry_keystone_br_y.toFixed(6)}`);
+  }
+  if (Math.abs(a.geometry_keystone_bl_x - b.geometry_keystone_bl_x) > 1e-9) {
+    parts.push(`"geometry_keystone_bl_x":${a.geometry_keystone_bl_x.toFixed(6)}`);
+  }
+  if (Math.abs(a.geometry_keystone_bl_y - b.geometry_keystone_bl_y) > 1e-9) {
+    parts.push(`"geometry_keystone_bl_y":${a.geometry_keystone_bl_y.toFixed(6)}`);
+  }
   if (parts.length === 0) return '{}';
   return `{${parts.join(',')}}`;
 }
 
-/** 全量八键（重建会话时 `syncParams()` 用；中性时也发，因为那是**新建**负片而非改参数）。 */
+/** 全量键（重建会话时 `syncParams()` 用；中性时也发，因为那是**新建**负片而非改参数）。 */
 export function geometryJson(geom: GeometryParams): string {
   const k = toEngineKeys(geom);
   return `{"geometry_crop_x":${k.geometry_crop_x.toFixed(6)},` +
@@ -436,7 +832,15 @@ export function geometryJson(geom: GeometryParams): string {
     `"geometry_crop_h":${k.geometry_crop_h.toFixed(6)},` +
     `"geometry_rotation_deg":${k.geometry_rotation_deg.toFixed(3)},` +
     `"geometry_quarter_turns":${k.geometry_quarter_turns},` +
-    `"geometry_flip_h":${k.geometry_flip_h},"geometry_flip_v":${k.geometry_flip_v}}`;
+    `"geometry_flip_h":${k.geometry_flip_h},"geometry_flip_v":${k.geometry_flip_v},` +
+    `"geometry_keystone_tl_x":${k.geometry_keystone_tl_x.toFixed(6)},` +
+    `"geometry_keystone_tl_y":${k.geometry_keystone_tl_y.toFixed(6)},` +
+    `"geometry_keystone_tr_x":${k.geometry_keystone_tr_x.toFixed(6)},` +
+    `"geometry_keystone_tr_y":${k.geometry_keystone_tr_y.toFixed(6)},` +
+    `"geometry_keystone_br_x":${k.geometry_keystone_br_x.toFixed(6)},` +
+    `"geometry_keystone_br_y":${k.geometry_keystone_br_y.toFixed(6)},` +
+    `"geometry_keystone_bl_x":${k.geometry_keystone_bl_x.toFixed(6)},` +
+    `"geometry_keystone_bl_y":${k.geometry_keystone_bl_y.toFixed(6)}}`;
 }
 
 /** 读配方 / 读撤销快照：缺字段、脏值一律按中性补齐，**从不抛**（与 `parseGrade` 同约定）。 */
@@ -456,7 +860,9 @@ export function parseGeometry(raw: GeometryParams | null | undefined): GeometryP
       w: finite(crop.w, 1),
       h: finite(crop.h, 1)
     }, true),
-    lockGate: raw.lockGate !== false
+    lockGate: raw.lockGate !== false,
+    // A2：老配方 / 老快照没有 `keystone` ⇒ clampGeometry 归 identity（不抛）。
+    keystone: raw.keystone
   });
 }
 
@@ -465,6 +871,9 @@ export function parseGeometry(raw: GeometryParams | null | undefined): GeometryP
  * 逐像素复刻 `pipeline.cpp` node_geometry + `spk_geometry_resample_df.comp`（rotation_deg=0 时是整数对整数，
  * 与引擎逐像素一致）。中性时**原样返回入参 buffer**，所以 A4 的字节对比不受影响。
  * 真机路径不经过它 —— 引擎自己算（报告 §7 有说明）。
+ * ★ A2 透视：本核**不做 warp**（单应重采样在引擎 `node_geometry` 里）；模拟器上
+ *   `geometry_crop_*` 仍是自动内接矩形，但画面不会梯形校正。模拟器无 Vulkan，
+ *   透视观感结论只能真机验收（AGENTS §2.5）。
  */
 export function mockGeometryFrame(buffer: ArrayBuffer, width: number, height: number,
   geom: GeometryParams): MockGeoFrame {

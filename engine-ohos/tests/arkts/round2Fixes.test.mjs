@@ -11,7 +11,9 @@ import { dirname, join } from 'node:path';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '../../..');
 const ETS = join(ROOT, 'app/entry/src/main/ets');
-const read = (rel) => readFileSync(join(ETS, rel), 'utf8');
+// Windows 工作树是 CRLF（core.autocrlf=true）：跨行标记（'\n  }\n'）会失配、
+// 误报「找不到」。读入即归一成 LF，断言逻辑不动。
+const read = (rel) => readFileSync(join(ETS, rel), 'utf8').replace(/\r\n/g, '\n');
 const FR = await import(pathToFileURL(join(HERE, '.build', 'frameParams.ts')).href);
 const L = await import(pathToFileURL(join(HERE, '.build', 'localAdjust.ts')).href);
 const VM = read('viewmodels/EditorVM.ets');
@@ -167,8 +169,9 @@ ok('B4 首帧前按返回直接离开（不留死屏）', () => {
   assert.ok(body.includes('if (!hadFrame) {') && body.includes('this.leaveEditor();'));
 });
 ok('B6 撤销 / 重做失败有提示', () => {
-  assert.ok(ED.includes("this.vm.undo().catch(() => { promptAction.showToast({ message: '撤销失败，请重试' }); });"));
-  assert.ok(ED.includes("this.vm.redo().catch("));
+  // A2 起链上多了 `.then(resetPendingKeystone)`，失败提示仍在 catch 里。
+  assert.match(ED, /this\.vm\.undo\(\)\.then\([\s\S]{0,240}?\.catch\(\(\) => \{ promptAction\.showToast\(\{ message: '撤销失败，请重试' \}\); \}\);/);
+  assert.match(ED, /this\.vm\.redo\(\)\.then\([\s\S]{0,240}?\.catch\(\(\) => \{ promptAction\.showToast\(\{ message: '重做失败，请重试' \}\); \}\);/);
 });
 ok('B7 aboutToDisappear 不重复关会话', () => {
   assert.ok(ED.includes('if (!this.leaving) this.vm.closeSession().catch(() => {});'));
@@ -198,6 +201,71 @@ ok('A10 saveRecipe 没带 sourceBits 时沿用盘上的值', () => {
   // v0.55.0：回填收进纯函数 keepSourceFields（行为单测见 batchPresetFixes.test.mjs），这里只盯接线。
   assert.ok(body.includes('const kept = keepSourceFields(recipe, existing);'));
   assert.ok(body.includes('sourceBits: kept.sourceBits,'));
+});
+
+// v0.59.5：画布左下角的胶片类型标签已移除（FR-197 作废）。加回来就会红，
+// 失败信息直接指到「谁把 filmKindText 加回来了」。锚点是标识符本身，不扫注释；
+// `ED` 已在顶部按 CRLF→LF 归一。
+ok('画布不再有 filmKindText（FR-197 已于 0.59.5 移除）', () => {
+  assert.equal((ED.match(/filmKindText/g) || []).length, 0,
+    '画布左下角的胶片类型标签（FR-197）已在 0.59.5 移除，不要加回来；' +
+    '材料卡左下角的 filmKindBadge（0.58.2）是另一处，不在本条范围内');
+});
+
+// v0.59.6：说明页分组「!」统一走 theme/glass 出口，热区 24 → 44。
+// 三条分开断言，失败信息各指各的：出口（别写 BlurStyle/色值）、档位（不是照片浮钮，不许 acrylic）、
+// 热区（AGENTS §1.2 的 44×44）。锚点是标识符与字面量，不扫注释以外的东西。
+ok('说明页分组「!」走 glass 出口，不写 BlurStyle/色值/阴影', () => {
+  const GUIDE = read('pages/EditorGuidePage.ets');
+  const body = between(GUIDE, '  groupHelpBadge(title: string, align: Alignment) {', '  private openGroupHelp(');
+  assert.ok(body.includes("glassBlur('badge')"), '模糊必须走 glassBlur(\'badge\')');
+  assert.ok(body.includes("glassFillColor('badge')"), '底色必须走 glassFillColor(\'badge\')');
+  assert.ok(body.includes("glassBorderColor('badge')") && body.includes("glassBorderWidth('badge')"),
+    '描边必须走 glassBorderColor/glassBorderWidth');
+  assert.ok(!/BlurStyle\./.test(body), '页面里不许直接写 BlurStyle 档位');
+  assert.ok(!/\.shadow\(/.test(body), 'design/18 §2 禁止 .shadow(');
+  assert.ok(!/rgba\(/.test(body), '页面里不许写 rgba( 字面量');
+});
+ok('说明页分组「!」用 badge 档，不用 acrylic（acrylic 只给照片浮钮）', () => {
+  const GUIDE = read('pages/EditorGuidePage.ets');
+  const body = between(GUIDE, '  groupHelpBadge(title: string, align: Alignment) {', '  private openGroupHelp(');
+  assert.ok(!body.includes('acrylic'), 'design/18 §1.4：acrylic 只给照片上三颗浮钮，说明页不是照片');
+});
+ok('说明页分组「!」热区是真实 44×44 容器，不靠 responseRegion 外扩', () => {
+  const GUIDE = read('pages/EditorGuidePage.ets');
+  const body = between(GUIDE, '  groupHelpBadge(title: string, align: Alignment) {', '  private openGroupHelp(');
+  // 热区 = 真实布局尺寸（AGENTS §1.2）：Stack 本身就占 44×44，父 Row 裁不掉。
+  assert.ok(body.includes('.width(GROUP_HELP_HIT)') && body.includes('.height(GROUP_HELP_HIT)'),
+    '44×44 必须写在 Stack 的 width/height 上，才是父 Row 裁不掉的真实热区');
+  assert.match(GUIDE, /const GROUP_HELP_HIT: number = METRICS\.touchMin;/,
+    'GROUP_HELP_HIT 必须取 METRICS.touchMin，别写死数字');
+  const TOKENS = read('theme/tokens.ets');
+  assert.match(TOKENS, /touchMin:\s*44\b/, 'METRICS.touchMin 必须是 44（AGENTS §1.2）');
+  assert.ok(!body.includes('responseRegion('),
+    '不要再退回 responseRegion 外扩：真机上会被父 Row 裁到约 24vp');
+  // 视觉仍是 18vp 圆，且圆本身必须不吃触摸，否则圆外那圈热区点不到。
+  assert.match(GUIDE, /const GROUP_HELP_BADGE: number = 18;/,
+    '视觉圆必须仍是 18vp');
+  assert.ok(body.includes('.width(GROUP_HELP_BADGE)') && body.includes('.height(GROUP_HELP_BADGE)'),
+    '18vp 圆子节点应放在 44vp 容器里');
+  const circle = between(body, '.width(GROUP_HELP_BADGE)', '.width(GROUP_HELP_HIT)');
+  assert.ok(circle.includes('.hitTestBehavior(HitTestMode.None)'),
+    '18vp 圆子节点必须 hitTestBehavior(HitTestMode.None)，否则圆会吃掉自身范围内的点击');
+});
+
+// v0.59.7：badge 档描边 6% → 36%（18vp 小圆上 6%/18% 实测 1.17–1.63:1，等于没有）。
+// 锚点是标识符与常量，不扫注释；capsule/tabBar 的 18% 必须原样保留。
+ok('badge 档描边走 glassBorderBadge（36%），capsule/tabBar 仍是 18%', () => {
+  const GLASS = read('theme/glass.ets');
+  assert.match(GLASS, /export const BADGE_RING_ALPHA = 0\.36;/,
+    'BADGE_RING_ALPHA 必须是 0.36（design/18 §1.4 v0.59.7 冻结）');
+  assert.match(GLASS, /export function glassBorderBadge\(\): string \{\s*return withAlphaLocal\(DARK\.textPrimary, BADGE_RING_ALPHA\);/,
+    'glassBorderBadge 必须用当前皮肤 textPrimary + BADGE_RING_ALPHA（随皮肤，不是固定白）');
+  const body = between(GLASS, 'export function glassBorderColor(kind: GlassKind): string {', '\n}');
+  assert.match(body, /if \(kind === 'capsule' \|\| kind === 'tabBar'\) return glassBorderLit\(\);/,
+    'capsule/tabBar 必须仍走 glassBorderLit() 18%');
+  assert.match(body, /if \(kind === 'badge'\) return glassBorderBadge\(\);/,
+    'badge 必须走 glassBorderBadge()');
 });
 
 const total = pass + fails.length;

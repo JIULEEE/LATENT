@@ -98,6 +98,14 @@ export interface RenderParams {
   print_stock: string;
   /** v0.47：旁路负片成像（曲线/颗粒/光晕/耦合），印相/相纸/边框照常。 */
   film_bypass?: boolean;
+  /** 反转片（profile type=positive）已是正像：置 true 让引擎跳过负片→相纸印相。 */
+  scan_film?: boolean;
+  /**
+   * v0.58.x：默认态直出。App 判定「无胶片 + 默认相纸 + 印相/边框/调色/局部/前期全中性」后
+   * 置 true，引擎跳过胶片与印相链、只应用几何并返回源图。默认 false；老调用不写即老路径。
+   * 不与 `film_bypass` 混用语义：后者仍跑印相链。
+   */
+  source_direct?: boolean;
   preview_long_edge: number;
   /**
    * v0.54.0 审计 A7：M/Y 滤镜滑杆标 ±40 CC，UI 用 `scale: 40` 把值除成 ±1 发给引擎；

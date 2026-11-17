@@ -15,10 +15,10 @@
  * 然后仅打一行 `OK · WxH · ms`，下面全是空的。现在选图即建真会话并渲一帧，
  * 四块各自有标题与取数来源；失败/缺项一定给一行原因，绝不空白。
  */
-import { pasteboard } from '@kit.BasicServicesKit';
+import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
-import { common } from '@kit.AbilityKit';
+import { bundleManager, common } from '@kit.AbilityKit';
 import {
   HdsNavigation,
   HdsNavigationMenuContentOptions,
@@ -412,11 +412,59 @@ struct DiagnosticsPage {
     }
   }
 
+  /** 两位数补零（time 行用，避免手动 padStart 出错）。 */
+  private pad2(v: number): string {
+    return v < 10 ? `0${v}` : `${v}`;
+  }
+
+  /**
+   * 「复制全部」头部的四行环境标识：app / device / os / time。
+   * 为什么放这里：真机反馈里最常缺的就是"哪台机器、哪个包、什么时间"，
+   * 缺一项就多一轮追问。纯数据行，不新增颜色/字号字面量（AGENTS §5）。
+   * 取不到一律填「—」，任何一项异常不得拖垮整段文本。
+   */
+  private headerLines(): string[] {
+    const lines: string[] = [];
+    let app = '—';
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      app = `${info.versionName}(${info.versionCode})`;
+    } catch (error) {
+      app = '—';
+    }
+    lines.push(`app=${app}`);
+    let device = '—';
+    let os = '—';
+    try {
+      device = `${deviceInfo.brand} ${deviceInfo.productModel}`;
+      os = `${deviceInfo.osFullName} api=${deviceInfo.sdkApiVersion}`;
+    } catch (error) {
+      device = '—';
+      os = '—';
+    }
+    lines.push(`device=${device}`);
+    lines.push(`os=${os}`);
+    let time = '—';
+    try {
+      const now = new Date();
+      time = `${now.getFullYear()}-${this.pad2(now.getMonth() + 1)}-${this.pad2(now.getDate())} `
+        + `${this.pad2(now.getHours())}:${this.pad2(now.getMinutes())}:${this.pad2(now.getSeconds())}`;
+    } catch (error) {
+      time = '—';
+    }
+    lines.push(`time=${time}`);
+    return lines;
+  }
+
   /** 一屏能看全的摘要 + 完整 capabilities，纯文本，直接粘给我。 */
   private fullText(): string {
     const s = this.status;
     const lines: string[] = [];
     lines.push('=== 潜影 诊断 ===');
+    // 头部四行：包版本 / 机型 / 系统 / 时间（远程排障先对齐"哪台机器哪个包什么时候"）。
+    for (const head of this.headerLines()) {
+      lines.push(head);
+    }
     lines.push(`engine: ok=${s?.ok ?? '?'} stage=${s?.stage ?? '?'}`);
     lines.push(`create_ms=${s?.create_ms ?? '?'} warm_up_ms=${s?.warm_up_ms ?? '?'}`);
     if (s?.error) lines.push(`error: ${s.error}`);
@@ -1003,7 +1051,9 @@ struct DiagnosticsPage {
       // stage 9：调色快路径（regrade）。
       await this.probeStep(8, '调色快路径（regradeSession）', async () => {
         if (token.length === 0) throw new Error('无会话');
-        const grade = [0.5, 0.5, 0.5, 0.5];
+        // native read_grade() 只认 6 个数（temperature/tint/contrast/brightness/saturation/
+        // vibrance）；旧的 4 个数会被整条拒成 `stage=args`。0.5 仍然是非中性值。
+        const grade = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
         const report = await regradeSession(token, 'live', grade, logPath);
         if (!report.ok) throw new Error(`stage=${report.stage ?? '?'} status=${report.status ?? '?'}`);
         // 6b：regrade 回包没有 `cache` 字段，旧写法这里永远显示 `cache=rendered`。
@@ -1092,7 +1142,7 @@ struct DiagnosticsPage {
           .fontSize(TYPE.captionSize)
           .height(36)
           .backgroundColor(this.probeRunning ? DARK.bgRaised : DARK.accent)
-          .fontColor(this.probeRunning ? DARK.textTertiary : DARK.bgBase)
+          .fontColor(this.probeRunning ? DARK.textTertiary : DARK.onAccent)
           .enabled(!this.probeRunning && !this.busy)
           .layoutWeight(1)
           .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
@@ -1106,7 +1156,7 @@ struct DiagnosticsPage {
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.captionSize)
           .fontColor(this.probeOk.filter((ok: boolean) => ok).length === 14 ?
-            DARK.accent : DARK.warnText)
+            DARK.accentInk : DARK.warnText)
           .width('100%')
           .margin({ top: SPACE.s })
       }
@@ -1288,7 +1338,7 @@ struct DiagnosticsPage {
               .fontSize(TYPE.captionSize)
               .height(36)
               .backgroundColor(DARK.accent)
-              .fontColor(DARK.bgBase)
+              .fontColor(DARK.onAccent)
               .enabled(!this.busy)
               .layoutWeight(1)
               .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
@@ -1298,7 +1348,7 @@ struct DiagnosticsPage {
               .fontSize(TYPE.captionSize)
               .height(36)
               .backgroundColor(DARK.bgRaised)
-              .fontColor(DARK.accent)
+              .fontColor(DARK.accentInk)
               .enabled(!this.busy)
               .layoutWeight(1)
               .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
@@ -1308,7 +1358,7 @@ struct DiagnosticsPage {
               .fontSize(TYPE.captionSize)
               .height(36)
               .backgroundColor(DARK.bgRaised)
-              .fontColor(DARK.accent)
+              .fontColor(DARK.accentInk)
               .enabled(!this.busy)
               .layoutWeight(1)
               .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
@@ -1365,7 +1415,7 @@ struct DiagnosticsPage {
           if (this.copied.length > 0) {
             Text(this.copied)
               .fontSize(TYPE.microSize)
-              .fontColor(DARK.accent)
+              .fontColor(DARK.accentInk)
               .width('100%')
               .margin({ top: SPACE.m })
           }
@@ -1383,7 +1433,7 @@ struct DiagnosticsPage {
         Button('复制全部')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.bodySize)
-          .fontColor(DARK.bgBase)
+          .fontColor(DARK.onAccent)
           .backgroundColor(DARK.accent)
           .borderRadius(RADIUS.control)
           .height(METRICS.touchMin)

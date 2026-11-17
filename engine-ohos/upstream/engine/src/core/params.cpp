@@ -215,6 +215,11 @@ const SchemaField kFields[] = {
     // and placed before `preview_long_edge` like every native field. Not live:
     // it changes the negative, so a cached negative has to be rebuilt.
     {"film_bypass",             "io.film_bypass",                        B, SHOOT, false, 0, 0, false},
+    // v0.58.x: default state means the source itself. App-only decision, so
+    // the engine receives one explicit bool and never guesses. Native-only,
+    // SHOOT, non-live: a change invalidates the negative. False by default,
+    // so every existing request renders exactly as before.
+    {"source_direct",           "io.source_direct",                      B, SHOOT, false, 0, 0, false},
     // FR-16 local adjustment (engine MVP). Native only, SHOOT, before
     // `preview_long_edge`. A single masked exposure gain in the linear domain;
     // off/neutral by default, so it is a no-op unless a request names it.
@@ -355,6 +360,7 @@ bool* bool_slot(Params& p, const std::string& path) {
     if (path == "io.digital_intermediate_blue_compensation")
         return &p.io.digital_intermediate_blue_compensation;
     if (path == "io.film_bypass") return &p.io.film_bypass;
+    if (path == "io.source_direct") return &p.io.source_direct;
     if (path == "io.local_adjust_active") return &p.io.local_adjust_active;
     if (path == "settings.striped") return &p.settings.striped;
     if (path == "print_render.contrast_mask.active") return &p.print_render.contrast_mask.active;

@@ -12,7 +12,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { router } from '@kit.ArkUI';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar } from '../components/GlassTopBar';
-import { EdgeFadeBottom, EdgeFadeTop } from '../components/EdgeFade';
+import { EdgeFadeBottom } from '../components/EdgeFade';
 import { DARK, FONT_FAMILY, METRICS, RADIUS, SPACE, TYPE } from '../theme/tokens';
 import { pageCurve } from '../components/motion';
 
@@ -191,7 +191,8 @@ struct AboutPage {
               .fontSize(TYPE.bodySize)
               .fontColor(DARK.textPrimary)
               .backgroundColor(Color.Transparent)
-              .border({ width: 1, color: DARK.lineStrong })
+              // ★ Button 的 border 不带 radius 会把圆角重置成 0 —— v0.59.4 统一补 radius。
+              .border({ width: 1, color: DARK.lineStrong, radius: RADIUS.control })
               .borderRadius(RADIUS.control)
               .height(METRICS.touchMin)
               .width('100%')
@@ -228,8 +229,7 @@ struct AboutPage {
       .width('100%')
       .height('100%')
 
-      // 上下滚动软边（R10）：许可/署名段落不硬切在玻璃条下沿与窗口底边。
-      EdgeFadeTop()
+      // 底部滚动软边（R10）：许可/署名段落不硬切在窗口底边。
       EdgeFadeBottom()
 
       if (this.toast.length > 0) {
@@ -238,7 +238,8 @@ struct AboutPage {
           .fontSize(TYPE.captionSize)
           .fontColor(DARK.textPrimary)
           .padding({ left: SPACE.l, right: SPACE.l, top: SPACE.s, bottom: SPACE.s })
-          .backgroundColor(DARK.overlay)
+          .backgroundColor(DARK.bgRaised)
+          .border({ width: 1, color: DARK.lineSubtle })
           .borderRadius(RADIUS.control)
           .margin({ bottom: 120 })
       }

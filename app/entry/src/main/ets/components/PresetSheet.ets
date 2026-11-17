@@ -18,7 +18,7 @@ import { common } from '@kit.AbilityKit';
 import { picker } from '@kit.CoreFileKit';
 import { promptAction } from '@kit.ArkUI';
 import { DARK, FONT_FAMILY, RADIUS, SPACE, TYPE } from '../theme/tokens';
-import { GLASS_FILL, glassBlur, glassBorderColor, glassBorderWidth } from '../theme/glass';
+import { glassFill, glassBlur, glassBorderColor, glassBorderWidth } from '../theme/glass';
 import { findFilm, findPaper } from '../model/materials';
 import {
   PRESET_SCHEMA, PresetBody, PresetMeta, applyPlan, normalizePresetName
@@ -444,7 +444,7 @@ export struct PresetSheet {
       Text('存为当前配方')
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.captionSize)
-        .fontColor(DARK.accent)
+        .fontColor(DARK.accentInk)
         .height(32)
         .padding({ left: SPACE.m, right: SPACE.m })
         .responseRegion({ x: 0, y: -6, width: '100%', height: HIT })
@@ -476,7 +476,7 @@ export struct PresetSheet {
         Text('保存')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.captionSize)
-          .fontColor(DARK.accent)
+          .fontColor(DARK.accentInk)
           .width(HIT)
           .height(HIT)
           .textAlign(TextAlign.Center)
@@ -570,7 +570,7 @@ export struct PresetSheet {
           Text('官方')
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.microSize)
-            .fontColor(DARK.accent)
+            .fontColor(DARK.accentInk)
             .padding({ left: 2, right: 2, top: 0, bottom: 0 })
             .backgroundColor(DARK.accentGhost)
             .borderRadius(2)
@@ -578,7 +578,7 @@ export struct PresetSheet {
             Text('示例')
               .fontFamily(FONT_FAMILY)
               .fontSize(TYPE.microSize)
-              .fontColor(DARK.textSecondary)
+              .fontColor(DARK.overlayTextDim)
               .padding({ left: 2, right: 2, top: 0, bottom: 0 })
               .backgroundColor(DARK.overlay)
               .borderRadius(2)
@@ -727,7 +727,7 @@ export struct PresetSheet {
           .borderRadius(DOTS_SIZE / 2)
           // 玻璃只走 theme/glass.ets（AGENTS §5.3 / §5.4）：圆钮档的模糊、底色、描边。
           .backgroundBlurStyle(glassBlur('roundBtn'))
-          .backgroundColor(GLASS_FILL)
+          .backgroundColor(glassFill())
           .border({ width: glassBorderWidth('roundBtn'), color: glassBorderColor('roundBtn') })
           .margin({ top: DOTS_INSET, right: DOTS_INSET })
       }
@@ -743,7 +743,7 @@ export struct PresetSheet {
     .borderRadius(RADIUS.card)
     .border({
       width: this.selectedId === meta.id ? 2 : 0,
-      color: DARK.accent
+      color: DARK.accentInk
     })
   }
 
@@ -823,7 +823,7 @@ export struct PresetSheet {
         Text('删除')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.captionSize)
-          .fontColor('#E06C6C')
+          .fontColor(DARK.warn)
           .height(40)
           .padding({ left: SPACE.m, right: SPACE.m })
           .responseRegion({ x: 0, y: -2, width: '100%', height: HIT })
@@ -857,7 +857,7 @@ export struct PresetSheet {
       Text('确定')
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.captionSize)
-        .fontColor(DARK.accent)
+        .fontColor(DARK.accentInk)
         .width(HIT)
         .height(HIT)
         .textAlign(TextAlign.Center)
@@ -894,7 +894,7 @@ export struct PresetSheet {
         Text('删除')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.captionSize)
-          .fontColor('#E06C6C')
+          .fontColor(DARK.warn)
           .height(40)
           .padding({ left: SPACE.m, right: SPACE.m })
           .responseRegion({ x: 0, y: -2, width: '100%', height: HIT })
@@ -940,7 +940,7 @@ export struct PresetSheet {
         Text(this.error)
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
-          .fontColor('#E06C6C')
+          .fontColor(DARK.warn)
           .width('100%')
           .margin({ bottom: SPACE.xs })
       }

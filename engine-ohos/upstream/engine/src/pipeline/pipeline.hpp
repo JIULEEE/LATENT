@@ -414,6 +414,10 @@ public:
 
     // `Tap.RGB_IN` -> `Tap.CMY_FILM`. `out` is the developed negative.
     bool run_film(const Image& in, Image& out, Progress* progress, std::string& error);
+    // `io.source_direct`: input cast -> geometry -> (input/output space
+    // conversion) -> (output encoding). No film, no paper, no scanner. The
+    // result is what `run_print` passes through unchanged.
+    bool run_source_direct(const Image& in, Image& out, Progress* progress, std::string& error);
     // `Tap.CMY_FILM` -> `Tap.RGB_OUT`.
     bool run_print(const Image& cmy, Image& out, Progress* progress, std::string& error);
 
@@ -910,6 +914,10 @@ private:
         gpu::BufferRef tc_b_matrix;
         gpu::BufferRef xyz_to_rgb;
         gpu::BufferRef output_matrix;
+        // `io.source_direct` when the input and output spaces differ: linear
+        // input RGB -> linear output RGB, in `spk_matmul3`'s transposed
+        // convention. Same space means identity, so no node and no buffer.
+        gpu::BufferRef source_direct_matrix;
         gpu::BufferRef edr_params;
         gpu::BufferRef edr_lut;
 
@@ -940,6 +948,22 @@ private:
     Mat3 rgb_to_xyz_ae_;          // the auto-exposure meter's luminance row
     uint32_t output_cctf_mode_ = 4;
     uint32_t input_cctf_mode_ = 4;
+    // `io.source_direct`: whether the straight-through output needs the input
+    // -> output RGB matrix. True only when the two spaces differ; the same
+    // space is an identity matrix, so the node is skipped (it would only cost
+    // a dispatch and a buffer).
+    //
+    // ★ The output CCTF is **not** decided here. It follows
+    //   `io.output_cctf_encoding` alone -- exactly what the print chain's
+    //   `node_cctf` asks. Whether the input was decoded (`input_cctf_decoding`)
+    //   or the spaces match says nothing about whether the caller wants
+    //   encoded values back: the engine's input is always linear float32 RGB
+    //   (the app does its own sRGB EOTF before `spk_open`), so an encoded
+    //   result always needs `spk_cctf_encode_matrix` run over it. Tying the
+    //   encoder to the matrix was the 0.59.0-0.59.9 defect: the app's
+    //   sRGB -> sRGB configuration skipped both and returned linear values
+    //   labelled as encoded (the whole frame read one stop dark).
+    bool source_direct_matrix_ = false;
 
     // print side, per run
     gpu::BufferRef print_chd_, print_base_, print_ixs_;

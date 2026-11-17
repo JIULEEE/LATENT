@@ -257,7 +257,7 @@ ok('decodeAsync：release 在 finally 里（reject 也释放）', () => {
 ok('内存预告弹窗与同组徽标不再用色值字面量', () => {
   const gate = between(HOME, 'private async budgetGate(', 'private async decodeOne(');
   assert.equal(/#[0-9A-Fa-f]{6}|rgba\(/.test(gate), false);
-  assert.match(gate, /\{ text: '继续', color: DARK\.accent \}/);
+  assert.match(gate, /\{ text: '继续', color: DARK\.accentInk \}/);
   const badge = between(HOME, 'if (this.groupCount(meta.id) >= 2) {', '.markAnchor(');
   assert.equal(/#[0-9A-Fa-f]{6}|rgba\(|BlurStyle\./.test(badge), false);
   assert.match(badge, /\.backgroundColor\(DARK\.overlay\)/);

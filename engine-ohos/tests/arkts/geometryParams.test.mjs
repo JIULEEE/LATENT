@@ -7,7 +7,7 @@
 // 跑法：node engine-ohos/tests/arkts/geometryParams.test.mjs
 //       （.build/geometryParams.ts 由本文件自己生成，不依赖 run.sh 先跑过）
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -16,8 +16,11 @@ const ROOT = join(HERE, '../../..');
 const SRC = join(ROOT, 'app/entry/src/main/ets/model');
 const BUILD = join(HERE, '.build');
 mkdirSync(BUILD, { recursive: true });
-// `geometryParams.ets` 零 import（连 `import type` 都没有），cp 即用。
-copyFileSync(join(SRC, 'geometryParams.ets'), join(BUILD, 'geometryParams.ts'));
+// `geometryParams.ets` 只 import `./perspectiveMath`（纯函数、零依赖）；Node ESM 要补 .ts 扩展名。
+copyFileSync(join(SRC, 'perspectiveMath.ets'), join(BUILD, 'perspectiveMath.ts'));
+writeFileSync(join(BUILD, 'geometryParams.ts'),
+  readFileSync(join(SRC, 'geometryParams.ets'), 'utf8')
+    .replace(/from '\.\/([A-Za-z0-9_]+)'/g, "from './$1.ts'"));
 const G = await import(pathToFileURL(join(BUILD, 'geometryParams.ts')).href);
 
 let pass = 0;
@@ -126,8 +129,10 @@ ok('量纲：crop_w/h 引擎下限 1e-4、quarter_turns 是 int 0..3、rotation_
   assert.equal(by.geometry_flip_h.type, 'B');
   assert.equal(by.geometry_flip_v.type, 'B');
 });
-ok('toEngineKeys 产出的键名集合 == GEOMETRY_KEY_NAMES', () => {
-  assert.deepEqual(Object.keys(G.toEngineKeys(N)).sort(), [...G.GEOMETRY_KEY_NAMES].sort());
+ok('toEngineKeys 产出的键名集合 == 八键 + 透视八键（identity 也发，delta 才能表达回到 identity）', () => {
+  assert.deepEqual(Object.keys(G.toEngineKeys(N)).sort(),
+    [...G.GEOMETRY_KEY_NAMES, ...G.KEYSTONE_KEY_NAMES].sort());
+  assert.equal(G.KEYSTONE_KEY_NAMES.length, 8);
 });
 ok('rotationDeg 原样进 geometry_rotation_deg、turns 进 geometry_quarter_turns', () => {
   const k = G.toEngineKeys({ ...N, rotationDeg: -12.5, quarterTurns: 3 });
@@ -146,11 +151,13 @@ ok('delta 只带变化键（转 90° 只出现 quarter_turns + crop 换算项）
   assert.equal(/"geometry_rotation_deg"/.test(d), false);
   assert.equal(/"geometry_flip_h"/.test(d), false);
 });
-ok('geometryJson 恒输出 8 个键（重建会话时用）', () => {
+ok('geometryJson 恒输出 16 个键（重建会话时用，含 identity 透视四角）', () => {
   const parsed = JSON.parse(G.geometryJson({ ...N, flipV: true, quarterTurns: 2 }));
-  assert.equal(Object.keys(parsed).length, 8);
+  assert.equal(Object.keys(parsed).length, 16);
   assert.equal(parsed.geometry_flip_v, true);
   assert.equal(parsed.geometry_quarter_turns, 2);
+  assert.equal(parsed.geometry_keystone_tl_x, 0);
+  assert.equal(parsed.geometry_keystone_br_y, 1);
 });
 
 // ---------------------------------------------------------------------------

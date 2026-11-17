@@ -39,7 +39,10 @@ bool check_fma_vectors(spk::gpu::Gpu* gpu, bool unfused, std::string& error) {
         input[2 * i + 1] = std::bit_cast<float>(cases[i][1]);
     }
     auto src = gpu->upload(input.data(), sizeof input, error);
-    auto dst = gpu->alloc(count * sizeof(float), error);
+    // The probe writes four floats per lane (slot 0 = gate, 1..3 = the
+    // diagnostic fields of the Pura 70 Pro investigation); this test reads
+    // slot 0, at stride 4.
+    auto dst = gpu->alloc(count * 4 * sizeof(float), error);
     if (!src || !dst || !gpu->dispatch("spk_math_probe",
         {spk::gpu::Arg::buf(src), spk::gpu::Arg::buf(dst)}, count, error)) return false;
     std::vector<float> actual;
@@ -48,8 +51,8 @@ bool check_fma_vectors(spk::gpu::Gpu* gpu, bool unfused, std::string& error) {
         // An accepted unfused device (a CPU implementation, reported in
         // math_mode) returns exactly 0 for every residual; nothing else.
         const uint32_t want = unfused ? 0u : cases[i][2];
-        if (std::bit_cast<uint32_t>(actual[i]) != want) {
-            error = "FMA known-bit vector mismatch at " + std::to_string(i);
+        if (std::bit_cast<uint32_t>(actual[4 * i]) != want) {
+            error = "FMA residual mismatch at " + std::to_string(i);
             return false;
         }
     }

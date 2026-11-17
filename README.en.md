@@ -10,7 +10,7 @@ HarmonyOS: import a RAW file, pick a film and a paper, and seconds later you get
 after the physical process — 81 wavelengths travelling through the dye layers, with grain, halation
 and coupler effects computed at the micron scale of the frame, instead of a LUT being mapped on top.
 
-- Version: **0.56.0** (bundle `com.latentfilm.app`)
+- Version: **0.58.0** (bundle `com.latentfilm.app`)
 - Target: HarmonyOS NEXT (HarmonyOS 6.1.1 / API 24)
 - License: **GPL-3.0**
 

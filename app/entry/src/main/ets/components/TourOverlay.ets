@@ -42,13 +42,20 @@ import {
 } from '../services/tour';
 
 /** 遮罩色：比 DARK.overlay（0.72）浅一点，保证透过遮罩仍能看清被高亮的控件。 */
+// token-exempt: 全屏聚光遮罩
 const TOUR_MASK_COLOR = 'rgba(0,0,0,0.62)';
 /** 淡入时长（AGENTS §1.4：全屏层 ≥200ms、纯淡入，不位移）。 */
 const TOUR_FADE_MS = 220;
 /** 高亮洞的描边色（琥珀，和教程按钮同色）。 */
-const HOLE_LINE = DARK.accent;
+/** ★ 本组件是 V1 @Component，不会订阅皮肤变化：下次出现时读当前皮肤色，已显示的保持旧色。 */
+function holeLineColor(): string {
+  return DARK.accent;
+}
+
 /** 气泡底色：比 DARK.bgSurface 亮一档，遮罩上才不会糊成一片。 */
-const BUBBLE_BG = DARK.bgRaised;
+function bubbleBgColor(): string {
+  return DARK.bgRaised;
+}
 
 /** 传给 ComponentContent 的参数容器（ArkTS 的 builder 只吃一个对象）。 */
 export class TourOverlayParams {
@@ -313,7 +320,7 @@ export struct TourOverlay {
       .height(r.height)
       .position({ x: r.x, y: r.y })
       .borderRadius(RADIUS.card + 4)
-      .border({ width: 1.5, color: HOLE_LINE })
+      .border({ width: 1.5, color: holeLineColor() })
       .hitTestBehavior(HitTestMode.None)
   }
 
@@ -341,7 +348,7 @@ export struct TourOverlay {
           Text(this.label())
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.microSize)
-            .fontColor(DARK.accent)
+            .fontColor(DARK.accentInk)
             .margin({ left: SPACE.s })
         }
         .width('100%')
@@ -367,7 +374,7 @@ export struct TourOverlay {
             .backgroundColor(DARK.accent)
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.captionSize)
-            .fontColor(DARK.bgBase)
+            .fontColor(DARK.onAccent)
             .onClick(() => {
               this.onPrimaryAction();
             })
@@ -380,7 +387,9 @@ export struct TourOverlay {
             .constraintSize({ minWidth: 64 })
             .padding({ left: SPACE.m, right: SPACE.m })
             .borderRadius(RADIUS.pill)
-            .backgroundColor('rgba(255,255,255,0.08)')
+            .backgroundColor(DARK.wash)
+            // ★ `border()` 不带 radius 会把 borderRadius 重置成 0（方角）——v0.59.4 修。
+            .border({ width: 1, color: DARK.lineSubtle, radius: RADIUS.pill })
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.captionSize)
             .fontColor(DARK.textPrimary)
@@ -399,7 +408,9 @@ export struct TourOverlay {
               .padding({ left: SPACE.m, right: SPACE.m })
               .margin({ right: SPACE.s })
               .borderRadius(RADIUS.pill)
-              .backgroundColor('rgba(255,255,255,0.08)')
+              .backgroundColor(DARK.wash)
+              // ★ 同上：border 不带 radius 会重置成方角。
+              .border({ width: 1, color: DARK.lineSubtle, radius: RADIUS.pill })
               .fontFamily(FONT_FAMILY)
               .fontSize(TYPE.captionSize)
               .fontColor(DARK.textPrimary)
@@ -417,7 +428,7 @@ export struct TourOverlay {
             .backgroundColor(DARK.accent)
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.captionSize)
-            .fontColor(DARK.bgBase)
+            .fontColor(DARK.onAccent)
             .onClick(() => {
               this.nextStep();
             })
@@ -427,7 +438,7 @@ export struct TourOverlay {
       }
       .width(this.bubble().width)
       .padding({ left: SPACE.l, right: SPACE.l, top: SPACE.m, bottom: SPACE.m })
-      .backgroundColor(BUBBLE_BG)
+      .backgroundColor(bubbleBgColor())
       .borderRadius(RADIUS.card + 6)
       .border({ width: 1, color: DARK.lineStrong })
       .position({ x: this.bubble().x, y: this.bubble().y })

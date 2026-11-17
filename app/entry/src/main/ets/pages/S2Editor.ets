@@ -19,13 +19,13 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { display, promptAction, router, window } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { EditorVM, editorVM, BootSession } from '../viewmodels/EditorVM';
-import { explainError, friendlyError } from '../model/errorText';
+import { explainError, friendlyError, explainUnsupported } from '../model/errorText';
 import {
   alignRect, barLeftWidth, cropLayerBox, dragVp, placePicture, PlacedRect, splitBarLayout, SplitBarLayout,
   splitFromDrag
 } from '../model/splitMath';
 import { CAPSULE, CAT, EDITOR, EDITOR_MISC, EDITOR_SCROLL_BREATH, PILL, ROUND_BTN } from '../theme/layout';
-import { GLASS_FILL, glassBlur, glassBorderColor, glassEffect, glassSheen } from '../theme/glass';
+import { glassFill, glassBlur, glassBorderColor, glassSheen, glassEffect, acrylicBorderColor, acrylicGlyph, acrylicGlyphDim, acrylicSelectedEffect, acrylicSelectedGlyph } from '../theme/glass';
 import { PrintSlider } from '../components/PrintSlider';
 import { CurveEditor } from '../components/CurveEditor';
 // v0.41.0 / Sprint B2-3：HSL 八带（8 色块 + 三支 compact 滑杆）。
@@ -54,7 +54,7 @@ import {
   CHIP_GRAIN, CHIP_GRAIN_AMOUNT, CHIP_GRAIN_SUBLAYERS, CHIP_HALATION, CHIP_HALATION_AMOUNT,
   CHIP_HALATION_BOOST, CHIP_HALATION_SCATTER, CHIP_ILLUMINANT, CHIP_IMPRINT, CHIP_LATITUDE,
   CHIP_LATITUDE_HIGH, CHIP_LATITUDE_ROLLOFF, CHIP_LATITUDE_SHADOW, CHIP_LENS_BLUR, CHIP_METERING,
-  CHIP_OVERSCAN_F, CHIP_ROTATE, CHIP_SCAN_BLACK, CHIP_SCAN_WHITE, chipKeyOf, chipLabelOf,
+  CHIP_OVERSCAN_F, CHIP_PERSPECTIVE, CHIP_ROTATE, CHIP_SCAN_BLACK, CHIP_SCAN_WHITE, chipKeyOf, chipLabelOf,
   CHIP_C_NEUTRAL, CHIP_CM_CORE, CHIP_CM_HIGHLIGHTS, CHIP_CM_SCALE, CHIP_CM_SHADOWS,
   CHIP_GLARE, CHIP_M_FILTER, CHIP_M_NEUTRAL, CHIP_PREFLASH, CHIP_SCAN_BLUR,
   CHIP_Y_FILTER, CHIP_Y_NEUTRAL,
@@ -88,14 +88,22 @@ import {
   CropRect,
   GeometryParams,
   ImageRect,
+  KeystoneCorners,
+  KeystonePoint,
   centeredRatioCrop,
   composeCrop,
+  displayCornerOrder,
+  dragKeystoneInCrop,
+  identityKeystone,
   isDegenerateCrop,
+  isKeystoneIdentity,
+  keystoneInCrop,
   recropFor,
   recropForTurns
 } from '../model/geometryParams';
 // v0.42.0 / UX 重构（B）：裁切框 = 图片上可拖动的边框手柄。
-import { CropOverlay } from '../components/CropOverlay';
+// v0.56.0 / A2：同一组件加 `CROP_MODE_KEYSTONE`，透视四角复用这套跟手修复。
+import { CROP_MODE_CROP, CROP_MODE_KEYSTONE, CropOverlay } from '../components/CropOverlay';
 import {
   GRADE_SPECS,
   GradeKey,
@@ -112,15 +120,25 @@ import {
   HSL_ATTRS,
   HSL_ATTR_LABELS,
   HSL_BAND_LABELS,
+  BALANCE_ATTR_LABELS,
+  BALANCE_ATTR_SPECS,
+  BALANCE_ATTR_SHORT,
+  BALANCE_ATTRS,
+  BALANCE_ZONE_LABELS,
+  BALANCE_ZONES,
+  balanceKeyOf,
   curveOf,
+  formatGrade,
   gradeSpecOf,
+  isNeutralBalanceZone,
   isNeutralCurve,
-  isNeutralGrade,
+  isNeutralGradeBase,
   isNeutralHsl,
   isNeutralHslBand,
   isNeutralLggGroup,
   lggGroupOfKnob,
-  lggGroupOfLabel
+  lggGroupOfLabel,
+  neutralOf
 } from '../model/gradeParams';
 import { frameLabelFor, FrameKey, frameSpecOf, frameNeutralUiOf } from '../model/frameParams';
 import { ALL_FILMS, ALL_PAPERS, FilmStock, findFilm, findPaper, openFilms, PaperStock } from '../model/materials';
@@ -130,6 +148,7 @@ import {
   DiTagMode,
   ExportTier,
   GalleryTarget,
+  abandonGalleryAsset,
   cleanupPendingAssets,
   galleryAssetTitle,
   loadDiTagging,
@@ -204,13 +223,19 @@ const LAUNCHERS: LauncherDef[] = [
 ];
 /** 材料页内的子切换（必须在卡片行 / 胶片图片正上方）。 */
 const MATERIAL_SUB_LABELS: string[] = ['胶片', '边框', '相纸'];
+/**
+ * v0.56.6 / FR-196：胶片品牌二级筛选的「全部」项。
+ * ★ 必须是第一项；其余品牌不硬编码，从 `orderedFilms()` 的实际数据里去重生成
+ *   （市场里新增/隐藏胶片时，药丸自动跟着变）。
+ */
+const FILM_BRAND_ALL = '全部';
 /** 子切换行高（vp）：chip 22 + 上下各 3；卡片行相应从 deckTotal 里扣掉它。
  *  v0.45.4 / FR-132：子切换行挪到参数区**最底行**（贴胶囊），与其它三页的参数 chip 行
  *  同一 y 基准（PILL_H 28 == MATERIAL_SUB_H 28）。 */
 const MATERIAL_SUB_H = EDITOR.materialSubH;
 /** v0.46.0 / FR-135：背印二级药丸（下标 = imprintSub）。 */
 const IMPRINT_SUB_LABELS: string[] = ['开关', '格式', '位置', '字号', '亮度', '边距'];
-/** v0.45.4 / FR-132：材料页顶部信息行（状态小字）固定 18vp；卡片行 = 168 − 18 − 28 − 8。 */
+/** v0.45.4 / FR-132：材料页顶部信息行（状态小字）固定 18vp；卡片行 = 232 − 18 − 8 − 28 − 8 − 28 − 8 − 22 = 112。 */
 const MATERIAL_STATUS_H = EDITOR.materialStatusH;
 /**
  * v0.45.4 / FR-132：卡片行末尾留白：滚到最右时最后一张卡片右边沿距屏右 ≈16vp。
@@ -219,7 +244,7 @@ const MATERIAL_STATUS_H = EDITOR.materialStatusH;
  */
 const MATERIAL_END_GAP = 16;
 /** 调色页第一级分组 chip（v0.42.0 / D：两级 chip + 同屏 1 条滑杆）。 */
-const GRADE_GROUP_LABELS: string[] = ['基础', 'LGG', '曲线', 'HSL'];
+const GRADE_GROUP_LABELS: string[] = ['基础', 'LGG', '曲线', 'HSL', '平衡'];
 /** v0.46.3：HSL 属性段控的单字标签（色 / 饱 / 明），顺序与 HSL_ATTR_LABELS 一致。 */
 const HSL_ATTR_SHORT: string[] = ['色', '饱', '明'];
 /**
@@ -256,14 +281,21 @@ const IMAGE_LABEL_H = 12;
 /** 背印档：内容 64（格式卡 60）+ 行距 2×3，20+2+64+2+50+2+56 = 196。 */
 const DECK_IMPRINT_SLOT_H = EDITOR.imprintSlotH;
 const DECK_IMPRINT_GAP = EDITOR.imprintGap;
-const PILL_LINE_ON = 'rgba(255,255,255,0)';
-const PILL_LINE_OFF = 'rgba(255,255,255,0.18)';
-const PILL_TEXT_ON = '#0B0B0C';
-const PILL_TEXT_OFF = '#9BA3A8';
-const PILL_FILL_ON = '#FFFFFF';
-const PILL_FILL_OFF = 'rgba(255,255,255,0.06)';
+/**
+ * 药丸六态改为**函数**而不是模块级 const：`const` 在模块加载时就把色值冻结成字面量，
+ * 切皮肤后不会跟着 `DARK` 变；函数在每次 build 时读活对象，选中态才能随皮肤反转
+ * （design/18 选中态反转律：选中 = 最大对比）。
+ */
+function pillLineOn(): string { return 'rgba(0,0,0,0)'; }
+function pillLineOff(): string { return DARK.lineStrong; }
+function pillTextOn(): string { return DARK.pillText; }
+function pillTextOff(): string { return DARK.textSecondary; }
+function pillFillOn(): string { return DARK.pillFill; }
+function pillFillOff(): string { return DARK.wash; }
 /** 一级「曲线」组的下标（曲线的 UI 仍是 CurveEditor 浮层，不进单杆模式）。 */
 const GRADE_GROUP_CURVE = 2;
+/** 一级「平衡」组（v0.59.17 / G6）：必须追加在末尾，插到 HSL 前会让既有的 `=== 3` 分支错位。 */
+const GRADE_GROUP_BALANCE = 4;
 /** 前期 → 构图的子页。 */
 const COMPOSE_SUB_LABELS: string[] = ['裁切', '旋转 · 翻转'];
 const COMPOSE_SUB_CROP = 0;
@@ -278,7 +310,7 @@ const TAB_ICON_BOX = 24;
 const TAB_ICON_SIZE = 22;
 const TAB_LABEL_SIZE = 11;
 const TAB_LABEL_LINE = 14;
-/** 调色页签的六个「基础」chip：顺序与 `GRADE_KEYS`（= native 数组下标）一致。 */
+/** 调色页签的十二个「基础」chip：顺序与 `GRADE_KEYS`（= native 数组下标）一致。 */
 const GRADE_LABELS: string[] = GRADE_SPECS.map((spec: GradeParamSpec) => spec.label);
 /**
  * 调色页签的 **LGG** 三个 chip（v0.38.0 / Sprint B2-1）：一组一颗，点开看该组的 R/G/B 三支。
@@ -288,7 +320,7 @@ const GRADE_LABELS: string[] = GRADE_SPECS.map((spec: GradeParamSpec) => spec.la
 const LGG_CHIP_LABELS: string[] = LGG_GROUP_LABELS;
 /** 调色页签 chip 行的完整顺序：6 基础 + 3 LGG（LGG 永远排在最后，基础组的编号不动）。 */
 /**
- * 调色页签的 chip 顺序：六支基础 → LGG 三组 → 曲线（v0.39.0 / B2-2）。
+ * 调色页签的 chip 顺序：十支基础（v0.59.13 起含黑白场与暗角）→ LGG 三组 → 曲线（v0.39.0 / B2-2）。
  * ★ 「曲线」不是一支滑杆，而是打开曲线编辑浮层的入口，所以它**不进** GRADE_SPECS。
  */
 const CURVE_CHIP_LABEL = '曲线';
@@ -320,7 +352,6 @@ const GEO_GLYPH_SIZE = 15;
 const GEO_CAPTION_SIZE = 8;
 /** v0.44.0：参数名圆钮 / 照片下方状态小字。 */
 const SLOT_STATUS_H = 18;
-const KNOB_ACTIVE_LINE = '#E8A317';
 /**
  * v0.44.3 参数行一致性：参数 chip 行（印相 / 前期 / 调色）左右各 16vp 的底色渐隐。
  * `linearGradient` 的 colors 不吃 8 位 hex，只能拼 `rgba()`（与 components/EdgeFade 同一算法）。
@@ -332,12 +363,16 @@ function fadeRgba(hex: string, alpha: number): string {
   const b = Number.parseInt(hex.substring(5, 7), 16);
   return `rgba(${r},${g},${b},${alpha})`;
 }
-const CHIP_FADE_SOLID = fadeRgba(DARK.bgBase, 1);
-const CHIP_FADE_CLEAR = fadeRgba(DARK.bgBase, 0);
+/** ★ skin：每次现读 DARK.bgBase，模块级常量切皮肤后会留旧色。 */
+function chipFadeSolid(): string {
+  return fadeRgba(DARK.bgBase, 1);
+}
+
+function chipFadeClear(): string {
+  return fadeRgba(DARK.bgBase, 0);
+}
 
 // 胶囊右侧三个纯图标动作（无文字，见 capsuleBar 注释）。
-
-const SCRIM = 'rgba(0,0,0,0.32)';
 
 /** 胶囊条高：唯一来源 `theme/layout.ets#CAPSULE.height`（50，设计文档 §1.1 冻结）。 */
 const BAR_HEIGHT = CAPSULE.height;
@@ -408,16 +443,18 @@ const DECK_PARAMS_H = PARAM_SLOT_2H + 4;   // 84：最高的一档也放得下�
 // 「宽容度」开关 40 + 一键测量 40 = 80vp：28+8+4+20+4+80+4+28 = 176；
 // 调色「曲线」的参数区按 DECK_PARAMS_H = 84 占位，需要 180，所以下限取 184。
 // 上限 200：再高就只是把照片往下挤，没有意义。
-// v0.45.0 / FR-128：四个页签**共用一个参数区总高**。176 以下的账：
+// v0.45.0 / FR-128：四个参数页签共用参数区总高。176 以下的账：
 //   类别/族行 28 + 4 + 标题行 20 + 4 + 内容 80（宽容度两行上限）+ 4 + 参数 chip 28 = 168。
-// 取 168：既能装下最高的一档（80）不裁切，又比原来的 184 更贴近用户要求的 132–136 量级；
-// 材料页 = 子切换 28 + 4 + 标题 20 + 4 + 卡片 112，卡片高仍 ≥ 70。
+// 取 168：既能装下最高的一档（80）不裁切，又比原来的 184 更贴近用户要求的 132–136 量级。
+// v0.57.3 / FR-202：材料页单独 232（多一行品牌筛选），见 MATERIAL_DECK_TOTAL。
 const DECK_TOTAL = EDITOR.deckH;
+/** v0.57.3 / FR-202：材料页签比其它页签多一行品牌筛选（28 + 8），deck 232。 */
+const MATERIAL_DECK_TOTAL = EDITOR.materialDeckH;
 /** v0.46.0 / FR-138：曲线 B 案的内联面板高 300（网格 260 + 底部 40），向上展开、无遮罩无圆角。
  *  展开时参数区总高 = 196 + 300 = 496，照片可见约 162/462 ≈ 35%。 */
 const CURVE_PANEL_H = EDITOR.deckCurveExtra;
 const CURVE_PLOT_H = 260;
-/** 材料卡高 112：196 = 18(状态) + 8 + 28(文字切换) + 8 + 112 + 22(底)。 */
+/** 材料卡高 112：232 = 18(状态) + 8 + 28(文字切换) + 8 + 28(品牌行) + 8 + 112 + 22(底)。 */
 const MATERIAL_CARD_H = EDITOR.materialCardH;
 const FILM_CHIP_H = 96;
 const BTN_ROUND = ROUND_BTN.size;
@@ -565,7 +602,7 @@ struct CanvasStage {
       LoadingProgress()
         .width(27)
         .height(27)
-        .color(DARK.accent)
+        .color(DARK.accentInk)
       Text(this.vm.progressPct > 0 ? `显影中 ${Math.round(this.vm.progressPct)}%` : '显影中')
         .fontFamily(FONT_FAMILY)
         .fontFeature(FONT_TABULAR)
@@ -588,7 +625,8 @@ struct CanvasStage {
       }
     }
     .padding({ left: SPACE.l, right: SPACE.l, top: SPACE.m, bottom: SPACE.m })
-    .backgroundColor('#5C000000')
+    .backgroundColor(DARK.bgRaised)
+    .border({ width: 1, color: DARK.lineStrong })
     .borderRadius(RADIUS.control)
     .alignItems(HorizontalAlign.Center)
     .accessibilityText('显影中')
@@ -724,7 +762,9 @@ struct CanvasStage {
         Text('原图')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
+          // token-exempt: 压在照片上
           .fontColor('rgba(255,255,255,0.92)')
+          // token-exempt: 压在照片上
           .backgroundColor('rgba(11,11,12,0.55)')
           .borderRadius(3)
           .padding({ left: 5, right: 5, top: 1, bottom: 1 })
@@ -732,7 +772,9 @@ struct CanvasStage {
         Text('成品')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
+          // token-exempt: 压在照片上
           .fontColor('rgba(255,255,255,0.92)')
+          // token-exempt: 压在照片上
           .backgroundColor('rgba(11,11,12,0.55)')
           .borderRadius(3)
           .padding({ left: 5, right: 5, top: 1, bottom: 1 })
@@ -744,6 +786,7 @@ struct CanvasStage {
             .height(this.stageH)
             // 参考 https://spektralab.app/zh/：分割线是细的、低对比的白线，
             // 不是一条粗白杠（用户 2026-11-04 要求参照官方观感）。
+            // token-exempt: 压在照片上
             .backgroundColor('rgba(255,255,255,0.72)')
           // 抓握点：白色圆钮 + 一对外向 chevron（`<>`），停在竖直中线。
           // 用户 2026-11-04 21:25 给了参考图标：白色实心圆、深色 `<>`、线穿过圆心。
@@ -759,6 +802,7 @@ struct CanvasStage {
                 Column()
                   .width(SPLIT_CHEV)
                   .height(SPLIT_CHEV)
+                  // token-exempt: 压在照片上
                   .border({ width: { left: SPLIT_CHEV_STROKE, top: SPLIT_CHEV_STROKE }, color: '#1C1C1E' })
                   .rotate({ angle: -45 })
               }
@@ -769,6 +813,7 @@ struct CanvasStage {
                 Column()
                   .width(SPLIT_CHEV)
                   .height(SPLIT_CHEV)
+                  // token-exempt: 压在照片上
                   .border({ width: { right: SPLIT_CHEV_STROKE, top: SPLIT_CHEV_STROKE }, color: '#1C1C1E' })
                   .rotate({ angle: 45 })
               }
@@ -780,6 +825,7 @@ struct CanvasStage {
           .width(SPLIT_KNOB)
           .height(SPLIT_KNOB)
           .borderRadius(SPLIT_KNOB / 2)
+          // token-exempt: 压在照片上
           .backgroundColor('#F2F2F2')
           // 圆钮中心 x = 分割线中心 x：线左边缘在 splitX − SPLIT_LINE_W/2，
           // 圆钮左边缘相对线容器再左移 SPLIT_KNOB/2 − SPLIT_LINE_W/2。
@@ -927,6 +973,11 @@ struct S2Editor {
   // 新手教程：只在本页内渲染（400ms 等转场落定）。
   /** v0.42.0 / A：材料页内的子切换 0 胶片 / 1 边框 / 2 相纸（卡片行正上方的三个 chip）。 */
   @Local materialSub: number = 0;
+  /**
+   * v0.56.6 / FR-196：胶片品牌二级筛选（'全部' 或 orderedFilms() 里某个 brand）。
+   * ★ 只是**视图过滤**，不写 VM、不持久化：换页签 / 重进编辑器一律复位为「全部」。
+   */
+  @Local filmBrandFilter: string = FILM_BRAND_ALL;
   /** v0.42.0 / D：调色页第一级分组 0 基础 / 1 LGG / 2 曲线 / 3 HSL。 */
   @Local gradeGroup: number = 0;
   /** v0.42.0 / D：当前正在编辑的参数下标（第二级 chip），同屏只渲染它那一条滑杆。 */
@@ -935,6 +986,11 @@ struct S2Editor {
   @Local composeSub: number = COMPOSE_SUB_CROP;
   /** v0.42.0 / B：待应用裁切框（显示帧归一化），拖动中只改它，应用前绝不渲染。 */
   @Local pendingCrop: CropRect = { x: 0, y: 0, w: 1, h: 1 };
+  /**
+   * v0.56.0 / A2：待应用的透视角（**源帧**归一化，与引擎 `geometry_keystone_*` 同空间）。
+   * 拖动只改它，点「应用透视」才写进几何并重建；identity 时是单位方框。
+   */
+  @Local pendingKeystone: KeystoneCorners = identityKeystone();
   /** v0.42.0 / B：比例卡下标（0 原始 / 1 1:1 / 2 3:2 / 3 2:3 / 4 4:3）；-2 = 手拖自由。 */
   @Local cropRatioIndex: number = 0;
   /** v0.42.0 / B：锁定的像素宽高比（0 = 自由）；只在拖动中生效。 */
@@ -954,6 +1010,8 @@ struct S2Editor {
   @Local curveInline: boolean = false;
   /** v0.46.0：HSL 属性段控下标（0 色相 / 1 饱和 / 2 明度）；与 gradeKnob = 带×3+属性 同步。 */
   @Local hslAttr: number = 0;
+  /** v0.59.17 / G6：平衡组的属性段控下标（0 色相 / 1 饱和 / 2 明暗）。 */
+  @Local balanceAttr: number = 0;
   /** v0.46.0：背印内联二级参数（0 开关 / 1 格式 / 2 位置 / 3 字号 / 4 亮度）。 */
   @Local imprintSub: number = 1;
   /**
@@ -1006,6 +1064,10 @@ struct S2Editor {
   @Local private diTagging: DiTagMode = 'linear';
   /** 导出进行中：盖一层不可穿透的进度层，期间不许做任何操作（用户 2026-11-03 21:18）。 */
   @Local exporting: boolean = false;
+  /** v0.57.1：导出轮次。旧轮的 finally 只能收自己那轮的遮罩，不能拆掉新导出的。 */
+  private exportRunId: number = 0;
+  /** v0.56.6：用户在遮罩上按了「取消」——回来后不要再弹「已取消保存」（那是系统 picker 取消的文案）。 */
+  @Local exportCanceledByUser: boolean = false;
   @Local exportElapsed: number = 0;
   private exportTimer: number = -1;
   /** 全屏查看态（R-02.2）：只盖一层黑底 Contain，不动 VM、不重渲染。 */
@@ -1322,7 +1384,8 @@ struct S2Editor {
       // R11：正在重建时按返回 = 放弃这次显影（有上一张成片就恢复它并回到 full/idle），
       // 不再把人卡在「显影中」。导出中不这么干（在途 taskpool 持有 token，见下）。
       if (this.exporting) {
-        promptAction.showToast({ message: '正在导出，请稍候' });
+        // v0.56.6：导出遮罩上有了「取消」按钮，返回键仍拦截，但把新入口提示给用户。
+        promptAction.showToast({ message: '正在导出，可点击「取消」按钮' });
         return true;
       }
       const hadFrame = this.vm.frameReady;
@@ -1337,7 +1400,8 @@ struct S2Editor {
       return true;
     }
     if (this.exporting) {
-      promptAction.showToast({ message: '正在导出，请稍候' });
+      // v0.56.6：返回键仍拦截，提示走遮罩上的「取消」按钮。
+      promptAction.showToast({ message: '正在导出，可点击「取消」按钮' });
       return true;
     }
     if (this.fullscreen) {
@@ -1775,8 +1839,8 @@ struct S2Editor {
         title: '继续上次编辑？',
         message: '上次编辑这张照片时没有正常退出，还有未保存的调整。',
         buttons: [
-          { text: '继续编辑', color: '#E8A33D' },
-          { text: '放弃', color: '#9A9A9F' }
+          { text: '继续编辑', color: DARK.accentInk },
+          { text: '放弃', color: DARK.textSecondary }
         ]
       });
       restore = choice.index === 0;
@@ -1817,6 +1881,8 @@ struct S2Editor {
   }
 
   private launch(index: number): void {
+    // v0.56.6 / FR-196：品牌筛选是临时视图，换页签即复位「全部」（不持久化）。
+    this.filmBrandFilter = FILM_BRAND_ALL;
     // 胶片行预览只在材料页的「胶片」子页里跑：切走就取消，别和主图重印抢引擎。
     if (this.activeTab === 0 && index !== 0) {
       this.disarmFilmPreview();
@@ -1838,6 +1904,7 @@ struct S2Editor {
       this.deckChip = chipKeyOf(shootFirstChipOf(this.shootCat));
       this.composeSub = COMPOSE_SUB_CROP;
       this.resetPendingCrop();
+      this.resetPendingKeystone();
     } else {
       // 调色：两级 chip（分组 + 参数），默认停在「基础 · 温度」。
       this.deckChip = '';
@@ -1905,6 +1972,7 @@ struct S2Editor {
     const bins = this.vm.histoBins;
     const max = Math.max(1, this.vm.histoMax);
     const chans: Uint16Array[] = [this.vm.getHistoR(), this.vm.getHistoG(), this.vm.getHistoB()];
+    // token-exempt: 直方图 RGB 三色是数据可视化色，不随皮肤
     const colors: string[] = ['rgba(210,99,84,0.62)', 'rgba(140,186,138,0.62)', 'rgba(122,150,196,0.62)'];
     ctx.globalCompositeOperation = 'lighter';
     for (let c = 0; c < chans.length; c++) {
@@ -2029,7 +2097,7 @@ struct S2Editor {
    *   这条行下面紧跟着照片区的参数区/卡片行/胶囊分屏逻辑，换成 HDS 会重新分配整页高度，
    *   而 R10 期间同类正在改本页的中断处理，不允许动这块布局。
    *   视觉对齐只做了一件事：底色改成 `DARK.glassFallback`（玻璃条色板，当前 #0B0B0C，与 bgBase 同值），
-   *   圆钮仍用 DARK.bgSurface + DARK.lineStrong —— 这套与其它页「卡片 = bgSurface」是同一份令牌。
+   *   圆钮 = bgRaised 面 + 1vp lineSubtle（design/18 §1.3 的圆钮描边）。
    *   与真玻璃仍然存在的差异（如实记录）：没有 IMMERSIVE_GRADIENT_BLUR 磨砂、没有滚动穿透、
    *   高 60（玻璃条 56 + 8 呼吸）、没有副标题。本页内容不滚到顶栏下面，所以硬边软边也不适用。
    */
@@ -2044,8 +2112,8 @@ struct S2Editor {
       .width(TOP_BTN)
       .height(TOP_BTN)
       .borderRadius(TOP_BTN / 2)
-      .backgroundColor(DARK.bgSurface)
-      .border({ width: 1.5, color: DARK.lineStrong })
+      .backgroundColor(DARK.bgRaised)
+      .border({ width: 1, color: DARK.lineSubtle })
       .accessibilityText('返回首页')
       .responseRegion({ x: -3, y: -3, width: 44, height: 44 })
       .onClick(() => {
@@ -2098,23 +2166,32 @@ struct S2Editor {
     .height(22)
   }
 
-  /** 直方图 + 图片信息合一入口：三根小柱子的图标，点开是一张 sheet。 */
+  /**
+   * 直方图 + 图片信息合一入口：三根小柱子的图标，点开是一张 sheet。
+   *
+   * 照片上的浮钮 = **固定深色磨砂板**（design/18 §1.3 / §1.4，v0.59.8）：
+   * 单层 `backgroundEffect(glassEffect('acrylic'))` —— 模糊 20 / 饱和 1.4 / 亮度 1.04 +
+   * `DARK.stage` @ alpha 0.70（**四皮肤同一块板**，不再按皮肤染色）。
+   * **不许再叠 `backgroundColor`**（双层染色 = 0.58.1 的灰泥圆）。
+   * 外轮廓 1vp `acrylicBorderColor()`（= `overlayText@0.30`）只收边。
+   * 图标 `acrylicGlyph()`（= `DARK.overlayText`）：四皮肤压板最差 5.68:1。
+   */
   @Builder
   statsButton() {
     // ★ 内层 30 圆保持视觉尺寸，外层 44×44 透明命中区——手指点得准，看不出变大。
     Column() {
       Row({ space: 1.5 }) {
-        Column().width(2.5).height(7).borderRadius(1).backgroundColor('#FFFFFF')
-        Column().width(2.5).height(12).borderRadius(1).backgroundColor('#FFFFFF')
-        Column().width(2.5).height(9).borderRadius(1).backgroundColor('#FFFFFF')
+        Column().width(2.5).height(7).borderRadius(1).backgroundColor(acrylicGlyph())
+        Column().width(2.5).height(12).borderRadius(1).backgroundColor(acrylicGlyph())
+        Column().width(2.5).height(9).borderRadius(1).backgroundColor(acrylicGlyph())
       }
       .width(BTN_ROUND)
       .height(BTN_ROUND)
       .justifyContent(FlexAlign.Center)
-      .backgroundColor('rgba(18,18,20,0.34)')
-      .backgroundBlurStyle(BlurStyle.Thin)
       .borderRadius(BTN_ROUND / 2)
-      .border({ width: 1, color: 'rgba(255,255,255,0.32)' })
+      // 单层亚克力：backgroundEffect 自带染色，不再写 backgroundColor。
+      .backgroundEffect(glassEffect('acrylic'))
+      .border({ width: 1, color: acrylicBorderColor(), radius: BTN_ROUND / 2 })
     }
     .width(BTN_HIT)
     .height(BTN_HIT)
@@ -2135,23 +2212,43 @@ struct S2Editor {
     })
   }
 
+  /**
+   * 分屏滑块总开关：关掉后只显示成片，缩略图带仍保留（可点它单独看原图）。
+   *
+   * 照片上的浮钮 = **固定深色磨砂板**（同上）。
+   * ★ **选中态由盘面承担，不只染字形**（v0.59.8，design/18 §1.4 第 4 条）：
+   *   未选中 = 深板 `glassEffect('acrylic')` + 次字形 `acrylicGlyphDim()`（vs 板最差 3.48）
+   *   选中   = **实心琥珀盘** `acrylicSelectedEffect()` + `acrylicSelectedGlyph()`
+   *            （字形 vs 盘 **9.12:1**，与底下照片完全无关）
+   * 为什么不只是把字形染成琥珀：琥珀 vs 深板最差只有 3.35，**低于**未选中次字形的 3.48
+   * —— 选中反而更弱，正是用户反复驳回的「选中不明显」（见 design/18 选中态反转律）。
+   * 选中环用实色 `DARK.accent`（不是 `acrylicBorderColor()`），与盘面同色收成一体。
+   */
   @Builder
   splitToggle() {
-    // 分屏滑块总开关：关掉后只显示成片，缩略图带仍保留（可点它单独看原图）。
     Column() {
       Row({ space: 0 }) {
         Column().width(7).height(12).borderRadius({ topLeft: 2, bottomLeft: 2 })
-          .backgroundColor(this.splitMode ? '#FFFFFF' : 'rgba(255,255,255,0.28)')
+          .backgroundColor(this.splitMode ? acrylicSelectedGlyph() : acrylicGlyphDim())
         Column().width(1.2).height(14)
-          .backgroundColor(this.splitMode ? DARK.accent : 'rgba(255,255,255,0.55)')
+          .backgroundColor(this.splitMode ? acrylicSelectedGlyph() : acrylicGlyphDim())
         Column().width(7).height(12).borderRadius({ topRight: 2, bottomRight: 2 })
-          .border({ width: 1, color: this.splitMode ? DARK.accent : 'rgba(255,255,255,0.28)' })
+          .border({ width: 1,
+            color: this.splitMode ? acrylicSelectedGlyph() : acrylicGlyphDim(),
+            radius: { topRight: 2, bottomRight: 2 } })
       }
       .width(BTN_ROUND).height(BTN_ROUND).justifyContent(FlexAlign.Center)
-      .backgroundColor('rgba(18,18,20,0.34)')
-      .backgroundBlurStyle(BlurStyle.Thin)
       .borderRadius(BTN_ROUND / 2)
-      .border({ width: 1, color: this.splitMode ? 'rgba(232,163,61,0.55)' : 'rgba(255,255,255,0.32)' })
+      // 单层亚克力：backgroundEffect 自带染色，不再写 backgroundColor。
+      // 选中时换成不透明的实心琥珀盘（仍走 backgroundEffect，避免双层染色）。
+      .backgroundEffect(this.splitMode ? acrylicSelectedEffect() : glassEffect('acrylic'))
+      // 选中环用 `acrylicSelectedGlyph()`（= `DARK.onAccent`，深色）而不是 `DARK.accent`：
+      // ① 与盘面同色会画成一条看不见的边；② 深色细线让实心琥珀盘在**亮照片**上也有边
+      //    （琥珀盘 vs 亮黄照片只有 1.43:1）。③ rule 16b 禁止 `.border` 用 `DARK.accent`
+      //    （浅色皮肤描边对比度不足），这里正好不需要它。
+      .border({ width: 1,
+        color: this.splitMode ? acrylicSelectedGlyph() : acrylicBorderColor(),
+        radius: BTN_ROUND / 2 })
     }
     .width(BTN_HIT).height(BTN_HIT).justifyContent(FlexAlign.Center)
     .responseRegion({ x: 0, y: 0, width: 44, height: 44 })
@@ -2176,8 +2273,8 @@ struct S2Editor {
     .width(40)
     .height(40)
     .borderRadius(20)
-    .backgroundColor(DARK.bgSurface)
-    .border({ width: 1.5, color: DARK.lineStrong })
+    .backgroundColor(DARK.bgRaised)
+    .border({ width: 1, color: DARK.lineSubtle })
     .accessibilityText('配方')
     .responseRegion({ x: -2, y: -2, width: 44, height: 44 })
     .onClick(() => {
@@ -2187,7 +2284,7 @@ struct S2Editor {
   }
 
   /**
-   * 圆形图标钮（F1/F5）：可用 = bgSurface + 1.5 lineStrong + 主字色；
+   * 圆形图标钮（F1/F5）：可用 = bgRaised + 1vp lineSubtle + 主字色；
    * 不可用 = 透明底 + lineSubtle 描边 + 三级灰（F5 的撤销/重做就是这一态，位置仍占着）。
    */
   @Builder
@@ -2204,8 +2301,8 @@ struct S2Editor {
     .width(TOP_BTN)
     .height(TOP_BTN)
     .borderRadius(TOP_BTN / 2)
-    .backgroundColor(this.roundEnabled(kind) ? DARK.bgSurface : Color.Transparent)
-    .border({ width: 1.5, color: this.roundEnabled(kind) ? DARK.lineStrong : DARK.lineSubtle })
+    .backgroundColor(this.roundEnabled(kind) ? DARK.bgRaised : Color.Transparent)
+    .border({ width: 1, color: DARK.lineSubtle })
     .enabled(this.roundEnabled(kind))
     .accessibilityText(kind === 'undo' ? '撤销'
       : (kind === 'redo' ? '重做' : (kind === 'reset' ? '重置全部参数' : '导出')))
@@ -2214,9 +2311,14 @@ struct S2Editor {
       if (!this.tapAllowed(`btn:${kind}`)) return;
       if (kind === 'undo') {
         // v0.54.0 审计 B6：与「重置」一致，失败要告诉用户（原来是未处理的 Promise）。
-        this.vm.undo().catch(() => { promptAction.showToast({ message: '撤销失败，请重试' }); });
+        // A2：撤销/重做可能把 quad 一起改掉（快照里带着 keystone），提案必须跟着回读。
+        this.vm.undo().then(() => {
+          this.resetPendingKeystone();
+        }).catch(() => { promptAction.showToast({ message: '撤销失败，请重试' }); });
       } else if (kind === 'redo') {
-        this.vm.redo().catch(() => { promptAction.showToast({ message: '重做失败，请重试' }); });
+        this.vm.redo().then(() => {
+          this.resetPendingKeystone();
+        }).catch(() => { promptAction.showToast({ message: '重做失败，请重试' }); });
       } else if (kind === 'reset') {
         this.onResetToDefault();
       } else {
@@ -2251,6 +2353,8 @@ struct S2Editor {
     this.vm.resetToDefault().then((done: boolean) => {
       // 画面真的回去了才说「已重置」：重建失败时 VM 已经落了 failed 态，不能再报成功。
       if (!done) return;
+      // A2：重置回 NEUTRAL_GEOMETRY（无 quad），透视提案也要回单位方框。
+      this.resetPendingKeystone();
       if (this.vm.renderState === 'failed') {
         promptAction.showToast({ message: '重置失败，请重试', duration: 1500 });
         return;
@@ -2336,8 +2440,9 @@ struct S2Editor {
     Text(label)
       .fontFamily(FONT_FAMILY)
       .fontSize(TYPE.microSize)
-      .fontColor(DARK.textPrimary)
+      .fontColor(DARK.overlayText)
       .padding({ left: 3, right: 3, top: 1, bottom: 1 })
+      // token-exempt: 压在照片上
       .backgroundColor('rgba(11,11,12,0.62)')
       .borderRadius(3)
       .margin({ left: ml, right: mr, bottom: 3 })
@@ -2522,11 +2627,19 @@ struct S2Editor {
               rect: this.cropRectValue(),
               crop: this.pendingCrop,
               aspect: this.cropAspect,
+              mode: this.deckChip === CHIP_PERSPECTIVE ? CROP_MODE_KEYSTONE : CROP_MODE_CROP,
+              quad: this.perspView(),
               onDraft: (next: CropRect) => {
                 this.pendingCrop = next;
               },
               onCropEnd: () => {
                 this.onCropDragEnd();
+              },
+              onKeystoneDraft: (slot: number, u: number, v: number) => {
+                this.onPerspDraft(slot, u, v);
+              },
+              onKeystoneEnd: () => {
+                this.onPerspDragEnd();
               }
             })
               .zIndex(9)
@@ -2634,9 +2747,10 @@ struct S2Editor {
   }
 
   /** v0.46.0 / FR-131：裁切改为内联，选中「裁切」类别即挂载四角手柄。
+   *  v0.56.0 / A2：透视类别复用同一覆盖层（`CROP_MODE_KEYSTONE`），只是画四边形。
    *  不把 `frameReady()` 写进判据：模拟器无 Vulkan 时也要能验证手柄几何与拖动契约。 */
   private showCropOverlay(): boolean {
-    return this.activeTab === 2 && this.deckChip === CHIP_CROP;
+    return this.activeTab === 2 && (this.deckChip === CHIP_CROP || this.deckChip === CHIP_PERSPECTIVE);
   }
 
   /** v0.49.0 审查 M2：双帧开启时只允许 37:24，裁切手柄与比例卡都锁死。 */
@@ -2670,6 +2784,106 @@ struct S2Editor {
     this.cropAspect = 0;
   }
 
+  // -------------------------------------------------------------------------
+  // v0.56.0 / A2 透视（梯形校正）：提案只活在 `pendingKeystone`，点「应用透视」才写几何并重建。
+  //
+  // 坐标链（三份空间，各只换算一次）：
+  //   源帧归一化（存盘 / 发引擎，identity = 单位方框）
+  //     ↕ `sourcePointFromDisplay` / `displayPointFromSource`（先镜像后逆 90° 步进）
+  //   显示帧归一化
+  //     ↕ `keystoneInCrop` / `dragKeystoneInCrop`（按**用户裁切框** `geometry.crop` 归一化）
+  //   裁切框内归一化（覆盖层 `quad`，按显示顺序 tl→tr→br→bl）
+  //   覆盖层再按 vp 矩形换成舞台坐标。拖动时覆盖层只回传 (slot,u,v)，合法性（凸性 /
+  //   面积 ≥25% / −0.5..1.5）统一由 `dragKeystoneInCrop` 兜底，UI 不会拖出非法 quad。
+  //
+  // ★ 为什么手柄基准是 `geometry.crop` 而不是 `vm.appliedCrop()`（自动内接框）：
+  //   内接框由 quad 反算，用它做基准会「拖角 → 基准变 → 手柄跳」，无法跟手；
+  //   用户裁切框在整段拖动里不变，`keystoneInCrop` 与 `dragKeystoneInCrop` 严格互逆。
+  //   代价：成片是内接裁切后的画面，手柄在框角时与画面角可能差一个内接量（通常 0–10%），
+  //   见报告「已知限制」。
+  // -------------------------------------------------------------------------
+
+  /** 覆盖层用的四角：裁切框内归一化，且**按显示顺序**重排（镜像会反转绕向，见 `displayCornerOrder`）。 */
+  private perspView(): KeystoneCorners {
+    const g: GeometryParams = this.vm.geometry;
+    const local: KeystoneCorners =
+      keystoneInCrop(this.pendingKeystone, g.quarterTurns, g.flipH, g.flipV, g.crop);
+    const order: number[] = displayCornerOrder(g.quarterTurns, g.flipH, g.flipV);
+    const pts: KeystonePoint[] = [local.tl, local.tr, local.br, local.bl];
+    return { tl: pts[order[0]], tr: pts[order[1]], br: pts[order[2]], bl: pts[order[3]] };
+  }
+
+  /** 覆盖层拖动（显示帧 slot 0..3）→ 源帧角标 → 提案。 */
+  private onPerspDraft(slot: number, u: number, v: number): void {
+    const g: GeometryParams = this.vm.geometry;
+    const order: number[] = displayCornerOrder(g.quarterTurns, g.flipH, g.flipV);
+    const corner = order[((slot % 4) + 4) % 4];
+    this.pendingKeystone = dragKeystoneInCrop(this.pendingKeystone, corner,
+      g.quarterTurns, g.flipH, g.flipV, g.crop, u, v);
+  }
+
+  /** 松手：只落提案，等「应用透视」。 */
+  private onPerspDragEnd(): void {
+    console.info(`persp drag end quad=${JSON.stringify(this.pendingKeystone)}`);
+  }
+
+  /** 进透视页 / 取消：提案回到已生效的 quad（没存过 = identity）。 */
+  private resetPendingKeystone(): void {
+    const k = this.vm.geometry.keystone;
+    this.pendingKeystone = k !== undefined ? k : identityKeystone();
+  }
+
+  /** 应用透视：一次 `commitCompose()`（与裁切应用同一条 SHOOT 提交链）。 */
+  private applyPerspective(): void {
+    if (!this.tapAllowed('persp:apply')) return;
+    const g: GeometryParams = this.vm.geometry;
+    const applied: KeystoneCorners = this.pendingKeystone;
+    this.vm.setGeometryDraft({
+      quarterTurns: g.quarterTurns,
+      rotationDeg: g.rotationDeg,
+      flipH: g.flipH,
+      flipV: g.flipV,
+      crop: g.crop,
+      lockGate: g.lockGate,
+      keystone: applied
+    });
+    this.commitCompose();
+    // ★ 不在这里 `resetPendingKeystone()`：commit 是 180 ms 防抖，此刻 `vm.geometry` 还是旧值，
+    //   读它会把提案打回旧 quad（手柄跳回去）。提案本来就是刚应用的那份，保持不动即可。
+    console.info(`persp apply quad=${JSON.stringify(applied)}`);
+  }
+
+  /** 重置透视：提案 + 已生效 quad 一起回单位方框（裁切框不动），一次提交。 */
+  private resetPerspective(): void {
+    if (!this.tapAllowed('persp:reset')) return;
+    const g: GeometryParams = this.vm.geometry;
+    this.pendingKeystone = identityKeystone();
+    this.vm.setGeometryDraft({
+      quarterTurns: g.quarterTurns,
+      rotationDeg: g.rotationDeg,
+      flipH: g.flipH,
+      flipV: g.flipV,
+      crop: g.crop,
+      lockGate: g.lockGate,
+      keystone: identityKeystone()
+    });
+    this.commitCompose();
+  }
+
+  /** 取消透视：只丢提案，不动已生效几何（与裁切「取消」一致）。 */
+  private cancelPerspective(): void {
+    if (!this.tapAllowed('persp:cancel')) return;
+    this.resetPendingKeystone();
+  }
+
+  /** 面板提示：有 quad 时说明「会自动内接收边」，中性时说明怎么用。 */
+  private perspHint(): string {
+    const k = this.vm.geometry.keystone;
+    const active = !isKeystoneIdentity(k) || !isKeystoneIdentity(this.pendingKeystone);
+    if (active) return '拖动四角校正梯形 · 应用后自动内接裁切去黑边';
+    return '拖动画面四角：竖线拉直即可，中心不动';
+  }
+
   /**
    * G1：「重置」必须**同时**清提案（pendingCrop）与已生效裁切（vm.geometry.crop）。
    * 只清提案的话，应用时 `composeCrop(旧crop, 满幅提案)` 仍等于旧 crop —— 这就是
@@ -2684,7 +2898,8 @@ struct S2Editor {
       flipH: g.flipH,
       flipV: g.flipV,
       crop: { x: 0, y: 0, w: 1, h: 1 },
-      lockGate: g.lockGate
+      lockGate: g.lockGate,
+      keystone: g.keystone
     });
     this.commitCompose();
     this.refreshCropSummary();
@@ -2767,7 +2982,8 @@ struct S2Editor {
       flipH: g.flipH,
       flipV: g.flipV,
       crop: composed,
-      lockGate: g.lockGate
+      lockGate: g.lockGate,
+      keystone: g.keystone
     });
     this.commitCompose();
     this.resetPendingCrop();
@@ -2791,7 +3007,9 @@ struct S2Editor {
       flipH: g.flipH,
       flipV: g.flipV,
       crop: recropForTurns(g, t),
-      lockGate: g.lockGate
+      lockGate: g.lockGate,
+      // A2：quad 存源帧坐标 = 跟内容走，90° 步进不需要改写它（裁切框才需要重投影）。
+      keystone: g.keystone
     });
     this.commitCompose();
   }
@@ -2811,7 +3029,9 @@ struct S2Editor {
       flipH: flipH,
       flipV: flipV,
       crop: recropFor(g, g.quarterTurns, flipH, flipV),
-      lockGate: g.lockGate
+      lockGate: g.lockGate,
+      // A2：quad 存源帧坐标，镜像只换显示朝向，不改 quad。
+      keystone: g.keystone
     });
     this.commitCompose();
   }
@@ -2824,6 +3044,11 @@ struct S2Editor {
       this.resetCrop();
       return;
     }
+    if (this.deckChip === CHIP_PERSPECTIVE) {
+      // A2：透视页的「重置」= 提案 + 已生效 quad 都回单位方框（不碰裁切）。
+      this.resetPerspective();
+      return;
+    }
     const g: GeometryParams = this.vm.geometry;
     this.vm.setGeometryDraft({
       quarterTurns: 0,
@@ -2833,7 +3058,8 @@ struct S2Editor {
       // 审计 H：「不抹掉刚框好的裁剪」= 裁的仍是源图上那一块。`g.crop` 是**旧朝向**下的显示框，
       // 原样带到 0° / 不镜像会指向另一块区域；先还原到源帧再投影回新朝向。
       crop: recropFor(g, 0, false, false),
-      lockGate: g.lockGate
+      lockGate: g.lockGate,
+      keystone: g.keystone
     });
     this.commitCompose();
   }
@@ -2841,6 +3067,7 @@ struct S2Editor {
   private closeCompose(): void {
     if (!this.tapAllowed('compose:back')) return;
     this.resetPendingCrop();
+    this.resetPendingKeystone();
     this.shootCat = shootCategoryOfChip('颗粒');
     this.deckChip = CHIP_GRAIN;
   }
@@ -2880,6 +3107,7 @@ struct S2Editor {
           .width(GEO_BTN_SIZE)
           .height(GEO_BTN_SIZE)
           .borderRadius(GEO_BTN_SIZE / 2)
+          // token-exempt: 压在照片上
           .border({ width: 1, color: 'rgba(255,255,255,0.34)' })
         Text(glyph)
           .fontSize(GEO_GLYPH_SIZE)
@@ -2911,12 +3139,12 @@ struct S2Editor {
         Text(label)
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
-          .fontColor(this.composeSub === index ? DARK.bgBase : DARK.textSecondary)
+          .fontColor(this.composeSub === index ? DARK.onAccent : DARK.textSecondary)
           .height(22)
           .padding({ left: 12, right: 12 })
           .borderRadius(RADIUS.pill)
-          .backgroundColor(this.composeSub === index ? DARK.accent : 'rgba(255,255,255,0.06)')
-          .border({ width: 1, color: this.composeSub === index ? DARK.accent : DARK.lineSubtle })
+          .backgroundColor(this.composeSub === index ? DARK.accent : DARK.wash)
+          .border({ width: 1, color: this.composeSub === index ? DARK.accentInk : DARK.lineSubtle })
           .textAlign(TextAlign.Center)
           .responseRegion({ x: 0, y: -11, width: '100%', height: 44 })
           .onClick(() => {
@@ -2957,7 +3185,7 @@ struct S2Editor {
                 .borderRadius(2)
                 .border({
                   width: 1.2,
-                  color: this.cropRatioIndex === index ? DARK.accent : DARK.textSecondary
+                  color: this.cropRatioIndex === index ? DARK.accentInk : DARK.textSecondary
                 })
             }
             .width(40)
@@ -2965,7 +3193,7 @@ struct S2Editor {
             Text(card.label)
               .fontFamily(FONT_FAMILY)
               .fontSize(8)
-              .fontColor(this.cropRatioIndex === index ? DARK.accent : DARK.textTertiary)
+              .fontColor(this.cropRatioIndex === index ? DARK.accentInk : DARK.textTertiary)
               .height(10)
               .maxLines(1)
           }
@@ -3000,7 +3228,7 @@ struct S2Editor {
         Text('应用裁切')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
-          .fontColor(DARK.bgBase)
+          .fontColor(DARK.onAccent)
           .height(26)
           .padding({ left: 16, right: 16 })
           .borderRadius(RADIUS.pill)
@@ -3069,7 +3297,7 @@ struct S2Editor {
         Text(this.angleText())
           .fontFamily(FONT_TABULAR)
           .fontSize(TYPE.readoutSize)
-          .fontColor(DARK.accent)
+          .fontColor(DARK.accentInk)
           .width(52)
           .height(20)
         Slider({
@@ -3083,8 +3311,8 @@ struct S2Editor {
           .height(26)
           .trackThickness(3)
           .selectedColor(DARK.accent)
-          .trackColor('rgba(255,255,255,0.12)')
-          .blockColor('#FFFFFF')
+          .trackColor(DARK.lineSubtle)
+          .blockColor(DARK.textPrimary)
           .onChange((value: number, mode: SliderChangeMode) => {
             this.vm.setGeometryRotation(value);
             if (mode === SliderChangeMode.End) {
@@ -3131,9 +3359,10 @@ struct S2Editor {
   // ===========================================================================
 
   /**
-   * v0.45.4 / FR-132：材料页与其它三页共用 168vp 参数区，行序自下而上：
-   *   胶囊 → 子切换行(28，贴胶囊) → 卡片行 → 信息行(18)。
-   * 卡片行 = 168 − 18 − 28 − 2×4 = 114vp；卡片图 = 114 − CARD_TEXT_H(26) = 88，整卡 ≥ 90。
+   * v0.45.4 / FR-132：材料页行序自下而上：
+   *   胶囊 → 卡片行(112) → 品牌行(28) → 文字切换行(28) → 信息行(18)。
+   * v0.57.3 / FR-202：deck 232 = 18(状态) + 8 + 28(文字切换) + 8 + 28(品牌行) + 8 + 112(卡片) + 22(底)；
+   *   卡图 = 112 − CARD_TEXT_H(26) = 86vp。
    * ⛔ 材料页没有单个参数标题：paramTitle() 不再出现（用户：「材料里面的标题去掉」）。
    */
   private cardRowH(): number {
@@ -3189,7 +3418,7 @@ struct S2Editor {
       Text(action)
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
-        .fontColor(DARK.bgBase)
+        .fontColor(DARK.onAccent)
         .height(28)
         .padding({ left: 16, right: 16 })
         .borderRadius(RADIUS.pill)
@@ -3207,33 +3436,53 @@ struct S2Editor {
   }
 
   /**
-   * v0.46.0 / FR-137：材料页子切换改成**文字切换**（28vp 一行，卡片行上方）：
-   * 选中白字 + 2vp 指示条，未选中灰字，词间距 22。不再是圆圈 / 药丸。
+   * v0.56.6 / FR-196：胶片品牌筛选条（横向可滑，「全部」在最前）。
+   * ★ v0.57.3 / FR-202：独立成排，位于「胶片 / 边框 / 相纸」子切换与卡片行之间。
+   *   材料 deck 232 = 18(状态) + 8 + 28(文字切换) + 8 + 28(品牌行) + 8 + 112(卡片) + 22(底)，
+   *   卡图仍 86vp。边框 / 相纸子页保留同高空行（28），三个子页签切换时卡片行 y 不变。
+   */
+  @Builder
+  filmBrandStrip() {
+    Scroll() {
+      Row({ space: PILL_GAP }) {
+        ForEach(this.filmBrands(), (label: string, index: number) => {
+          this.pillChip(label, index, 9, () => {
+            if (!this.tapAllowed(`fbrand:${label}`)) return;
+            if (this.filmBrandFilter === label) return;
+            this.filmBrandFilter = label;
+            // 过滤后列表会重建：按「可见区间从 0 起」重新预取，避免新卡空白。
+            this.previewFirst = 0;
+            this.previewLast = 3;
+            this.refreshFilmPreview(this.previewFirst, this.previewLast);
+          }, false)
+        }, (label: string) => `fbrand:${label}`)
+      }
+      .height(MATERIAL_SUB_H)
+      .alignItems(VerticalAlign.Center)
+      // 最后一个药丸与屏右缘留一点空气，滑到端点时不被裁掉半个。
+      .padding({ right: PILL_FADE_W })
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+    .layoutWeight(1)
+    .height(MATERIAL_SUB_H)
+    .align(Alignment.Start)
+  }
+
+  /**
+   * v0.59.1：材料页子切换改成与品牌行 / 调色 / 印相 / 前期同一套药丸 `pillChip()`：
+   * 选中 = `pillFill` 实心底 + `pillText` 字，未选中 = 细描边 + 浅底 + `textSecondary` 灰字。
+   *（v0.46.0 的「文字 + 下划线」方案作废，浅色档选中不明显。）
    */
   @Builder
   materialTextSwitch() {
-    Row({ space: 22 }) {
+    Row({ space: PILL_GAP }) {
       ForEach(MATERIAL_SUB_LABELS, (label: string, index: number) => {
-        Column({ space: 4 }) {
-          Text(label)
-            .fontFamily(FONT_FAMILY)
-            .fontSize(12)
-            .fontWeight(this.materialSub === index ? FontWeight.Medium : FontWeight.Regular)
-            .fontColor(this.materialSub === index ? '#FFFFFF' : DARK.textTertiary)
-            .height(18)
-          Column()
-            .width(this.materialSub === index ? 18 : 0)
-            .height(2)
-            .borderRadius(1)
-            .backgroundColor('#FFFFFF')
-        }
-        .height(MATERIAL_SUB_H)
-        .justifyContent(FlexAlign.Center)
-        .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
-        .onClick(() => {
+        this.pillChip(label, index, 2, () => {
           if (!this.tapAllowed(`msub:${index}`)) return;
           this.pickMaterialSub(index);
-        })
+        }, false)
       }, (label: string) => label)
       // v0.49.0：135 半格双帧——只在「边框 · 135 半格」下出现，是片门内的子选项，
       // 不是第 11 张卡（卡片 id 直接当 `overscan_format` 用，加卡会和引擎枚举耦合）。
@@ -3326,6 +3575,8 @@ struct S2Editor {
         return 'Gain（R / G / B）';
       }
       if (this.gradeGroup === 3) return 'HSL 八带（色相 / 饱和 / 明度）';
+      // v0.59.17：平衡组的「!」映射到 editorGuide 的组条目。
+      if (this.gradeGroup === GRADE_GROUP_BALANCE) return '色彩平衡（4 区）';
     }
     if (this.deckChip === CHIP_LOCAL_LENGTH || this.deckChip === CHIP_LOCAL_FEATHER) {
       // 标题随形状变成「半径 / 羽化比例」，说明页仍按同一批键的固定条目查。
@@ -3350,8 +3601,8 @@ struct S2Editor {
     .width(16)
     .height(16)
     .borderRadius(8)
-    .border({ width: 1, color: 'rgba(255,255,255,0.24)' })
-    .backgroundColor('#16FFFFFF')
+    .border({ width: 1, color: DARK.lineSubtle })
+    .backgroundColor(DARK.wash)
     .justifyContent(FlexAlign.Center)
     .responseRegion({ x: -4, y: -4, width: 24, height: 24 })
     .accessibilityText(`参数说明：${this.paramHelpLabel()}`)
@@ -3375,13 +3626,13 @@ struct S2Editor {
         Text(HSL_ATTR_SHORT[index])
           .fontFamily(FONT_FAMILY)
           .fontSize(11)
-          .fontColor(this.hslAttr === index ? PILL_TEXT_ON : PILL_TEXT_OFF)
+          .fontColor(this.hslAttr === index ? pillTextOn() : pillTextOff())
           .height(26)
           .constraintSize({ minWidth: 30 })
           .padding({ left: 7, right: 7 })
           .borderRadius(13)
-          .backgroundColor(this.hslAttr === index ? PILL_FILL_ON : PILL_FILL_OFF)
-          .border({ width: 1, color: this.hslAttr === index ? PILL_LINE_ON : PILL_LINE_OFF })
+          .backgroundColor(this.hslAttr === index ? pillFillOn() : pillFillOff())
+          .border({ width: 1, color: this.hslAttr === index ? pillLineOn() : pillLineOff() })
           .textAlign(TextAlign.Center)
           .maxLines(1)
           .responseRegion({ x: -7, y: -9, width: 44, height: 44 })
@@ -3389,6 +3640,38 @@ struct S2Editor {
             this.hslAttr = index;
           })
       }, (label: string) => `hs:${label}`)
+    }
+    .height(26)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  /** v0.59.17：平衡属性段控只在「平衡」组出现。 */
+  private balanceTitleSegments(): boolean {
+    return this.activeTab === 3 && this.gradeGroup === GRADE_GROUP_BALANCE;
+  }
+
+  /** 平衡三属性段控：**逐项复刻** `hslAttrSegments` 的 26vp / 11fp / 44×44 热区，不新造样式。 */
+  @Builder
+  balanceAttrSegments() {
+    Row({ space: 6 }) {
+      ForEach(BALANCE_ATTR_LABELS, (label: string, index: number) => {
+        Text(BALANCE_ATTR_SHORT[index])
+          .fontFamily(FONT_FAMILY)
+          .fontSize(11)
+          .fontColor(this.balanceAttr === index ? pillTextOn() : pillTextOff())
+          .height(26)
+          .constraintSize({ minWidth: 30 })
+          .padding({ left: 7, right: 7 })
+          .borderRadius(13)
+          .backgroundColor(this.balanceAttr === index ? pillFillOn() : pillFillOff())
+          .border({ width: 1, color: this.balanceAttr === index ? pillLineOn() : pillLineOff() })
+          .textAlign(TextAlign.Center)
+          .maxLines(1)
+          .responseRegion({ x: -7, y: -9, width: 44, height: 44 })
+          .onClick(() => {
+            this.balanceAttr = index;
+          })
+      }, (label: string) => `bal:${label}`)
     }
     .height(26)
     .alignItems(VerticalAlign.Center)
@@ -3414,13 +3697,21 @@ struct S2Editor {
           Blank().layoutWeight(1)
         }
         this.hslAttrSegments()
+      } else if (this.balanceTitleSegments()) {
+        // v0.59.17：平衡组同一条规则——窄屏先收状态小字，段控不能压到滑杆上。
+        if (this.contentW >= 380) {
+          this.titleStatus()
+        } else {
+          Blank().layoutWeight(1)
+        }
+        this.balanceAttrSegments()
       } else {
         this.titleStatus()
       }
     }
     .width('100%')
     // 段控本身 26vp：标题行必须同高，否则被 Row 的 20vp 裁掉下半截（v0.47 修复）。
-    .height(this.hslTitleSegments() ? 26 : 20)
+    .height(this.hslTitleSegments() || this.balanceTitleSegments() ? 26 : 20)
     .alignItems(VerticalAlign.Center)
   }
 
@@ -3560,7 +3851,7 @@ struct S2Editor {
         .fontFamily(FONT_FAMILY)
         .fontFeature(FONT_TABULAR)
         .fontSize(TYPE.microSize)
-        .fontColor(isWideSpace(this.vm.inputSpace) ? DARK.accent : DARK.textTertiary)
+        .fontColor(isWideSpace(this.vm.inputSpace) ? DARK.accentInk : DARK.textTertiary)
         .height(20)
         .padding({ left: 8, right: 8 })
         .borderRadius(RADIUS.pill)
@@ -3689,7 +3980,7 @@ struct S2Editor {
             Stack({ alignContent: Alignment.Center }) {
               SymbolGlyph(this.launcherIcon(index))
                 .fontSize(TAB_ICON_SIZE)
-                .fontColor([this.launcherIndex() === index ? DARK.accent : DARK.textSecondary])
+                .fontColor([this.launcherIndex() === index ? DARK.accentInk : DARK.textSecondary])
             }
             .width(TAB_ICON_BOX)
             .height(TAB_ICON_BOX)
@@ -3699,7 +3990,7 @@ struct S2Editor {
               .lineHeight(TAB_LABEL_LINE)
               .height(TAB_LABEL_LINE)
               .textAlign(TextAlign.Center)
-              .fontColor(this.launcherIndex() === index ? DARK.accent : DARK.textSecondary)
+              .fontColor(this.launcherIndex() === index ? DARK.accentInk : DARK.textSecondary)
               .maxLines(1)
           }
           .layoutWeight(1)
@@ -3723,7 +4014,7 @@ struct S2Editor {
       //   「液」的那层光是 `glassSheen('capsule')` 的上下渐变：顶部 16% 白 → 42% 处 5% → 底部 0。
       //   描边同步提到 18% 白（`glassBorderColor('capsule')`），原来 6% 在黑底上等于没有边。
       .border({ width: 1, color: glassBorderColor('capsule') })
-      .backgroundColor(GLASS_FILL)
+      .backgroundColor(glassFill())
       .backgroundBlurStyle(this.capsuleBlur())
       .linearGradient(glassSheen('capsule'))
     }
@@ -3778,7 +4069,7 @@ struct S2Editor {
       if (this.hintVisible) {
         Text('点按退出')
           .fontSize(TYPE.microSize)
-          .fontColor(DARK.textTertiary)
+          .fontColor(DARK.overlayTextDim)
           .padding({ left: 12, right: 12, top: 6, bottom: 6 })
           .backgroundColor(DARK.overlay)
           .borderRadius(4)
@@ -3790,14 +4081,14 @@ struct S2Editor {
       // 32vp 圆钮在 1× / 2.5× 之间切换，不能做手势的用户也能放大。
       Text(this.isZoomed() ? '1×' : '2.5×')
         .fontSize(TYPE.microSize)
-        .fontColor(DARK.textSecondary)
+        .fontColor(DARK.overlayTextDim)
         .fontFamily(FONT_TABULAR)
         .textAlign(TextAlign.Center)
         .width(FS_BUTTON)
         .height(FS_BUTTON)
         .borderRadius(FS_BUTTON / 2)
         .backgroundColor(DARK.overlay)
-        .border({ width: RADIUS.hairline, color: DARK.textTertiary })
+        .border({ width: RADIUS.hairline, color: DARK.overlayTextDim })
         .accessibilityText(this.isZoomed() ? '缩小到原始大小' : '放大到 2.5 倍')
         .position({
           x: Math.max(0, this.stageW - FS_BUTTON - SPACE.l),
@@ -3811,7 +4102,7 @@ struct S2Editor {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#000000')
+    .backgroundColor(DARK.stage)
     // 全屏层也是「全屏页面级」切换：不能单帧冒出/消失。纯淡入淡出 + 分档时长（≥200ms）。
     .transition(TransitionEffect.OPACITY.animation({ duration: pageMotionDuration(), curve: pageCurve() }))
     .accessibilityText('全屏查看，双指缩放，双击放大，单击退出')
@@ -4153,6 +4444,45 @@ struct S2Editor {
     return out;
   }
 
+  /**
+   * v0.56.6 / FR-196：胶片品牌筛选条的数据源。
+   * 第一项永远是「全部」，其余按 `orderedFilms()` 出现顺序去重。
+   * ★ 不硬编码 Kodak/Fujifilm…：厂商名单由 materials 数据决定，市场里加/减胶片自动同步。
+   * ★ 「无」（id = 'none'，brand = 'LATENT' 是内部占位）是旁路项而不是厂商，不进品牌列表。
+   */
+  private filmBrands(): string[] {
+    const out: string[] = [FILM_BRAND_ALL];
+    const films = this.orderedFilms();
+    for (let i = 0; i < films.length; i++) {
+      if (films[i].id === 'none') continue;
+      const brand = films[i].brand;
+      if (brand.length > 0 && out.indexOf(brand) < 0) out.push(brand);
+    }
+    return out;
+  }
+
+  /**
+   * v0.56.6 / FR-196：按品牌过滤后的胶片卡片数据。
+   * 「全部」= orderedFilms() 原序；某个品牌 = 保持原序过滤。
+   * ★ 当前胶片即使不属于所选品牌，也必须**留在第一张**（与 `orderedFilms()` 的兜底同一语义：
+   *   照片配方里还存着它，看不到就会被误以为「丢了」）。
+   */
+  private filmCardData(): FilmStock[] {
+    const all = this.orderedFilms();
+    if (this.filmBrandFilter === FILM_BRAND_ALL) return all;
+    const out: FilmStock[] = [];
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].brand === this.filmBrandFilter) out.push(all[i]);
+    }
+    const cur = this.vm.film;
+    let has = false;
+    for (let i = 0; i < out.length; i++) {
+      if (out[i].id === cur.id) has = true;
+    }
+    if (!has && cur.id !== 'none') out.unshift(cur);
+    return out;
+  }
+
   private orderedPapers(): PaperStock[] {
     const ids = visibleIds('paper');
     const out: PaperStock[] = [];
@@ -4361,7 +4691,8 @@ struct S2Editor {
   private refreshFilmPreview(first: number, last: number): void {
     if (!this.previewArmed || this.activeTab !== 0 || this.materialSub !== 0) return;
     if (!liveCardsEnabled()) return;
-    const films = this.orderedFilms();
+    // v0.56.6 / FR-196：与 filmCards() 渲染的数据同源（下标必须对得上，否则预取错卡）。
+    const films = this.filmCardData();
     const from = Math.max(0, first - 1);
     const to = Math.min(films.length - 1, last + 1);
     const ids: string[] = [];
@@ -4419,6 +4750,9 @@ struct S2Editor {
     if (this.deckChip === CHIP_CROP) {
       // v0.45.0 / FR-129：裁切是独立类别；进入即复位提案（满幅 + 原始比例）。
       this.resetPendingCrop();
+    } else if (this.deckChip === CHIP_PERSPECTIVE) {
+      // v0.56.0 / A2：透视是独立类别；进入即把提案对齐到已生效的 quad。
+      this.resetPendingKeystone();
     }
   }
 
@@ -4464,7 +4798,7 @@ struct S2Editor {
     .width(15)
     .height(15)
     .borderRadius(8)
-    .backgroundColor('#16FFFFFF')
+    .backgroundColor(DARK.wash)
     .justifyContent(FlexAlign.Center)
     .responseRegion({ x: -7, y: -7, width: 29, height: 29 })
     .accessibilityText(`参数说明：${label}`)
@@ -4499,15 +4833,12 @@ struct S2Editor {
    * 视觉圆不动，只是点击面积变大；卡片行高 60vp 上下，热区上下会盖住一部分相邻卡片的同列区域，
    * 但徽标固定在每张图右上角，重叠的只是「右上角」这一小块，切换卡片点卡片中部仍然有效。
    *
-   * v0.35.2（用户：「这个感叹号圆圈的位置都出图片了，然后现在看不清，你那个圆圈弄成磨砂的那种
-   * 和上看的对比一样」）三处修正：
-   * ① 偏移由 -2 改 **+8**（正偏移 = 圆完全在图片区内），并在三处卡片图的 Stack 上加 `clip(true)` 兜底，
-   *    今后谁再把偏移写成负数，最多是被裁掉而不是跑到卡片外；
-   * ② 底从 `#16FFFFFF` 淡白换成**磨砂**：`backgroundBlurStyle(BlurStyle.COMPONENT_THICK)` +
-   *    半透明白描边 + 轻阴影——和编辑器里那颗分屏圆钮（SPLIT_KNOB 白圆 + shadow）是同一套「浮在图上」
-   *    的观感，只是这里压成深色，因为底可能是 Kodak Gold 的亮黄；
-   * ③ 字形由 `DARK.textTertiary`（#7C8288）改**白 + textShadow**：灰字压在黄卡上对比度不足，
-   *    白字 + 描边阴影在 Kodak Gold（亮）与 Tri-X（深）两种底上都读得出来。
+   * 偏移 +8（正偏移 = 圆完全在图片区内），三处卡片图的 Stack 上有 `clip(true)` 兜底。
+   *
+   * 照片上的徽标 = **固定深色磨砂板**（design/18 §1.3 / §1.4，v0.59.8）：单层
+   * `backgroundEffect(glassEffect('acrylic'))`，1vp `acrylicBorderColor()` 收边，
+   * 字形 `acrylicGlyph()`（= `DARK.overlayText`，四皮肤压板最差 5.68 —— 「!」是文字，要 ≥4.5）。
+   * **禁止**再叠 `backgroundColor`（双层染色 = 0.58.1 的灰泥圆）。
    */
   @Builder
   materialHelpBadge(kind: string, id: string, preview: string, name: string) {
@@ -4515,17 +4846,19 @@ struct S2Editor {
       Text('!')
         .fontFamily(FONT_FAMILY)
         .fontSize(12)
-        .fontColor(Color.White)
-        .textShadow({ radius: 3, color: 'rgba(0,0,0,0.55)', offsetX: 0, offsetY: 1 })
+        .fontWeight(FontWeight.Medium)
+        // 「!」是**文字**（≥4.5）：板是固定的深色，字也必须固定浅色 —— 用 `overlayText`
+        // 而不是 `textPrimary`，否则浅色皮肤会变成深墨字压深板（对比度崩掉）。
+        // design/18 §1.3 已冻结。
+        .fontColor(acrylicGlyph())
     }
     .width(BADGE_SIZE)
     .height(BADGE_SIZE)
     .borderRadius(BADGE_SIZE / 2)
     .justifyContent(FlexAlign.Center)
-    // 磨砂：厚模糊打底 + 深色半透明压暗，亮黄卡上不刺眼、深色卡上也不糊成一片。
-    .backgroundEffect(glassEffect('badge'))
-    .backgroundColor(GLASS_FILL)
-    .border({ width: 1, color: 'rgba(255,255,255,0.28)' })
+    // 单层亚克力：backgroundEffect 自带染色，不再写 backgroundColor。
+    .backgroundEffect(glassEffect('acrylic'))
+    .border({ width: 1, color: acrylicBorderColor(), radius: BADGE_SIZE / 2 })
     .position({ right: BADGE_INSET, top: BADGE_INSET })
     .responseRegion({ x: -13, y: -13, width: 44, height: 44 })
     .accessibilityText(`材料详情：${name}`)
@@ -4533,6 +4866,35 @@ struct S2Editor {
       if (!this.tapAllowed(`mat:${kind}:${id}`)) return;
       this.openMaterial(kind, id, preview);
     })
+  }
+
+  /**
+   * v0.58.2：胶片卡片左下角类型徽标（彩色反转 / 彩色负片 / 黑白负片 / 电影负片 / 印片正片 / 无胶片）。
+   * 视觉语言与右上角 `materialHelpBadge` 同一套：`bgRaised` 不透明底 + 1vp `lineStrong` 描边 +
+   * `textSecondary` 字，不做模糊叠色。纯展示：`HitTestMode.None`，不拦卡片点击。
+   * 叠法：与图片等大的透明 Column 用 End/Start 对齐把徽标压在左下角，不参与卡片布局，
+   * 卡片宽度与行高一个 vp 都不变。
+   */
+  @Builder
+  filmKindBadge(film: FilmStock) {
+    Column() {
+      Text(film.id === 'none' ? '无胶片' : film.kindLabel)
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.microSize)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(DARK.textSecondary)
+        .backgroundColor(DARK.bgRaised)
+        .border({ width: 1, color: DARK.lineStrong })
+        .borderRadius(RADIUS.control)
+        .padding({ left: SPACE.xs, right: SPACE.xs, top: 1, bottom: 1 })
+        .maxLines(1)
+    }
+    .width(FILM_IMG_W)
+    .height(this.cardRowH() - CARD_TEXT_H)
+    .padding({ left: BADGE_INSET, bottom: BADGE_INSET })
+    .justifyContent(FlexAlign.End)
+    .alignItems(HorizontalAlign.Start)
+    .hitTestBehavior(HitTestMode.None)
   }
 
   private openMaterial(kind: string, id: string, preview: string): void {
@@ -4586,7 +4948,7 @@ struct S2Editor {
   }
 
   /**
-   * chip 名 → LGG 组（v0.38.0）。空串 = 这不是 LGG 的 chip，走原来的六支滑杆。
+   * chip 名 → LGG 组（v0.38.0）。空串 = 这不是 LGG 的 chip，走基础组那十支滑杆。
    * ★ 按 label 反查而不是按下标：chip 行的顺序以后可能再变，靠下标迟早漂移。
    */
   private lggGroupOfChip(chip: string): LggGroup | '' {
@@ -4612,7 +4974,7 @@ struct S2Editor {
     return group !== '' && this.lggGroupActive(group);
   }
 
-  /** chip 名 → 调色 spec（六个基础 chip 与六个 spec 一一对应，按 label 反查）。 */
+  /** chip 名 → 调色 spec（十个基础 chip 与十个 spec 一一对应，按 label 反查）。 */
   private gradeSpecFor(chip: string): GradeParamSpec {
     for (let i = 0; i < GRADE_SPECS.length; i++) {
       if (GRADE_SPECS[i].label === chip) return GRADE_SPECS[i];
@@ -4709,7 +5071,12 @@ struct S2Editor {
     // 而 VM 的 exportJpeg 会因 `running` 直接返回 → 相册多一条 0 字节空图、多占一个 fd。
     // 更糟的是第二次的 finally 会把 exporting 置 false，让第一次的遮罩中途消失。
     if (this.exporting || this.vm.exportState === 'running') return;
+    if (this.vm.isExportJobBusy()) {
+      promptAction.showToast({ message: '上一次导出正在收尾，请稍候' });
+      return;
+    }
     this.exporting = true;   // 抢在 await 之前占坑：否则双击时两次调用都能通过守卫
+    this.exportCanceledByUser = false;
     const tier = this.exportTier();
     const context = getContext(this) as common.UIAbilityContext;
     const logPath = this.vm.logPath.length > 0 ? this.vm.logPath : `${context.filesDir}/latent.log`;
@@ -4717,12 +5084,21 @@ struct S2Editor {
     // 此刻正处在 SaveButton 带来的临时授权窗口里，是唯一能删掉「上次失败留下的空条目」的时机。
     // 放在渲染之前：一次授权窗口里先把旧账清掉，再建新资产。
     await cleanupPendingAssets(context, logPath).catch(() => {});
-    this.beginExportClock();
+    // cleanup 也是一次 await：这个窗口里的取消不能被吞掉。
+    if (this.exportCanceledByUser) return;
+    const run = this.beginExportClock();
     try {
       const gallery: GalleryTarget | null = await reserveGalleryAsset(
         context, galleryAssetTitle(this.vm.film.id), logPath);
       if (gallery === null) {
         promptAction.showToast({ message: '图库不可用，保存时由你选择位置' });
+      }
+      // v0.56.6：`reserveGalleryAsset` 是一次 await —— 用户可能在这个窗口里按「取消」。
+      // 那时 VM 还没进 running，`cancelExport()` 是空操作，所以必须在这里自己收口：
+      // 关掉刚 reserve 的 fd、直接返回，别让导出在没有遮罩的情况下继续跑。
+      if (this.exportCanceledByUser) {
+        if (gallery !== null) await abandonGalleryAsset(context, gallery, logPath);
+        return;
       }
       await this.vm.exportJpeg(tier, gallery);
       if (this.vm.exportState === 'done') {
@@ -4732,12 +5108,13 @@ struct S2Editor {
           message: inGallery ? `已保存到相册 · ${this.vm.exportName}` : `已由你选择位置保存 · ${this.vm.exportName}`
         });
       } else if (this.vm.exportState === 'canceled') {
-        promptAction.showToast({ message: '已取消保存' });
+        // v0.56.6：用户在遮罩上按「取消」已经收层静默返回；「已取消保存」只属于系统 picker 取消。
+        if (!this.exportCanceledByUser) promptAction.showToast({ message: '已取消保存' });
       } else if (this.vm.exportState === 'failed') {
         promptAction.showToast({ message: `导出失败：${this.vm.exportError}` });
       }
     } finally {
-      this.endExportClock();
+      this.endExportClock(run);
     }
   }
 
@@ -4752,11 +5129,16 @@ struct S2Editor {
     // 与 JPG 路径同一条重入保护（v0.32.0 加上 VM 侧的 running 状态：
     // 页面重建后 this.exporting 会归 false，而 VM 的导出任务可能还在跑）。
     if (this.exporting || this.vm.exportState === 'running') return;
+    if (this.vm.isExportJobBusy()) {
+      promptAction.showToast({ message: '上一次导出正在收尾，请稍候' });
+      return;
+    }
     this.exporting = true;   // 抢在 await 之前占坑，与 JPG 路径同一条重入保护
+    this.exportCanceledByUser = false;
     const context = getContext(this) as common.UIAbilityContext;
     const logPath = this.vm.logPath.length > 0 ? this.vm.logPath : `${context.filesDir}/latent.log`;
     this.exportMenu = false;
-    this.beginExportClock();
+    const run = this.beginExportClock();
     try {
       if (this.exportMode === 3) {
         await this.vm.exportDI();
@@ -4782,45 +5164,57 @@ struct S2Editor {
           `path=${this.vm.exportPath.length > 0 ? this.vm.exportPath : '-'} ` +
           `uri=${this.vm.shareUri.length > 0 ? this.vm.shareUri : '-'}`);
       } else if (this.vm.exportState === 'canceled') {
-        promptAction.showToast({ message: '已取消保存' });
+        // v0.56.6：用户按「取消」已收层静默返回；「已取消保存」只属于系统 picker 取消。
+        if (!this.exportCanceledByUser) promptAction.showToast({ message: '已取消保存' });
       } else if (this.vm.exportState === 'failed') {
         promptAction.showToast({ message: `导出失败：${this.vm.exportError}` });
       }
     } finally {
-      this.endExportClock();
+      this.endExportClock(run);
     }
   }
 
-  private beginExportClock(): void {
+  private beginExportClock(): number {
+    const run = ++this.exportRunId;
     this.exporting = true;
     this.exportElapsed = 0;
-    if (this.exportTimer >= 0) {
-      clearInterval(this.exportTimer);
-    }
-    this.exportTimer = setInterval(() => {
-      this.exportElapsed = this.exportElapsed + 1;
-    }, 1000);
+    if (this.exportTimer >= 0) clearInterval(this.exportTimer);
+    this.exportTimer = setInterval(() => { this.exportElapsed = this.exportElapsed + 1; }, 1000);
+    return run;
   }
 
-  private endExportClock(): void {
-    if (this.exportTimer >= 0) {
-      clearInterval(this.exportTimer);
-      this.exportTimer = -1;
-    }
+  private endExportClock(run: number = 0): void {
+    if (run !== 0 && run !== this.exportRunId) return;
+    if (this.exportTimer >= 0) { clearInterval(this.exportTimer); this.exportTimer = -1; }
     this.exporting = false;
+  }
+
+  /**
+   * v0.56.6：导出遮罩上的「取消」。即刻收遮罩；在途任务由 `exportSeq` 守卫作废，
+   * 落盘链在「进相册/picker 之前」查到取消后删 staging、不再弹系统保存选择器
+   * （见 exportService 各 `isCanceled` 检查点与 EditorVM#cancelExport 注释）。
+   */
+  private cancelExportNow(): void {
+    if (!this.exporting) return;
+    this.exportCanceledByUser = true;
+    this.vm.cancelExport();
+    const run = this.exportRunId;
+    this.endExportClock(run);
+    this.exportRunId++;   // 作废这一轮 run：旧 run 的 finally 不得再收新导出的遮罩
   }
 
   /** 胶片卡片行（tab0）：占满整个底部操作区，卡片垂直居中，保证与其它 tab 等总高。 */
   @Builder
   filmCards() {
     List({ space: SPACE.s }) {
-      ForEach(this.orderedFilms(), (film: FilmStock) => {
+      ForEach(this.filmCardData(), (film: FilmStock) => {
         ListItem() {
           Column({ space: 4 }) {
             // 优先用「当前照片 × 这支胶片」的真实渲染缩略图，未就绪时退回封面。
             // 用户 2026-11-05：卡片太窄 → 图 54→96、卡 58→100（96–110 区间取中），高度仍由 deckTotal 决定。
-            // v0.33.0：图外面套一层 TopEnd 的 Stack，只为了叠右上角那颗「!」；
-            // 用 position 定位所以不占布局，卡片宽度仍是 FILM_CARD_W = 100，不会被挤变形。
+            // v0.33.0：图外面套一层 TopEnd 的 Stack，用来叠右上角那颗「!」；
+            // v0.58.2：左下角再叠一枚胶片类型徽标（与右上「!」同一套不透明主题面）。
+            // 用 position/等大透明层定位所以不占布局，卡片宽度仍是 FILM_CARD_W = 100，不会被挤变形。
             Stack({ alignContent: Alignment.TopEnd }) {
               Image(this.filmPreviewSrc(film))
                 .width(FILM_IMG_W)
@@ -4837,11 +5231,13 @@ struct S2Editor {
                 .border({
                   width: this.filmHidden(film.id) && this.vm.film.id !== film.id
                     ? 1 : (this.vm.film.id === film.id ? 1.5 : 0),
-                  color: this.vm.film.id === film.id ? DARK.accent
+                  color: this.vm.film.id === film.id ? DARK.accentInk
                     : (this.filmHidden(film.id) ? DARK.lineStrong : Color.Transparent),
                   style: this.filmHidden(film.id) && this.vm.film.id !== film.id
                     ? BorderStyle.Dashed : BorderStyle.Solid
                 })
+              // v0.58.2：左下角胶片类型徽标（纯展示，不拦卡片点击）。
+              this.filmKindBadge(film)
               this.materialHelpBadge('film', film.id, this.filmPreviewPath(film.id), film.name)
             }
             .width(FILM_IMG_W)
@@ -4913,7 +5309,8 @@ struct S2Editor {
    *   胶片 / 边框 / 相纸（tab0、tab3、tab4）用卡片行自带高度，直接占满 deckTotal。
    */
   /**
-   * 底部操作区的高度——**六个 tab 总高一致**，图片才不会被挤。
+   * 底部操作区的高度——参数页签总高一致；材料页多一行品牌筛选（232，见 deckBodyHeight），
+   * 与参数页签互切时图片区允许变化 36vp。
    * tab0/tab3/tab4：卡片行占满整个 deckTotal（chip 行高 0）。
    * tab1/tab2/tab5：参数区 DECK_PARAMS_H + chip 行 DECK_CHIP_H。
    */
@@ -4921,12 +5318,17 @@ struct S2Editor {
     return this.activeTab === 3 && this.gradeGroup === GRADE_GROUP_CURVE && this.curveInline;
   }
 
+  /** 当前页签的 deck 本体高度：材料页 232（多一行品牌筛选），其余页签 196。 */
+  private deckBodyHeight(): number {
+    return this.activeTab === 0 ? MATERIAL_DECK_TOTAL : DECK_TOTAL;
+  }
+
   private deckParamHeight(): number {
-    return DECK_TOTAL + (this.deckExpanded() ? CURVE_PANEL_H : 0);
+    return this.deckBodyHeight() + (this.deckExpanded() ? CURVE_PANEL_H : 0);
   }
 
   private deckOuterHeight(): number {
-    return DECK_TOTAL + 6 + (this.deckExpanded() ? CURVE_PANEL_H : 0);
+    return this.deckBodyHeight() + 6 + (this.deckExpanded() ? CURVE_PANEL_H : 0);
   }
 
   private deckGap(): number {
@@ -4993,7 +5395,9 @@ struct S2Editor {
       $r('sys.symbol.circle_grid_2x2'),
       $r('sys.symbol.calendar'),
       $r('sys.symbol.arrow_clockwise'),
-      $r('sys.symbol.crop')
+      $r('sys.symbol.crop'),
+      // v0.56.0 / A2：透视（梯形校正）= 一组斜向收角的符号。
+      $r('sys.symbol.perspective')
     ];
   }
 
@@ -5002,23 +5406,27 @@ struct S2Editor {
       $r('sys.symbol.slider_horizontal_2'),
       $r('sys.symbol.color_tone'),
       $r('sys.symbol.waveform'),
-      $r('sys.symbol.paintpalette')
+      $r('sys.symbol.paintpalette'),
+      // v0.59.17 / G6：4 区平衡 → 复用已在用的四宫格符号（不新增资源名）。
+      $r('sys.symbol.circle_grid_2x2')
     ];
   }
 
-  /** 调色二级：基础 6 / LGG 9 / 曲线 4 / HSL 8（设计 §5.3）。 */
+  /** 调色二级：基础 10 / LGG 9 / 曲线 4 / HSL 8（设计 §5.3；v0.59.13 起基础组 +4）。 */
   private gradeSecondLabels(): string[] {
     if (this.gradeGroup === 1) return this.gradeKnobLabels();
     if (this.gradeGroup === GRADE_GROUP_CURVE) return CURVE_CHANNEL_LABELS;
     // v0.46.0：HSL 二级 = 8 个色带；属性（色相/饱和/明度）落在控件槽里。
     if (this.gradeGroup === 3) return HSL_BAND_LABELS;
+    // v0.59.17：平衡二级 = 4 个区；属性（色相/饱和/明暗）落在标题行段控里。
+    if (this.gradeGroup === GRADE_GROUP_BALANCE) return BALANCE_ZONE_LABELS;
     return GRADE_LABELS;
   }
 
   /**
    * v0.46.0 / FR-135～138：参数区结构（四页统一，自下而上）
    *   胶囊 → 一级类别圆行 56 → 二级药丸行 50 → 控件槽 52 → 标题 20。
-   * 材料页例外：状态 18 → 文字切换 28 → 卡片 112（总高仍 196）。
+   * 材料页：状态 18 → 文字切换 28 → 品牌行 28 → 卡片 112（总高 232）；曲线仍 +300。
    * 曲线 B：在 196 之上再展开 300 的内联面板（无遮罩 / 无圆角 / 不盖胶囊）。
    */
   @Builder
@@ -5035,9 +5443,9 @@ struct S2Editor {
         }
       }
       .width('100%')
-      .height(DECK_TOTAL)
+      .height(this.deckBodyHeight())
       .justifyContent(FlexAlign.End)
-      // v0.54.0 / #67：教程 6/8「参数怎么调」的高亮锚点（固定 196vp 的参数区本体，不含曲线面板）。
+      // v0.54.0 / #67：教程 6/8「参数怎么调」的高亮锚点（参数区本体：材料页 232、其余 196，不含曲线面板）。
       .id('tour_params')
     }
     .width('100%')
@@ -5061,6 +5469,17 @@ struct S2Editor {
       .height(MATERIAL_STATUS_H)
       .padding({ left: SPACE.pageH, right: SPACE.pageH })
       this.materialTextSwitch()
+      // v0.57.3 / FR-202：品牌筛选独立成排，位于子切换与卡片行之间。
+      // 边框/相纸子页保留同高空行，三个子页签切换时卡片行 y 不变。
+      Row() {
+        if (this.materialSub === 0) {
+          this.filmBrandStrip()
+        }
+      }
+      .width('100%')
+      .height(MATERIAL_SUB_H)
+      .padding({ left: SPACE.pageH, right: SPACE.pageH })
+      .alignItems(VerticalAlign.Center)
       Row() {
         this.materialCards()
       }
@@ -5098,6 +5517,8 @@ struct S2Editor {
     } else if (this.activeTab === 2) {
       if (this.deckChip === CHIP_CROP) {
         this.cropActions()
+      } else if (this.deckChip === CHIP_PERSPECTIVE) {
+        this.perspActions()
       } else if (this.deckChip === CHIP_ROTATE) {
         this.rotateActions()
       } else {
@@ -5198,7 +5619,7 @@ struct S2Editor {
       Column()
         .width(PILL_FADE_W)
         .height(CAT_ROW_H)
-        .linearGradient({ angle: 270, colors: [[CHIP_FADE_SOLID, 0], [CHIP_FADE_CLEAR, 1]] })
+        .linearGradient({ angle: 270, colors: [[chipFadeSolid(), 0], [chipFadeClear(), 1]] })
         .hitTestBehavior(HitTestMode.None)
     }
     .width('100%')
@@ -5213,14 +5634,14 @@ struct S2Editor {
           .width(CAT_CIRCLE)
           .height(CAT_CIRCLE)
           .borderRadius(CAT_CIRCLE / 2)
-          .backgroundColor(this.pillOn(kind, index, label) ? '#FFFFFF' : 'rgba(255,255,255,0.06)')
+          .backgroundColor(this.pillOn(kind, index, label) ? DARK.pillFill : DARK.wash)
           .border({
             width: 1,
-            color: this.pillOn(kind, index, label) ? 'rgba(255,255,255,0)' : 'rgba(255,255,255,0.18)'
+            color: this.pillOn(kind, index, label) ? Color.Transparent : DARK.lineStrong
           })
         SymbolGlyph(icon)
           .fontSize(CAT_ICON)
-          .fontColor([this.pillOn(kind, index, label) ? '#0B0B0C' : '#A0A0A6'])
+          .fontColor([this.pillOn(kind, index, label) ? DARK.pillText : DARK.textTertiary])
       }
       .width(CAT_CIRCLE)
       .height(CAT_CIRCLE)
@@ -5228,7 +5649,7 @@ struct S2Editor {
       Text(label)
         .fontFamily(FONT_FAMILY)
         .fontSize(11)
-        .fontColor(this.pillOn(kind, index, label) ? '#FFFFFF' : '#A0A0A6')
+        .fontColor(this.pillOn(kind, index, label) ? DARK.pillText : DARK.textTertiary)
         .height(14)
         .maxLines(1)
     }
@@ -5286,7 +5707,7 @@ struct S2Editor {
       Column()
         .width(PILL_FADE_W)
         .height(this.pillRowH())
-        .linearGradient({ angle: 270, colors: [[CHIP_FADE_SOLID, 0], [CHIP_FADE_CLEAR, 1]] })
+        .linearGradient({ angle: 270, colors: [[chipFadeSolid(), 0], [chipFadeClear(), 1]] })
         .hitTestBehavior(HitTestMode.None)
     }
     .width('100%')
@@ -5333,7 +5754,7 @@ struct S2Editor {
         Text('完成')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
-          .fontColor(DARK.accent)
+          .fontColor(DARK.accentInk)
           .height(24)
           .padding({ left: 12, right: 12 })
           .responseRegion({ x: 0, y: -10, width: 44, height: 44 })
@@ -5372,7 +5793,7 @@ struct S2Editor {
       Text(this.curveInline ? '收起' : '展开')
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
-        .fontColor(DARK.accent)
+        .fontColor(DARK.accentInk)
         .height(26)
         .padding({ left: 10, right: 10 })
         .responseRegion({ x: 0, y: -9, width: '100%', height: 44 })
@@ -5406,7 +5827,7 @@ struct S2Editor {
         Text('应用裁切')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
-          .fontColor(DARK.bgBase)
+          .fontColor(DARK.onAccent)
           .height(28)
           .padding({ left: 16, right: 16 })
           .borderRadius(RADIUS.pill)
@@ -5443,6 +5864,64 @@ struct S2Editor {
     .justifyContent(FlexAlign.Center)
   }
 
+  /** v0.56.0 / A2：透视的参数区内容：取消 / 应用透视 / 重置 + 一行提示（无 sheet）。 */
+  @Builder
+  perspActions() {
+    Column({ space: 4 }) {
+      Row({ space: 10 }) {
+        Text('取消')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.microSize)
+          .fontColor(DARK.textSecondary)
+          .height(28)
+          .padding({ left: 16, right: 16 })
+          .borderRadius(RADIUS.pill)
+          .border({ width: 1, color: DARK.lineStrong })
+          .textAlign(TextAlign.Center)
+          .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
+          .onClick(() => {
+            this.cancelPerspective();
+          })
+        Text('应用透视')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.microSize)
+          .fontColor(DARK.onAccent)
+          .height(28)
+          .padding({ left: 16, right: 16 })
+          .borderRadius(RADIUS.pill)
+          .backgroundColor(DARK.accent)
+          .textAlign(TextAlign.Center)
+          .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
+          .onClick(() => {
+            this.applyPerspective();
+          })
+        Blank()
+        Text('重置')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(TYPE.microSize)
+          .fontColor(DARK.textTertiary)
+          .height(28)
+          .padding({ left: 8, right: 8 })
+          .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
+          .onClick(() => {
+            this.resetComposePage();
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Text(this.perspHint())
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.microSize)
+        .fontColor(DARK.textTertiary)
+        .width('100%')
+        .maxLines(1)
+        .textAlign(TextAlign.Center)
+    }
+    .width('100%')
+    .justifyContent(FlexAlign.Center)
+  }
+
   @Builder
   cropRatioPills() {
     Row({ space: PILL_GAP }) {
@@ -5450,14 +5929,14 @@ struct S2Editor {
         Text(card.label)
           .fontFamily(FONT_FAMILY)
           .fontSize(PILL_FONT)
-          .fontColor(this.cropRatioIndex === index ? PILL_TEXT_ON : PILL_TEXT_OFF)
+          .fontColor(this.cropRatioIndex === index ? pillTextOn() : pillTextOff())
           .height(PILL_H)
           .padding({ left: PILL_PAD, right: PILL_PAD })
           .borderRadius(PILL_R)
-          .backgroundColor(this.cropRatioIndex === index ? PILL_FILL_ON : PILL_FILL_OFF)
+          .backgroundColor(this.cropRatioIndex === index ? pillFillOn() : pillFillOff())
           .border({
             width: 1,
-            color: this.cropRatioIndex === index ? PILL_LINE_ON : PILL_LINE_OFF
+            color: this.cropRatioIndex === index ? pillLineOn() : pillLineOff()
           })
           .textAlign(TextAlign.Center)
           .maxLines(1)
@@ -5503,7 +5982,7 @@ struct S2Editor {
       Text(this.angleText())
         .fontFamily(FONT_TABULAR)
         .fontSize(TYPE.readoutSize)
-        .fontColor(DARK.accent)
+        .fontColor(DARK.accentInk)
         .width(52)
         .height(20)
       Slider({
@@ -5517,8 +5996,8 @@ struct S2Editor {
         .height(26)
         .trackThickness(3)
         .selectedColor(DARK.accent)
-        .trackColor('rgba(255,255,255,0.12)')
-        .blockColor('#FFFFFF')
+        .trackColor(DARK.lineSubtle)
+        .blockColor(DARK.textPrimary)
         .onChange((value: number, mode: SliderChangeMode) => {
           this.vm.setGeometryRotation(value);
           if (mode === SliderChangeMode.End) {
@@ -5565,7 +6044,7 @@ struct S2Editor {
           .backgroundColor(DARK.bgSurface)
           .border({
             width: this.vm.frameOn('overscan_active') ? 0 : 1.5,
-            color: this.vm.frameOn('overscan_active') ? Color.Transparent : DARK.accent
+            color: this.vm.frameOn('overscan_active') ? Color.Transparent : DARK.accentInk
           })
           Text('无边框')
             .fontFamily(FONT_FAMILY)
@@ -5607,7 +6086,7 @@ struct S2Editor {
                   .border({
                     width: this.vm.frameOn('overscan_active') && this.vm.frame.overscan_format === fmt.id ? 1.5 : 0,
                     color: this.vm.frameOn('overscan_active') && this.vm.frame.overscan_format === fmt.id
-                      ? DARK.accent : Color.Transparent
+                      ? DARK.accentInk : Color.Transparent
                   })
               } else {
                 Image(this.frameCoverSrc(fmt.id))
@@ -5618,7 +6097,7 @@ struct S2Editor {
                   .border({
                     width: this.vm.frameOn('overscan_active') && this.vm.frame.overscan_format === fmt.id ? 1.5 : 0,
                     color: this.vm.frameOn('overscan_active') && this.vm.frame.overscan_format === fmt.id
-                      ? DARK.accent : Color.Transparent
+                      ? DARK.accentInk : Color.Transparent
                   })
               }
               // 边框详情：预渲图存在就用它，否则交给 sheet 自己退到 frame_<id>.png。
@@ -5689,7 +6168,7 @@ struct S2Editor {
                 .border({
                   width: this.paperHidden(paper.id) && this.vm.paper.id !== paper.id
                     ? 1 : (this.vm.paper.id === paper.id ? 1.5 : 0),
-                  color: this.vm.paper.id === paper.id ? DARK.accent
+                  color: this.vm.paper.id === paper.id ? DARK.accentInk
                     : (this.paperHidden(paper.id) ? DARK.lineStrong : Color.Transparent),
                   style: this.paperHidden(paper.id) && this.vm.paper.id !== paper.id
                     ? BorderStyle.Dashed : BorderStyle.Solid
@@ -5824,13 +6303,13 @@ struct S2Editor {
       .height(th + 2)
       .alignContent(Alignment.Center)
       .borderRadius(round ? (th + 2) / 2 : 4)
-      .border({ width: 1, color: this.imageOptionOn(kind, id) ? '#FFFFFF' : 'rgba(255,255,255,0.18)' })
+      .border({ width: 1, color: this.imageOptionOn(kind, id) ? DARK.textPrimary : DARK.lineStrong })
 
       Text(label)
         .fontFamily(FONT_FAMILY)
         .fontSize(9)
         .lineHeight(IMAGE_LABEL_H)
-        .fontColor(this.imageOptionOn(kind, id) ? '#FFFFFF' : '#A0A0A6')
+        .fontColor(this.imageOptionOn(kind, id) ? DARK.textPrimary : DARK.textTertiary)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
@@ -5904,19 +6383,25 @@ struct S2Editor {
           Text(opt.label)
             .fontFamily(FONT_FAMILY)
             .fontSize(PILL_FONT)
-            .fontColor(this.vm.shootText('auto_exposure_method') === opt.id ? PILL_TEXT_ON : PILL_TEXT_OFF)
+            .fontColor(this.vm.shootText('auto_exposure_method') === opt.id ? pillTextOn() : pillTextOff())
             .height(PILL_H)
             .padding({ left: PILL_PAD, right: PILL_PAD })
             .borderRadius(PILL_R)
-            .backgroundColor(this.vm.shootText('auto_exposure_method') === opt.id ? PILL_FILL_ON : PILL_FILL_OFF)
+            .backgroundColor(this.vm.shootText('auto_exposure_method') === opt.id ? pillFillOn() : pillFillOff())
             .border({
               width: 1,
-              color: this.vm.shootText('auto_exposure_method') === opt.id ? PILL_LINE_ON : PILL_LINE_OFF
+              color: this.vm.shootText('auto_exposure_method') === opt.id ? pillLineOn() : pillLineOff()
             })
             .textAlign(TextAlign.Center)
             .maxLines(1)
+            // 直出态没有测光节点：整排降透明度，点击只解释原因（见 onClick）。
+            .opacity(this.vm.sourceDirectActive() ? 0.35 : 1)
             .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
             .onClick(() => {
+              if (this.vm.sourceDirectActive()) {
+                promptAction.showToast({ message: '默认状态直出，改动任一参数后可选测光方式' });
+                return;
+              }
               if (!this.tapAllowed(`meter:${opt.id}`)) return;
               this.vm.setShootDraft('auto_exposure_method', opt.id);
               this.vm.commitShoot();
@@ -6040,12 +6525,13 @@ struct S2Editor {
     this.shootCat = index;
     this.resetChipScroll();
     if (SHOOT_CATEGORIES[index].label === '裁切') this.refreshCropSummary();
+    if (SHOOT_CATEGORIES[index].label === '透视') this.resetPendingKeystone();
     const first = shootFirstChipOf(index);
     // 背印 / 旋转 / 裁切 没有二级参数 chip：直接用类别名作为当前编辑对象。
     this.pickChip(first.length > 0 ? first : SHOOT_CATEGORIES[index].label);
   }
 
-  /** 第二级 chip 的标签：基础 6 / LGG 9（3 组 × R/G/B）/ HSL 8 带 × 3 属性。 */
+  /** 第二级 chip 的标签：基础 10 / LGG 9（3 组 × R/G/B）/ HSL 8 带 × 3 属性。 */
   private gradeKnobLabels(): string[] {
     const labels: string[] = [];
     if (this.gradeGroup === 1) {
@@ -6062,6 +6548,11 @@ struct S2Editor {
       }
       return labels;
     }
+    // v0.59.17：平衡组二级 = 4 个区（属性由标题行段控决定）。
+    if (this.gradeGroup === GRADE_GROUP_BALANCE) {
+      for (let z = 0; z < BALANCE_ZONE_LABELS.length; z++) labels.push(BALANCE_ZONE_LABELS[z]);
+      return labels;
+    }
     for (let i = 0; i < GRADE_SPECS.length; i++) {
       labels.push(GRADE_SPECS[i].label);
     }
@@ -6075,10 +6566,20 @@ struct S2Editor {
     return this.gradeKnob >= 0 && this.gradeKnob < n ? this.gradeKnob : 0;
   }
 
+  /** v0.59.17：当前编辑的 GradeKey（基础组 = GRADE_SPECS[k]，平衡组 = 区 + 属性）。 */
+  private gradeKnobKey(): GradeKey {
+    const k = this.knobIndex();
+    if (this.gradeGroup === GRADE_GROUP_BALANCE) {
+      return balanceKeyOf(BALANCE_ZONES[k], BALANCE_ATTRS[this.balanceAttr]);
+    }
+    return GRADE_SPECS[k].key as GradeKey;
+  }
+
   private gradeKnobSpec(): SliderSpec {
     const k = this.knobIndex();
     if (this.gradeGroup === 1) return LGG_SPECS[k];
     if (this.gradeGroup === 3) return HSL_SPECS[this.hslAttr];
+    if (this.gradeGroup === GRADE_GROUP_BALANCE) return BALANCE_ATTR_SPECS[this.balanceAttr];
     return GRADE_SPECS[k];
   }
 
@@ -6086,7 +6587,7 @@ struct S2Editor {
     const k = this.knobIndex();
     if (this.gradeGroup === 1) return this.vm.lggValue(LGG_SPECS[k].key);
     if (this.gradeGroup === 3) return this.vm.hslValue(k, HSL_ATTRS[this.hslAttr] as HslAttr);
-    return this.vm.gradeValue(GRADE_SPECS[k].key as GradeKey);
+    return this.vm.gradeValue(this.gradeKnobKey());
   }
 
   /** 拖动中只改字段（不渲染）；`SliderChangeMode.End` 才 `commitGrade()` 一次。 */
@@ -6100,7 +6601,7 @@ struct S2Editor {
       this.vm.setHslDraft(k, HSL_ATTRS[this.hslAttr] as HslAttr, value);
       return;
     }
-    this.vm.setGradeDraft(GRADE_SPECS[k].key as GradeKey, value);
+    this.vm.setGradeDraft(this.gradeKnobKey(), value);
   }
 
   private gradeKnobTitle(): string {
@@ -6108,6 +6609,9 @@ struct S2Editor {
     if (this.gradeGroup === 1) return LGG_SPECS[k].label;
     if (this.gradeGroup === 3) {
       return `${HSL_BAND_LABELS[k]} · ${HSL_ATTR_LABELS[this.hslAttr]}`;
+    }
+    if (this.gradeGroup === GRADE_GROUP_BALANCE) {
+      return `${BALANCE_ZONE_LABELS[k]} · ${BALANCE_ATTR_LABELS[this.balanceAttr]}`;
     }
     return GRADE_SPECS[k].label;
   }
@@ -6130,6 +6634,10 @@ struct S2Editor {
 
   private gradeKnobValueText(): string {
     const spec: SliderSpec = this.gradeKnobSpec();
+    // v0.59.13：黑场 / 白场 / 暗角范围没有负半轴，读数不带符号（与 `formatGrade` 同一口径）。
+    if (this.gradeGroup === 0 || this.gradeGroup === GRADE_GROUP_BALANCE) {
+      return `${formatGrade(this.gradeKnobKey(), this.gradeKnobValue())}${spec.unit}`;
+    }
     return `${this.formatGradeUi(this.gradeKnobValue())}${spec.unit}`;
   }
 
@@ -6147,17 +6655,35 @@ struct S2Editor {
       if (a === 1) return '饱和：该色带的浓度';
       return '明度：该色带的亮暗';
     }
+    if (this.gradeGroup === GRADE_GROUP_BALANCE) {
+      const a = this.balanceAttr;
+      if (a === 0) return '色相：该明暗区间偏向的颜色';
+      if (a === 1) return '饱和：该区间染色浓度';
+      return '明暗：该区间整体提亮或压暗';
+    }
     if (k === 0) return '色温：整体冷暖';
     if (k === 1) return '色调：绿/品红偏移';
     if (k === 2) return '对比：明暗反差';
     if (k === 3) return '亮度：整体明暗';
     if (k === 4) return '饱和：整体浓度';
-    return '鲜艳度：优先提亮低饱和区';
+    if (k === 5) return '鲜艳度：优先提亮低饱和区';
+    // v0.59.13 / G6：黑白场与暗角。
+    if (k === 6) return '黑场：抬暗部端点，白点不动';
+    if (k === 7) return '白场：压高光端点，黑点不动';
+    if (k === 8) return '暗角：负压暗四角，正提亮四角';
+    if (k === 9) return '暗角范围：起始半径，越大越往角上靠';
+    // v0.59.16 / G6：高光 / 阴影（−100…100，0 = 中性）。
+    if (k === 10) return '高光：亮部压暗或提亮';
+    return '阴影：暗部提亮或压暗';
   }
 
-  /** 双击 / 归零按钮：回中性并提交一次。 */
+  /** 双击 / 归零按钮：回中性并提交一次。v0.59.13：暗角范围的中性是 50。 */
   private zeroGradeKnob(): void {
-    this.setGradeKnobDraft(0);
+    if (this.gradeGroup === 0 || this.gradeGroup === GRADE_GROUP_BALANCE) {
+      this.setGradeKnobDraft(neutralOf(this.gradeKnobKey()));
+    } else {
+      this.setGradeKnobDraft(0);
+    }
     this.vm.commitGrade();
   }
 
@@ -6168,10 +6694,15 @@ struct S2Editor {
     }
     if (this.gradeGroup === 1) return this.lggGroupActive(lggGroupOfKnob(this.knobIndex()));
     if (this.gradeGroup === 3) return !isNeutralHslBand(this.vm.hsl, this.knobIndex());
-    return !isNeutralGrade(this.vm.grade);
+    // v0.59.17：平衡组「重置」只判当前区的 3 个键。
+    if (this.gradeGroup === GRADE_GROUP_BALANCE) {
+      return !isNeutralBalanceZone(this.vm.grade, BALANCE_ZONES[this.knobIndex()]);
+    }
+    // v0.59.16：基础组「重置」只判基础键；平衡组另起判据，避免误清。
+    return !isNeutralGradeBase(this.vm.grade);
   }
 
-  /** 重置只作用于当前子页（基础六键 / LGG 当前组 / HSL 当前带 / 曲线当前通道）。 */
+  /** 重置只作用于当前子页（基础十二键 / LGG 当前组 / HSL 当前带 / 曲线当前通道）。 */
   private resetGradeScope(): void {
     if (!this.tapAllowed('grade:reset')) return;
     if (this.gradeGroup === GRADE_GROUP_CURVE) {
@@ -6188,9 +6719,22 @@ struct S2Editor {
       this.vm.resetHsl(this.knobIndex());
       return;
     }
+    if (this.gradeGroup === GRADE_GROUP_BALANCE) {
+      // v0.59.17：只清当前区的 3 个键（区 = 二级 chip），三次改草稿后只提交一次。
+      const zone = BALANCE_ZONES[this.knobIndex()];
+      for (let a = 0; a < BALANCE_ATTRS.length; a++) {
+        const key = balanceKeyOf(zone, BALANCE_ATTRS[a]);
+        this.vm.setGradeDraft(key, neutralOf(key));
+      }
+      this.vm.commitGrade();
+      return;
+    }
     for (let i = 0; i < GRADE_SPECS.length; i++) {
       this.vm.setGradeDraft(GRADE_SPECS[i].key as GradeKey, 0);
     }
+    // v0.59.13：暗角范围的中性是 50，不是 0——上面那一圈按 0 清完后单独把它放回 50，
+    // 两次都只改草稿，下面 commitGrade() 只提交一次（拖回 50 时 sameGrade 直接短路）。
+    this.vm.setGradeDraft('vignette_mid', 50);
     this.vm.commitGrade();
   }
 
@@ -6215,6 +6759,8 @@ struct S2Editor {
     if (kind === 7) return this.imprintSub === index;
     // v0.49.0：135 半格双帧开关（复用同一套胶囊样式）。
     if (kind === 8) return this.vm.frame.overscan_pair;
+    // v0.56.6 / FR-196：胶片品牌二级筛选（按 label 记状态，不是下标——品牌顺序由数据决定）。
+    if (kind === 9) return this.filmBrandFilter === label;
     return this.knobIndex() === index;
   }
 
@@ -6227,12 +6773,12 @@ struct S2Editor {
     Text(label)
       .fontFamily(FONT_FAMILY)
       .fontSize(PILL_FONT)
-      .fontColor(this.pillOn(kind, index, label) ? PILL_TEXT_ON : PILL_TEXT_OFF)
+      .fontColor(this.pillOn(kind, index, label) ? pillTextOn() : pillTextOff())
       .height(PILL_H)
       .padding({ left: PILL_PAD, right: PILL_PAD })
       .borderRadius(PILL_R)
-      .backgroundColor(this.pillOn(kind, index, label) ? PILL_FILL_ON : PILL_FILL_OFF)
-      .border({ width: 1, color: this.pillOn(kind, index, label) ? PILL_LINE_ON : PILL_LINE_OFF })
+      .backgroundColor(this.pillOn(kind, index, label) ? pillFillOn() : pillFillOff())
+      .border({ width: 1, color: this.pillOn(kind, index, label) ? pillLineOn() : pillLineOff() })
       .textAlign(TextAlign.Center)
       .maxLines(1)
       .opacity(disabled ? 0.4 : 1)
@@ -6254,12 +6800,12 @@ struct S2Editor {
     Text(label)
       .fontFamily(FONT_FAMILY)
       .fontSize(10)
-      .fontColor(this.pillOn(kind, index, label) ? PILL_TEXT_ON : PILL_TEXT_OFF)
+      .fontColor(this.pillOn(kind, index, label) ? pillTextOn() : pillTextOff())
       .height(PILL_H)
       .padding({ left: 7, right: 7 })
       .borderRadius(PILL_R)
-      .backgroundColor(this.pillOn(kind, index, label) ? PILL_FILL_ON : '#00000000')
-      .border({ width: 1, color: this.pillOn(kind, index, label) ? PILL_LINE_ON : PILL_LINE_OFF })
+      .backgroundColor(this.pillOn(kind, index, label) ? pillFillOn() : pillFillOff())
+      .border({ width: 1, color: this.pillOn(kind, index, label) ? pillLineOn() : pillLineOff() })
       .textAlign(TextAlign.Center)
       .maxLines(1)
       .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
@@ -6309,7 +6855,9 @@ struct S2Editor {
         rowMode: true,
         spec: this.gradeKnobSpec(),
         value: this.gradeKnobValue(),
-        neutralUi: 0,
+        // v0.59.13：暗角范围的中性是 50，不是 0——双击归零要回到该键自己的中性值。
+        neutralUi: this.gradeGroup === 0 || this.gradeGroup === GRADE_GROUP_BALANCE
+          ? neutralOf(this.gradeKnobKey()) : 0,
         valueText: this.gradeKnobValueText(),
         onDraft: (value: number) => {
           this.setGradeKnobDraft(value);
@@ -6416,6 +6964,9 @@ struct S2Editor {
       } else if (this.deckChip === CHIP_CROP) {
         // v0.46.0 / FR-131：裁切内联，参数区放取消 / 应用裁切 / 重置。
         this.cropActions()
+      } else if (this.deckChip === CHIP_PERSPECTIVE) {
+        // v0.56.0 / A2：透视内联，参数区放取消 / 应用透视 / 重置。
+        this.perspActions()
       } else if (this.deckChip === CHIP_ROTATE) {
         this.rotatePanel()
       } else {
@@ -6458,7 +7009,7 @@ struct S2Editor {
         Text(this.vm.latitudeMeasured ? '撤销测量' : '一键测量场景')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.captionSize)
-          .fontColor(this.vm.latitudeMeasured ? DARK.textPrimary : DARK.accent)
+          .fontColor(this.vm.latitudeMeasured ? DARK.textPrimary : DARK.accentInk)
         Text(this.vm.latitudeMeasured ? '恢复测量前的宽容度' : '按当前照片测宽容度，可撤销')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
@@ -6471,7 +7022,7 @@ struct S2Editor {
       Text(this.vm.latitudeBusy ? '测量中…' : (this.vm.latitudeMeasured ? '恢复' : '测量'))
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
-        .fontColor(this.vm.latitudeBusy ? DARK.textTertiary : DARK.accent)
+        .fontColor(this.vm.latitudeBusy ? DARK.textTertiary : DARK.accentInk)
     }
     .width('100%')
     .height(40)
@@ -6516,16 +7067,16 @@ struct S2Editor {
     Text(label)
       .fontFamily(FONT_FAMILY)
       .fontSize(TYPE.captionSize)
-      .fontColor(this.vm.localShape() === shape ? DARK.accent : DARK.textSecondary)
+      .fontColor(this.vm.localShape() === shape ? DARK.accentInk : DARK.textSecondary)
       .textAlign(TextAlign.Center)
       .layoutWeight(1)
       .height(36)
       .borderRadius(RADIUS.control)
       .border({
         width: 1,
-        color: this.vm.localShape() === shape ? DARK.accent : DARK.lineStrong
+        color: this.vm.localShape() === shape ? DARK.accentInk : DARK.lineStrong
       })
-      .backgroundColor(this.vm.localShape() === shape ? '#1AE8A317' : '#0FFFFFFF')
+      .backgroundColor(this.vm.localShape() === shape ? DARK.accentGhost : DARK.wash)
       .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
       .onClick(() => {
         this.vm.setLocalShape(shape);
@@ -6685,24 +7236,24 @@ struct S2Editor {
       Row({ space: 4 }) {
         SymbolGlyph($r('sys.symbol.sun_max'))
           .fontSize(12)
-          .fontColor([this.vm.frameOn('date_imprint_active') ? PILL_TEXT_ON : PILL_TEXT_OFF])
+          .fontColor([this.vm.frameOn('date_imprint_active') ? DARK.textPrimary : pillTextOff()])
         Text('开关')
           .fontFamily(FONT_FAMILY)
           .fontSize(PILL_FONT)
-          .fontColor(this.vm.frameOn('date_imprint_active') ? PILL_TEXT_ON : PILL_TEXT_OFF)
+          .fontColor(this.vm.frameOn('date_imprint_active') ? DARK.textPrimary : pillTextOff())
         Text(this.vm.frameOn('date_imprint_active') ? '开' : '关')
           .fontFamily(FONT_FAMILY)
           .fontFeature(FONT_TABULAR)
           .fontSize(9)
-          .fontColor(this.vm.frameOn('date_imprint_active') ? '#A0A0A6' : PILL_TEXT_OFF)
+          .fontColor(this.vm.frameOn('date_imprint_active') ? DARK.textTertiary : pillTextOff())
       }
       .height(PILL_H)
       .padding({ left: PILL_PAD, right: PILL_PAD })
       .borderRadius(PILL_R)
-      .backgroundColor(this.vm.frameOn('date_imprint_active') ? 'rgba(255,255,255,0.14)' : PILL_FILL_OFF)
+      .backgroundColor(this.vm.frameOn('date_imprint_active') ? DARK.wash : pillFillOff())
       .border({
         width: 1,
-        color: this.vm.frameOn('date_imprint_active') ? 'rgba(255,255,255,0.55)' : PILL_LINE_OFF
+        color: this.vm.frameOn('date_imprint_active') ? DARK.lineStrong : pillLineOff()
       })
       .alignItems(VerticalAlign.Center)
       // v0.54.0 审计：28vp 开关药丸热区外扩到 44vp。
@@ -6787,11 +7338,11 @@ struct S2Editor {
         Text('设置')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
-          .fontColor(DARK.accent)
+          .fontColor(DARK.accentInk)
           .padding({ left: SPACE.m, right: SPACE.m })
           .height(28)
           .borderRadius(RADIUS.control)
-          .border({ width: 1, color: DARK.accent })
+          .border({ width: 1, color: DARK.accentInk })
           .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
           .onClick(() => {
             if (!this.tapAllowed('imprint:inset')) return;
@@ -6841,12 +7392,12 @@ struct S2Editor {
         Text(label)
           .fontFamily(FONT_FAMILY)
           .fontSize(PILL_FONT)
-          .fontColor(selected === index ? PILL_TEXT_ON : PILL_TEXT_OFF)
+          .fontColor(selected === index ? pillTextOn() : pillTextOff())
           .height(PILL_H)
           .padding({ left: PILL_PAD, right: PILL_PAD })
           .borderRadius(PILL_R)
-          .backgroundColor(selected === index ? PILL_FILL_ON : PILL_FILL_OFF)
-          .border({ width: 1, color: selected === index ? PILL_LINE_ON : PILL_LINE_OFF })
+          .backgroundColor(selected === index ? pillFillOn() : pillFillOff())
+          .border({ width: 1, color: selected === index ? pillLineOn() : pillLineOff() })
           .textAlign(TextAlign.Center)
           .maxLines(1)
           .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
@@ -6867,21 +7418,21 @@ struct S2Editor {
       Text(this.imprintFormatName(fmt))
         .fontFamily(FONT_FAMILY)
         .fontSize(12)
-        .fontColor(this.imprintFormatOn(fmt) ? DARK.bgBase : DARK.textPrimary)
+        .fontColor(this.imprintFormatOn(fmt) ? DARK.pillText : DARK.textPrimary)
         .maxLines(1)
       Text(`${this.imprintFormatName(fmt)} · 1:${this.ratioText(fmt.ratio)}`)
         .fontFamily(FONT_FAMILY)
         .fontFeature(FONT_TABULAR)
         .fontSize(9)
-        .fontColor(this.imprintFormatOn(fmt) ? 'rgba(20,20,22,0.72)' : DARK.textTertiary)
+        .fontColor(this.imprintFormatOn(fmt) ? DARK.pillText : DARK.textTertiary)
         .maxLines(1)
     }
     .width(104)
     .height(60)
     .justifyContent(FlexAlign.Center)
     .borderRadius(RADIUS.card)
-    .backgroundColor(this.imprintFormatOn(fmt) ? '#FFFFFF' : PILL_FILL_OFF)
-    .border({ width: 1, color: this.imprintFormatOn(fmt) ? '#FFFFFF' : PILL_LINE_OFF })
+    .backgroundColor(this.imprintFormatOn(fmt) ? DARK.pillFill : pillFillOff())
+    .border({ width: 1, color: this.imprintFormatOn(fmt) ? pillLineOn() : pillLineOff() })
     .onClick(() => {
       if (!this.tapAllowed(`imprint:fmt:${index}`)) return;
       this.vm.setFrameDraft('overscan_format', fmt.id);
@@ -6950,11 +7501,11 @@ struct S2Editor {
       Text('设置')
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
-        .fontColor(DARK.accent)
+        .fontColor(DARK.accentInk)
         .padding({ left: SPACE.m, right: SPACE.m })
         .height(28)
         .borderRadius(RADIUS.control)
-        .border({ width: 1, color: DARK.accent })
+        .border({ width: 1, color: DARK.accentInk })
         .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
         .onClick(() => {
           if (!this.tapAllowed('imprint:open')) return;
@@ -6972,14 +7523,14 @@ struct S2Editor {
       .fontFamily(FONT_FAMILY)
       .fontFeature(FONT_TABULAR)
       .fontSize(TYPE.microSize)
-      .fontColor(selected ? DARK.bgBase : DARK.textPrimary)
+      .fontColor(selected ? DARK.onAccent : DARK.textPrimary)
       .maxLines(1)
       .textAlign(TextAlign.Center)
       .padding({ left: SPACE.m, right: SPACE.m })
       .height(32)
       .borderRadius(RADIUS.pill)
-      .backgroundColor(selected ? DARK.accent : 'rgba(255,255,255,0.06)')
-      .border({ width: 1, color: selected ? DARK.accent : DARK.lineStrong })
+      .backgroundColor(selected ? DARK.accent : DARK.wash)
+      .border({ width: 1, color: selected ? DARK.accentInk : DARK.lineStrong })
       .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
       .onClick(() => {
         if (!this.tapAllowed(`imprint:${label}`)) return;
@@ -6999,22 +7550,22 @@ struct S2Editor {
         .fontFamily(FONT_FAMILY)
         .fontFeature(FONT_TABULAR)
         .fontSize(TYPE.microSize)
-        .fontColor(selected ? DARK.bgBase : DARK.textPrimary)
+        .fontColor(selected ? DARK.onAccent : DARK.textPrimary)
         .maxLines(1)
         .textAlign(TextAlign.Center)
       Text(hint)
         .fontFamily(FONT_FAMILY)
         .fontSize(11)
         .lineHeight(14)
-        .fontColor(selected ? 'rgba(20,20,22,0.72)' : DARK.textTertiary)
+        .fontColor(selected ? DARK.onAccent : DARK.textTertiary)
         .maxLines(1)
         .textAlign(TextAlign.Center)
     }
     .constraintSize({ minWidth: 96 })
     .padding({ left: SPACE.s, right: SPACE.s, top: 5, bottom: 5 })
     .borderRadius(RADIUS.pill)
-    .backgroundColor(selected ? DARK.accent : 'rgba(255,255,255,0.06)')
-    .border({ width: 1, color: selected ? DARK.accent : DARK.lineStrong })
+    .backgroundColor(selected ? DARK.accent : DARK.wash)
+    .border({ width: 1, color: selected ? DARK.accentInk : DARK.lineStrong })
     // v0.54.0 审计：约 38vp 高的格式卡，热区补到 44vp。
     .responseRegion({ x: 0, y: -3, width: '100%', height: 44 })
     .onClick(() => {
@@ -7049,7 +7600,7 @@ struct S2Editor {
       Column()
         .width('100%')
         .height('100%')
-        .backgroundColor('#66000000')
+        .backgroundColor(DARK.overlay)
         .onClick(() => {
           this.imprintOpen = false;
         })
@@ -7064,7 +7615,7 @@ struct S2Editor {
           Text('完成')
             .fontFamily(FONT_FAMILY)
             .fontSize(TYPE.captionSize)
-            .fontColor(DARK.accent)
+            .fontColor(DARK.accentInk)
             .height(32)
             .padding({ left: SPACE.m, right: SPACE.m })
             .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
@@ -7181,7 +7732,7 @@ struct S2Editor {
       Column()
         .width('100%')
         .height('100%')
-        .backgroundColor('#66000000')
+        .backgroundColor(DARK.overlay)
         .onClick(() => {
           this.presetOpen = false;
         })
@@ -7201,6 +7752,8 @@ struct S2Editor {
         })
       }
       .width('100%')
+      .backgroundColor(DARK.bgRaised)
+      .borderRadius({ topLeft: RADIUS.sheetTop, topRight: RADIUS.sheetTop })
       .padding({ bottom: safeBottomInset() })
     }
     .width('100%')
@@ -7221,7 +7774,7 @@ struct S2Editor {
       Column()
         .width('100%')
         .height('100%')
-        .backgroundColor('#66000000')
+        .backgroundColor(DARK.overlay)
         .onClick(() => {
           this.materialOpen = false;
         })
@@ -7327,7 +7880,7 @@ struct S2Editor {
           : (this.exportMode === 4 ? '导出线性 DNG' : '导出 .cube'))
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.captionSize)
-          .fontColor(DARK.bgBase)
+          .fontColor(DARK.onAccent)
           .backgroundColor(DARK.accent)
           .borderRadius(RADIUS.control)
           .height(40)
@@ -7343,7 +7896,7 @@ struct S2Editor {
         SaveButton({ icon: SaveIconStyle.FULL_FILLED, text: SaveDescription.SAVE, buttonType: ButtonType.Normal })
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.captionSize)
-          .fontColor(DARK.bgBase)
+          .fontColor(DARK.onAccent)
           .backgroundColor(DARK.accent)
           .borderRadius(RADIUS.control)
           .height(44)
@@ -7378,12 +7931,12 @@ struct S2Editor {
     Text('分享当前成片')
       .fontFamily(FONT_FAMILY)
       .fontSize(TYPE.captionSize)
-      .fontColor(DARK.accent)
+      .fontColor(DARK.accentInk)
       .height(44)
       .width('100%')
       .textAlign(TextAlign.Center)
       .borderRadius(RADIUS.control)
-      .border({ width: 1, color: DARK.accent })
+      .border({ width: 1, color: DARK.accentInk })
       .margin({ top: SPACE.s })
       .onClick(() => {
         this.shareFromMenu();
@@ -7440,7 +7993,7 @@ struct S2Editor {
             .fontFamily(FONT_FAMILY)
             .fontFeature(FONT_TABULAR)
             .fontSize(TYPE.bodySize)
-            .fontColor(DARK.accent)
+            .fontColor(DARK.accentInk)
         }
         .width('100%')
 
@@ -7473,6 +8026,25 @@ struct S2Editor {
             .fontColor(DARK.textTertiary)
         }
         .width('100%')
+
+        // v0.56.6：取消导出。视觉 28vp 药丸（与 PILL 同一语言），热区外扩 44×44（§1.2）。
+        // 点击即刻收遮罩并作废在途任务（native 渲染会跑完，结果由 job 守卫丢弃，见 EditorVM#cancelExport）。
+        Text('取消')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(PILL_FONT)
+          .fontColor(pillTextOff())
+          .height(PILL_H)
+          .constraintSize({ minWidth: 64 })
+          .padding({ left: PILL_PAD, right: PILL_PAD })
+          .borderRadius(PILL_R)
+          .border({ width: 1, color: pillLineOff() })
+          .backgroundColor(pillFillOff())
+          .textAlign(TextAlign.Center)
+          .maxLines(1)
+          .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
+          .onClick(() => {
+            this.cancelExportNow();
+          })
       }
       .width(240)
       .padding(SPACE.l)
@@ -7483,7 +8055,7 @@ struct S2Editor {
     .width('100%')
     .height('100%')
     .justifyContent(FlexAlign.Center)
-    .backgroundColor('rgba(0,0,0,0.55)')
+    .backgroundColor(DARK.overlay)
     .onClick(() => {
       // 故意留空：把点击吞掉，避免导出期间误触画布/胶囊。
     })
@@ -7510,7 +8082,8 @@ struct S2Editor {
         .textAlign(TextAlign.Center)
         .padding({ left: 10, right: 10, top: 4, bottom: 4 })
         .borderRadius(RADIUS.control)
-        .backgroundColor('rgba(11,11,12,0.72)')
+        .backgroundColor(DARK.bgRaised)
+        .border({ width: 1, color: DARK.lineSubtle })
     }
     .width('100%')
     .height('100%')
@@ -7541,13 +8114,16 @@ struct S2Editor {
         .fontSize(TYPE.bodySize)
         .fontColor(DARK.textPrimary)
         .textAlign(TextAlign.Center)
-      Text(this.vm.engineDetail.length > 0 ? `缺少 Vulkan · ${this.vm.engineDetail}` : '缺少 Vulkan')
+      // v0.56.x：按 engineDetail 错误族分流（math probe ≠ 缺少 Vulkan），
+      // 分流逻辑是 model/errorText.ets 的纯函数 explainUnsupported()，Node 侧有回归。
+      Text(explainUnsupported(this.vm.engineDetail).head)
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
         .fontColor(DARK.textSecondary)
         .textAlign(TextAlign.Center)
-        .maxLines(3)
-      Text('模拟器与部分设备缺少 Vulkan 驱动，无法出图')
+        .maxLines(4)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Text(explainUnsupported(this.vm.engineDetail).note)
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
         .fontColor(DARK.textTertiary)
@@ -7589,7 +8165,7 @@ struct S2Editor {
     .alignItems(HorizontalAlign.Center)
     .padding({ left: SPACE.l, right: SPACE.l })
     .backgroundColor(DARK.bgSurface)
-    .accessibilityText('当前设备不支持引擎渲染，缺少 Vulkan')
+    .accessibilityText(explainUnsupported(this.vm.engineDetail).a11y)
   }
 
   /** 重跑一遍 openProject（引擎初始化/资源部署失败后的唯一修复路径）。 */
@@ -7618,7 +8194,9 @@ struct S2Editor {
     // v0.34.8 P0-2：读设备能力事实（`unsupportedNow`），不读一次性的 `renderState`——
     // 改材料引发的一次渲染失败不能把「本机没有 Vulkan」这句话换掉。
     if (this.vm.unsupportedNow) {
-      return '当前设备不支持引擎渲染（缺少 Vulkan）';
+      // v0.56.x：族名走 explainUnsupported 分流——真机 Maleoon 被 math probe 精度门禁拒绝时
+      // 不能再武断喊「缺少 Vulkan」（engineDetail 含 "Vulkan math probe" 的那类）。
+      return `当前设备不支持引擎渲染（${explainUnsupported(this.vm.engineDetail).family}）`;
     }
     if (this.vm.renderState === 'failed') {
       return friendlyError(this.vm.renderError);

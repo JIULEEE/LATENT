@@ -92,7 +92,7 @@ struct PrivacyPage {
         Text(PRIVACY_URL.length > 0 ? '用浏览器打开完整政策' : '政策链接未配置')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.captionSize)
-          .fontColor(PRIVACY_URL.length > 0 ? DARK.accent : DARK.textTertiary)
+          .fontColor(PRIVACY_URL.length > 0 ? DARK.accentInk : DARK.textTertiary)
           .height(44)
           .width('100%')
           .textAlign(TextAlign.Center)

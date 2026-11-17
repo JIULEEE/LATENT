@@ -1,5 +1,5 @@
 /**
- * 做什么：调色层（GRADE）的逐像素核——6 支滑杆 + LGG 三色轮（9 个数）的等价实现，以及
+ * 做什么：调色层（GRADE）的逐像素核——10 支滑杆 + LGG 三色轮（9 个数）的等价实现，以及
  *         16bit→8bit 转换与调色合并成同一趟的那个循环（`rgba16_to_rgba8`）。
  * 依赖谁：无（不依赖引擎、不依赖 NAPI、不依赖文件系统）。
  * 被谁用：`napi_init.cpp`（`RenderSample` / `write_rgba8` / `Regrade`），以及宿主侧
@@ -14,24 +14,35 @@
  * `{1+0.35t, 1-0.22g, 1-0.35t}`、对比 `(c-kPivot)*(1+k*1.2)+kPivot`、
  * 亮度 `pow(max(c,0), 1/(1+b*0.8))`、饱和 `l+(c-l)*(1+s/100)`、
  * 鲜艳度 `k = 1 + v/100*(1-clamp(chroma,0,1))`。顺序也照它：
- * gain → 对比 → 亮度 → luma → 饱和 → 鲜艳度（本版没有曝光/高光/阴影/黑白场/平衡/曲线/暗角，
- * 那几支不进 UI，所以整段跳过，不是"先算再乘 0"）。
+ * gain → 对比 → 亮度 → LGG → 黑场 → 白场 → 曲线 → luma 饱和/鲜艳度 → 4 区平衡 → HSL → 暗角。
+ * （曝光 / 高光 / 阴影 / 平衡那几支不进 UI，所以整段跳过，不是"先算再乘 0"。）
  *
  * ★ 中性必须逐字节等于不调色：`Grade::enabled == false` 时走的是**原封不动**的那条整数路径
- *   `(v + 128) >> 8`，一个 double 都不出现（锚点 A1）。
+ *   `(v + 128) >> 8`，一个 double 都不出现（锚点 A1）。v0.59.10 起该路径把 q ≥ 65408 的
+ *   结果饱和到 255（基线会截成 0，见下），q < 65408 仍逐字节相同。
  * ★ 量化只发生一次：输入是引擎给的 16bit，输出 8bit，中间没有再落盘/再量化。
  * ★ v0.41.0 加 HSL 八带：它**不是**逐通道 1D（要看 r/g/b 合起来的色相角才知属于哪一带），
  *   所以折不进 LUT，只能是 `apply_tone()` 之后、`quantise()` 之前的一小段跨通道循环
  *   （`apply_hsl()`）；24 个数全中性时 `do_hsl=false`，整段跳过（A1/A6 的快速路径）。
  * ★ v0.38.0 加 LGG（Lift/Gamma/Gain，逐通道）：这九个数是纯 1D 的，所以**折进同一张
  *   3×4096 表**（`tone_at` 尾部），内层仍是「一次采样」，没有增加每像素开销（报告 §2 有对比）。
+ * ★ v0.59.13 / G6 补上 Android 的两支：黑白场（逐通道 1D，折进同一张 LUT，在 LGG 之后、
+ *   曲线之前）与暗角（依赖像素坐标，只能在内层循环，在 HSL 之后、量化之前）。
+ *   顺序与 `view_adjust.hpp` 一致：gain → 对比 → 亮度 → LGG → 黑场 → 白场 → 曲线 →
+ *   饱和/鲜艳度 → HSL → 暗角。四项全中性时 `do_black/do_white/do_vignette` 都是 false，
+ *   内层一个 double 都不多（A1 锚点）。
  *   LGG 在量化之前、在跨通道的 luma/饱和之前；全中性时 `enabled` 仍为 false ⇒ A1 字节不变。
  * ★ 为什么最后一步要饱和到 255 而不是照抄 `(q+128)>>8` 的截断：基线的整数式在
  *   q ≥ 65408 时算出 256，`static_cast<unsigned char>` 会截成 **0**（引擎对夹到 1.0 的
  *   像素正好写 65535，见 `shaders/util.metal:127`）——这是改动前就存在的白点截断缺陷。
  *   调色会把大量像素推到 1.0 以上，若沿用截断，拉一点对比就会出现黑色麻点。
- *   所以：中性路径**原样保留**（A1 判据是字节），调色路径饱和到 255。差异见
- *   `测试报告` §5「白点」与 §7。
+ *   所以两条路径都饱和到 255。
+ * ★ v0.59.10：**中性路径现在也饱和**。它原先为了锚点 A1「与 v0.34.x 逐字节相同」
+ *   原样保留了截断，但 `io.source_direct`（v0.59.0 的默认态直出）会把源图纯白原样
+ *   透传成 65535，于是每个纯白像素在 App 里都变成纯黑——这不是"历史行为"，是缺陷。
+ *   偏离 v0.34.x 的范围**仅限 q ≥ 65408**（256 被钳到 255），q < 65408 仍然逐字节
+ *   相同（仍是 `(q+128)>>8`）。A1 的判据相应收窄为「q < 65408 不变 + 白点饱和」。
+ *   差异见 `测试报告` §5「白点」与 §7。
  */
 #pragma once
 
@@ -44,7 +55,7 @@
 
 namespace latent_grade {
 
-/** 6 支滑杆，单位都是 −100…100，0 = 中性。 */
+/** 调色参数。前 6 支与高光 / 阴影都是 −100…100（0 = 中性），后几支量纲见各自注释。 */
 struct Grade {
     double temperature = 0.0;  // 蓝 <-> 琥珀
     double tint = 0.0;         // 绿 <-> 品红
@@ -52,6 +63,37 @@ struct Grade {
     double brightness = 0.0;
     double saturation = 0.0;
     double vibrance = 0.0;
+    /**
+     * 黑白场（v0.59.13 / G6）：`0…50`，0 = 中性。
+     * 语义照 Android `view_adjust.hpp`：`black = v/100*0.3`、`c = (c-black)/max(1-black,0.05)`；
+     * 白场是镜像 `c = c/max(1-white,0.05)`。黑场只抬暗部端点、白场只压高光端点，
+     * 所以不像亮度那样整幅一起动。两者都是逐通道 1D ⇒ 折进同一张 LUT（`tone_at`）。
+     */
+    double black_point = 0.0;
+    double white_point = 0.0;
+    /**
+     * 暗角（v0.59.13 / G6）：`vignette` −100…100（负=压暗四角、正=提亮四角，0 = 中性）；
+     * `vignette_mid` 0…100 是起始半径，**中性是 50**（0.5），不是 0。
+     * 它依赖像素坐标 ⇒ 折不进 LUT，只能在 `rgba16_to_rgba8` 的内层循环里算。
+     */
+    double vignette = 0.0;
+    double vignette_mid = 50.0;
+    /**
+     * 高光 / 阴影（v0.59.16 / G6）：−100…100，0 = 中性。
+     * 照 Android `view_adjust.hpp:147-155`：阴影只抬/压 `kPivot` 以下的 toned 暗部，
+     * 高光只压/提 `kPivot` 以上的亮部；都是跨通道，折不进 LUT，只能在内层循环算。
+     */
+    double highlights = 0.0;
+    double shadows = 0.0;
+    /**
+     * 4 区色彩平衡（v0.59.17 / G6）：顺序恒为 master / shadows / midtones / highlights。
+     * `balance_hue` 是色相角 0…360 度、`balance_sat` 0…100、`balance_lum` −100…100。
+     * ★ 判中性只看 sat / lum：sat=0 时色相不改变任何像素（`cb = cos(...) * 0`），
+     *   把 hue 算进 `enabled` 会让「只拖色相」白跑 LUT 路径，反而让全中性画面差 1 LSB。
+     */
+    double balance_hue[4] = {0, 0, 0, 0};
+    double balance_sat[4] = {0, 0, 0, 0};
+    double balance_lum[4] = {0, 0, 0, 0};
     /**
      * LGG（v0.38.0 / Sprint B2-1）：逐通道的 Lift / Gamma / Gain，顺序恒为 R,G,B。
      * 量纲：lift ±0.25（0 = 抬起量 0）、gamma 0.5…2.0（1 = 不变）、gain 0.5…2.0（1 = 不变）。
@@ -95,7 +137,7 @@ struct Grade {
                         {0.0, 0.0, 0.0},
                         {0.0, 0.0, 0.0},
                         {0.0, 0.0, 0.0}};
-    /** 6 项 + LGG + 曲线 + HSL 全中性时 false：调色整段跳过（A1 就是靠这一位）。 */
+    /** 各支 + LGG + 曲线 + HSL 全中性时 false：调色整段跳过（A1 就是靠这一位）。 */
     bool enabled = false;
 
     bool neutral() const { return !enabled; }
@@ -105,7 +147,18 @@ struct Grade {
 inline void normalise(Grade* g) {
     bool on = std::fabs(g->temperature) > 1e-6 || std::fabs(g->tint) > 1e-6 ||
               std::fabs(g->contrast) > 1e-6 || std::fabs(g->brightness) > 1e-6 ||
-              std::fabs(g->saturation) > 1e-6 || std::fabs(g->vibrance) > 1e-6;
+              std::fabs(g->saturation) > 1e-6 || std::fabs(g->vibrance) > 1e-6 ||
+              std::fabs(g->black_point) > 1e-6 || std::fabs(g->white_point) > 1e-6 ||
+              std::fabs(g->vignette) > 1e-6 || std::fabs(g->highlights) > 1e-6 ||
+              std::fabs(g->shadows) > 1e-6;
+    // ★ 4 区平衡只把 sat / lum 计入判据（v0.59.17）：色相单独不为 0 时颜色量恒为 0，
+    //   画面一个字节都不会变；把它算进来只会让全中性画面走 LUT 路径并差 1 LSB。
+    for (int z = 0; z < 4 && !on; ++z) {
+        on = std::fabs(g->balance_sat[z]) > 1e-6 || std::fabs(g->balance_lum[z]) > 1e-6;
+    }
+    // ★ `vignette_mid` 不进判据：强度为 0 时起始半径没有任何作用（Android 也是
+    //   `if (a.vignette != 0.0 ...)` 才用 mid），把它算进来只会让「只拖范围」白跑一趟 LUT
+    //   路径，反而让全中性画面差出 1 LSB。
     for (int i = 0; i < 3 && !on; ++i) {
         on = std::fabs(g->lift[i]) > 1e-6 || std::fabs(g->gamma[i] - 1.0) > 1e-6 ||
              std::fabs(g->gain[i] - 1.0) > 1e-6;
@@ -121,6 +174,19 @@ inline void normalise(Grade* g) {
         for (int k = 0; k < 3 && !on; ++k) on = std::fabs(g->hsl[b][k]) > 1e-6;
     }
     g->enabled = on;
+}
+
+/**
+ * NAPI `read_grade()` 的可选前缀长度（v0.59.17 / G6）。
+ * 6 = 老调用方（前 6 支），10 = v0.59.13（+ 黑白场 / 暗角），12 = v0.59.16（+ 高光 / 阴影），
+ * 24 = v0.59.17（+ 4 区色彩平衡 12 项）。
+ * 只认这四个长度，多传的尾巴一律忽略——保证旧 6 / 10 / 12 数调用逐字节不变。
+ */
+inline uint32_t grade_take(uint32_t n) {
+    if (n >= 24) return 24;
+    if (n >= 12) return 12;
+    if (n >= 10) return 10;
+    return 6;
 }
 
 namespace detail {
@@ -203,6 +269,48 @@ struct Tap {
     bool do_vib = false;
     bool do_sat = false;  // saturation != 1 或 vibrance != 0 时才需要算 luma
     /**
+     * 黑白场（v0.59.13 / G6）：都是逐通道 1D，折进 LUT。`do_black` / `do_white` 全中性时为 false，
+     * `tone_at` 里那两行整段不执行（A1 的字节判据因此不受影响）。
+     */
+    double black = 0.0;   // 已 /100*0.3
+    double white = 0.0;   // 已 /100*0.3
+    bool do_black = false;
+    bool do_white = false;
+    /**
+     * 暗角（v0.59.13 / G6）：只能在内层循环算。`do_vignette` 为 false 时整段跳过；
+     * `vig_lo` 是起始半径（`vignette_mid/100*1.2`），`vig_hi` 恒 1.5，`vig_k` 是强度（`vignette/100`）。
+     */
+    double vig_lo = 0.6;
+    double vig_hi = 1.5;
+    double vig_k = 0.0;
+    bool do_vignette = false;
+    /**
+     * 高光 / 阴影（v0.59.16 / G6）：已 /100。两者全中性时 false，内层整段跳过（A1 不受影响）。
+     */
+    double shadow = 0.0;
+    double highlight = 0.0;
+    bool do_shadow = false;
+    bool do_highlight = false;
+    /**
+     * 4 区色彩平衡（v0.59.17 / G6）：`cb[z][c]` 已乘过量纲（sat/100×0.25 的余弦加权），
+     * `cb_lum[z]` 是 lum/100×0.25。全中性时 `do_balance=false`，内层整段跳过。
+     */
+    double cb[4][3] = {};
+    double cb_lum[4] = {0, 0, 0, 0};
+    /**
+     * 上面四个数组的**代数等价折叠**（v0.59.17）：内层用 `wm = 1-ws-wh` 把中间调折成常数项，
+     * 每通道从「master + sh*ws + mid*wm + hi*wh」的 3 次乘法降到 2 次：
+     * `base = master + mid`、`sm = sh - mid`、`hm = hi - mid`，内层只算 `base + sm*ws + hm*wh`。
+     * 结果与直写公式在浮点上只差 ~1e-16（远小于 1 LSB），但 3400 档少 ~8 次乘法/像素。
+     */
+    double cb_base[3] = {0, 0, 0};
+    double cb_sm[3] = {0, 0, 0};
+    double cb_hm[3] = {0, 0, 0};
+    double lum_base = 1.0;
+    double lum_sm = 0.0;
+    double lum_hm = 0.0;
+    bool do_balance = false;
+    /**
      * HSL 八带的 Tap 形态（已换算成内层直接可用的量，省掉每像素的除法）：
      * `hsl_dh` 度、`hsl_ds` 比例（sat/100）、`hsl_dl` 明度偏移（lum/100 × 0.35）。
      */
@@ -248,6 +356,42 @@ inline Tap make_tap(const Grade& a) {
     t.do_bright = a.brightness != 0.0;
     t.do_vib = a.vibrance != 0.0;
     t.do_sat = t.saturation != 1.0 || t.do_vib;
+    // 黑白场（v0.59.13）：量纲在 native 边界已夹过，这里再夹一次（宿主测试直接构造 Grade）。
+    t.black = std::clamp(a.black_point, 0.0, 50.0) / 100.0 * 0.3;
+    t.white = std::clamp(a.white_point, 0.0, 50.0) / 100.0 * 0.3;
+    t.do_black = t.black > 0.0;
+    t.do_white = t.white > 0.0;
+    // 高光 / 阴影（v0.59.16）：量纲在这里再夹一次（宿主测试直接构造 Grade）。
+    t.shadow = std::clamp(a.shadows, -100.0, 100.0) / 100.0;
+    t.highlight = std::clamp(a.highlights, -100.0, 100.0) / 100.0;
+    t.do_shadow = std::fabs(t.shadow) > 1e-9;
+    t.do_highlight = std::fabs(t.highlight) > 1e-9;
+    // 暗角：`vignette_mid` 的中性是 50（0.5），不是 0；`vignette` 的中性是 0。
+    const double vig = std::clamp(a.vignette, -100.0, 100.0);
+    const double vig_mid = std::clamp(a.vignette_mid, 0.0, 100.0);
+    t.vig_k = vig / 100.0;
+    t.vig_lo = vig_mid / 100.0 * 1.2;
+    t.do_vignette = std::fabs(vig) > 1e-6;
+    // 4 区色彩平衡（v0.59.17）：色相按 120° 均分三通道，饱和 / 明暗在这里乘好量纲。
+    // ★ 只认 sat > 0 或 lum != 0 为「开了」；hue 单独不为 0 不改变任何像素（见 `normalise`）。
+    constexpr double kPi = 3.14159265358979323846;
+    for (int z = 0; z < 4; ++z) {
+        const double hue = std::clamp(a.balance_hue[z], 0.0, 360.0) * kPi / 180.0;
+        const double sat = std::clamp(a.balance_sat[z], 0.0, 100.0) / 100.0 * 0.25;
+        const double lum = std::clamp(a.balance_lum[z], -100.0, 100.0) / 100.0 * 0.25;
+        for (int c = 0; c < 3; ++c) t.cb[z][c] = std::cos(hue - 2.0 * kPi * c / 3.0) * sat;
+        t.cb_lum[z] = lum;
+        t.do_balance = t.do_balance || sat > 1e-9 || std::fabs(lum) > 1e-9;
+    }
+    // 折叠成常数项（见 Tap 注释）：base = master + mid、sm = shadows - mid、hm = highlights - mid。
+    for (int c = 0; c < 3; ++c) {
+        t.cb_base[c] = t.cb[0][c] + t.cb[2][c];
+        t.cb_sm[c] = t.cb[1][c] - t.cb[2][c];
+        t.cb_hm[c] = t.cb[3][c] - t.cb[2][c];
+    }
+    t.lum_base = 1.0 + t.cb_lum[0] + t.cb_lum[2];
+    t.lum_sm = t.cb_lum[1] - t.cb_lum[2];
+    t.lum_hm = t.cb_lum[3] - t.cb_lum[2];
     for (int i = 0; i < 3; ++i) {
         t.lift[i] = a.lift[i];
         t.gamma[i] = a.gamma[i];
@@ -309,6 +453,10 @@ inline double tone_at(double c, const Tap& t, int channel) {
     if (t.do_lift) c = c + t.lift[channel] * (1.0 - c);
     if (t.do_gamma) c = std::pow(std::max(c, 0.0), 1.0 / t.gamma[channel]);
     if (t.do_gain) c *= t.gain_lgg[channel];
+    // 黑白场（v0.59.13 / G6）：顺序与 Android `view_adjust.hpp` 一致——LGG 之后、曲线之前。
+    // 黑场只移动下限（白点留在 1），白场是镜像（黑点留在 0），所以不像亮度那样整幅一起动。
+    if (t.do_black) c = (c - t.black) / std::max(1.0 - t.black, 0.05);
+    if (t.do_white) c = c / std::max(1.0 - t.white, 0.05);
     return c;
 }
 
@@ -402,6 +550,61 @@ inline void apply_tone(double& cr, double& cg, double& cb, const Tap& t) {
         cr = l + (cr - l) * k;
         cg = l + (cg - l) * k;
         cb = l + (cb - l) * k;
+    }
+}
+
+/**
+ * 4 区色彩平衡（v0.59.17 / G6）。照 Android `view_adjust.hpp:183-195`：
+ * 按 `apply_tone` 之后的 luma 映射成 0…1 的 toned 坐标，阴影权重 `(1−x)²`、高光 `x²`、
+ * 中间调取剩余权重；master 直接叠加、不乘权重。色相用 120° 均分的余弦环（`cb` 已在
+ * `make_tap` 里算好），明暗是整通道的乘子。
+ * ★ 顺序在 `apply_tone` 之后、`apply_hsl` 之前：Android 也是先饱和/鲜艳度、再平衡、
+ *   再曲线/HSL；用 tone 后的 luma 才和参考实现一致。
+ * ★ 全中性时 `do_balance=false`，连 luma 都不算（A1 逐字节不变）。
+ */
+inline void apply_balance(double& cr, double& cg, double& cb, const Tap& t, double l) {
+    if (!t.do_balance) return;
+    const double lt = l <= kPivot ? 0.5 * l / kPivot : 0.5 + 0.5 * (l - kPivot) / (1.0 - kPivot);
+    const double ls = std::clamp(lt, 0.0, 1.0);
+    const double ws = (1.0 - ls) * (1.0 - ls);
+    const double wh = ls * ls;
+    // 原式：wm = max(1-ws-wh,0)，值 = master + sh*ws + mid*wm + hi*wh。
+    // 展开 wm 后 = (master+mid) + (sh-mid)*ws + (hi-mid)*wh；`cb_base/cb_sm/cb_hm` 是这四项的
+    // 预折叠（`make_tap`），内层少一半乘法，结果只差 ~1e-16。
+    const double k = t.lum_base + t.lum_sm * ws + t.lum_hm * wh;
+    cr = (cr + t.cb_base[0] + t.cb_sm[0] * ws + t.cb_hm[0] * wh) * k;
+    cg = (cg + t.cb_base[1] + t.cb_sm[1] * ws + t.cb_hm[1] * wh) * k;
+    cb = (cb + t.cb_base[2] + t.cb_sm[2] * ws + t.cb_hm[2] * wh) * k;
+}
+
+/**
+ * 高光 / 阴影（v0.59.16 / G6）。照 Android `view_adjust.hpp:147-155`：
+ * 先把 luma 映射成「以 `kPivot` 为分界的 toned 坐标」，阴影权重 `(1−toned)²` 只作用于暗部，
+ * 高光权重 `toned²` 只作用于亮部。正向都是往白推（`c += k(1−c)`），负向往黑拉（`c += k·c`）。
+ * ★ 它必须放在 LUT 之后、`apply_tone`（饱和 / 鲜艳度）之前：LUT 是逐通道 1D，
+ *   而这里的权重依赖三通道合成的 luma，折不进去；先调影调再动饱和，饱和才以新亮度为轴。
+ * ★ 全中性时 `do_shadow/do_highlight` 都是 false，内层连 luma 都不算（A1 逐字节不变）。
+ */
+inline void apply_shadow_highlight(double& cr, double& cg, double& cb, const Tap& t, double l) {
+    if (!t.do_shadow && !t.do_highlight) return;
+    const double toned = l <= kPivot ? 0.5 * l / kPivot : 0.5 + 0.5 * (l - kPivot) / (1.0 - kPivot);
+    if (t.do_shadow) {
+        const double k = t.shadow * 0.25 * (1.0 - toned) * (1.0 - toned);
+        cr += k * (1.0 - cr);
+        cg += k * (1.0 - cg);
+        cb += k * (1.0 - cb);
+    }
+    if (t.do_highlight) {
+        const double k = t.highlight * 0.45 * toned * toned;
+        if (t.highlight > 0.0) {
+            cr += k * (1.0 - cr);
+            cg += k * (1.0 - cg);
+            cb += k * (1.0 - cb);
+        } else {
+            cr += k * cr;
+            cg += k * cg;
+            cb += k * cb;
+        }
     }
 }
 
@@ -515,6 +718,33 @@ inline void apply_hsl(double& cr, double& cg, double& cb, const Tap& t) {
 }
 
 /**
+ * 暗角（v0.59.13 / G6）。公式与 Android `view_adjust.hpp:207-218` 逐行相同：
+ * `u=(x+0.5)/w, v=(y+0.5)/h, dx=(u−0.5)·2, dy=(v−0.5)·2, r=√(dx²+dy²)`,
+ * `lo = vignette_mid/100·1.2, hi = 1.5`, `f = clamp((r−lo)/(hi−lo),0,1)`，再 smoothstep，
+ * `k = 1 + vignette/100·f·0.9`，三通道乘 k。
+ * ★ 为什么只能在内层：它要看像素坐标，折不进 1D LUT。
+ * ★ 全中性（`vignette == 0`）时 `do_vignette == false`，这段整段不执行（A1 一个 double 都不多）。
+ * ★ 变量名故意避开内层的 `v`（那是 16bit 像素值），这里用 `u` / `vv`。
+ */
+inline void apply_vignette(double& cr, double& cg, double& cb, uint32_t x, uint32_t y, uint32_t w,
+                           uint32_t h, const Tap& t) {
+    if (!t.do_vignette) return;
+    if (w == 0 || h == 0) return;
+    const double u = (double(x) + 0.5) / double(w);
+    const double vv = (double(y) + 0.5) / double(h);
+    const double dx = (u - 0.5) * 2.0;
+    const double dy = (vv - 0.5) * 2.0;
+    const double r = std::sqrt(dx * dx + dy * dy);
+    double f = (r - t.vig_lo) / std::max(t.vig_hi - t.vig_lo, 1e-6);
+    f = std::clamp(f, 0.0, 1.0);
+    f = f * f * (3.0 - 2.0 * f);  // smoothstep
+    const double k = 1.0 + t.vig_k * f * 0.9;
+    cr *= k;
+    cg *= k;
+    cb *= k;
+}
+
+/**
  * 量化：先到 0…65535 的整数，再 `(q + 128) >> 8`——与既有路径**同一算术**，
  * 只把最后的 8bit 结果饱和到 255（见文件头「白点」说明）。
  * ★ 故意不用 `(v*255+0.5)`：中性路径走的是整数版，两条路必须是同一个舍入。
@@ -524,6 +754,17 @@ inline unsigned char quantise(double v) {
     if (v > 1.0) v = 1.0;
     const unsigned q = static_cast<unsigned>(v * 65535.0 + 0.5);
     const unsigned v8 = (q + 128u) >> 8;
+    return static_cast<unsigned char>(v8 > 255u ? 255u : v8);
+}
+
+/**
+ * 中性路径的整数量化（v0.59.10）：与 `quantise()` 同一算术，但输入已经是 16bit 整数。
+ * ★ `(q+128)>>8` 在 q ≥ 65408 时得 256，直接 cast 成 u8 就是 0；这里钳到 255。
+ *   q < 65408 时 `(q+128)>>8 ≤ 255`，钳位不改变任何字节——所以 A1 的「逐字节相同」
+ *   在 q < 65408 上仍然成立，只是白点从「黑」变成「白」。
+ */
+inline unsigned char quantise_u16(uint16_t q) {
+    const unsigned v8 = (unsigned(q) + 128u) >> 8;
     return static_cast<unsigned char>(v8 > 255u ? 255u : v8);
 }
 
@@ -540,14 +781,16 @@ inline void rgba16_to_rgba8(const uint16_t* src, uint32_t src_stride_px, uint32_
                             const Grade& g, unsigned char* dst) {
     const uint32_t stride = src_stride_px > 0 ? src_stride_px : w;
     if (!g.enabled) {
-        // ★ A1：这一段与 v0.34.x 的 `write_rgba8` 一字不差（含行尾填充不参与、alpha=255）。
+        // ★ A1：q < 65408 时与 v0.34.x 的 `write_rgba8` 逐字节相同（含行尾填充不参与、
+        //   alpha=255）。唯一的偏离是 q ≥ 65408：基线截成 0，这里饱和到 255（v0.59.10
+        //   修的白点缺陷，见文件头）。
         for (uint32_t y = 0; y < h; ++y) {
             const uint16_t* srow = src + size_t(y) * stride * 4;
             unsigned char* drow = dst + size_t(y) * w * 4;
             for (uint32_t x = 0; x < w; ++x) {
-                drow[x * 4 + 0] = static_cast<unsigned char>((srow[x * 4 + 0] + 128) >> 8);
-                drow[x * 4 + 1] = static_cast<unsigned char>((srow[x * 4 + 1] + 128) >> 8);
-                drow[x * 4 + 2] = static_cast<unsigned char>((srow[x * 4 + 2] + 128) >> 8);
+                drow[x * 4 + 0] = detail::quantise_u16(srow[x * 4 + 0]);
+                drow[x * 4 + 1] = detail::quantise_u16(srow[x * 4 + 1]);
+                drow[x * 4 + 2] = detail::quantise_u16(srow[x * 4 + 2]);
                 drow[x * 4 + 3] = 255;
             }
         }
@@ -572,9 +815,21 @@ inline void rgba16_to_rgba8(const uint16_t* src, uint32_t src_stride_px, uint32_
                 double c0 = lut.c[0][srow[x * 4 + 0] >> kShift];
                 double c1 = lut.c[1][srow[x * 4 + 1] >> kShift];
                 double c2 = lut.c[2][srow[x * 4 + 2] >> kShift];
+                // 高光 / 阴影（v0.59.16 / G6）：顺序 = LUT → 阴影/高光 → apply_tone → 平衡 → HSL → 暗角。
+                // 全中性时这次 bool 判断直接跳过，连 luma 都不算（A1 逐字节不变）。
+                if (tap.do_shadow || tap.do_highlight) {
+                    detail::apply_shadow_highlight(c0, c1, c2, tap, detail::luma(c0, c1, c2));
+                }
                 detail::apply_tone(c0, c1, c2, tap);
+                // 4 区色彩平衡（v0.59.17 / G6）：用 apply_tone 之后的 luma（照 Android）。
+                // 全中性时 do_balance=false，这次判断直接跳过，连 luma 都不算。
+                if (tap.do_balance) {
+                    detail::apply_balance(c0, c1, c2, tap, detail::luma(c0, c1, c2));
+                }
                 // HSL 八带（v0.41.0）：全中性时 do_hsl=false，这一行是一次 bool 判断就返回。
                 detail::apply_hsl(c0, c1, c2, tap);
+                // 暗角（v0.59.13 / G6）：顺序与 Android 一致——HSL 之后、量化之前。
+                detail::apply_vignette(c0, c1, c2, x, y, w, h, tap);
                 drow[x * 4 + 0] = detail::quantise(c0);
                 drow[x * 4 + 1] = detail::quantise(c1);
                 drow[x * 4 + 2] = detail::quantise(c2);

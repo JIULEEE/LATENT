@@ -596,8 +596,11 @@ napi_value RenderSample(napi_env env, napi_callback_info info) {
 // 等价）+ 按行分带 `std::thread`（上限 4）。缓冲由 `LinearLease` 持久持有，
 // 这里不再每次 `new`/`delete`（v0.49.2 / P-A）。
 
-// 6 支滑杆：temperature, tint, contrast, brightness, saturation, vibrance。
-// 缺参数 / 不是数组 / 不足 6 个数 = 中性（老调用方一个都不用改）。
+// 调色数组：temperature, tint, contrast, brightness, saturation, vibrance（必填 6 个），
+// 后面可选 black_point, white_point, vignette, vignette_mid（v0.59.13 / G6），
+// 再可选 highlights, shadows（v0.59.16 / G6），
+// 再可选 4 区平衡 12 个（v0.59.17 / G6：hue, sat, lum × master/shadows/midtones/highlights）。
+// 缺参数 / 不是数组 / 不足 6 个数 = 中性（老调用方一个都不用改）；6…9 / 10…11 / 12…23 个数 = 缺失键中性。
 // ★ 不写进 `spk_set_params`：引擎没有这些键，upstream 也不许改（FR-104③）。
 bool read_grade(napi_env env, napi_value arg, latent_grade::Grade* out) {
     *out = latent_grade::Grade();
@@ -607,8 +610,16 @@ bool read_grade(napi_env env, napi_value arg, latent_grade::Grade* out) {
     uint32_t n = 0;
     napi_get_array_length(env, arg, &n);
     if (n < 6) return false;
-    double v[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    for (uint32_t i = 0; i < 6; ++i) {
+    // v0.59.13 / G6：从「恰好 6 个」扩成「至少 6 个，可选 10 个」；
+    // v0.59.16 再扩到可选 12 个（下标 10/11 = highlights, shadows）；
+    // v0.59.17 再扩到可选 24 个（下标 12…23 = 4 区平衡，顺序 master/shadows/midtones/highlights）。
+    // 下标 6…9 是 black_point, white_point, vignette, vignette_mid（= `GRADE_KEYS` 的尾巴）。
+    // 只传 6 / 10 / 12 个数的旧调用方一个字节都不变（多出的键保持中性），
+    // 所以 `render` / `regrade` / `gradeRgba8` 的签名不用动。
+    const uint32_t take = latent_grade::grade_take(n);
+    double v[24] = {};
+    v[9] = 50.0;  // vignette_mid 的中性是 50，不是 0
+    for (uint32_t i = 0; i < take; ++i) {
         napi_value item = nullptr;
         napi_valuetype type = napi_undefined;
         if (napi_get_element(env, arg, i, &item) != napi_ok || item == nullptr) return false;
@@ -623,6 +634,26 @@ bool read_grade(napi_env env, napi_value arg, latent_grade::Grade* out) {
     out->brightness = v[3];
     out->saturation = v[4];
     out->vibrance = v[5];
+    if (take >= 10u) {
+        // 量纲在这里再夹一次（NAPI 是公共边界，不能只靠 ArkTS 夹）。
+        out->black_point = std::clamp(v[6], 0.0, 50.0);
+        out->white_point = std::clamp(v[7], 0.0, 50.0);
+        out->vignette = std::clamp(v[8], -100.0, 100.0);
+        out->vignette_mid = std::clamp(v[9], 0.0, 100.0);
+    }
+    if (take >= 12u) {
+        // v0.59.16 / G6：高光 / 阴影（−100…100，0 = 中性）。
+        out->highlights = std::clamp(v[10], -100.0, 100.0);
+        out->shadows = std::clamp(v[11], -100.0, 100.0);
+    }
+    if (take >= 24u) {
+        // v0.59.17 / G6：4 区色彩平衡（色相 0…360 / 饱和 0…100 / 明暗 −100…100）。
+        for (int z = 0; z < 4; ++z) {
+            out->balance_hue[z] = std::clamp(v[12 + z * 3 + 0], 0.0, 360.0);
+            out->balance_sat[z] = std::clamp(v[12 + z * 3 + 1], 0.0, 100.0);
+            out->balance_lum[z] = std::clamp(v[12 + z * 3 + 2], -100.0, 100.0);
+        }
+    }
     latent_grade::normalise(out);
     return true;
 }
@@ -1770,7 +1801,7 @@ napi_value Regrade(napi_env env, napi_callback_info info) {
     latent_grade::Grade grade;
     if (!read_grade(env, args[2], &grade)) {
         return make_string(env,
-            "{\"ok\":false,\"stage\":\"args\",\"error\":\"grade must be 6 numbers\"}");
+            "{\"ok\":false,\"stage\":\"args\",\"error\":\"grade must be at least 6 numbers\"}");
     }
     // 第 5 参是 LGG 9 个数（可缺），第 6 参是曲线 20 个数（可缺）。
     // 缺省 = 中性，与 v0.37.0 / v0.38.0 的调用方完全一致。
@@ -1888,7 +1919,7 @@ napi_value GradeRgba8(napi_env env, napi_callback_info info) {
     latent_grade::Grade grade;
     if (!read_grade(env, args[3], &grade)) {
         return make_string(env,
-            "{\"ok\":false,\"stage\":\"args\",\"error\":\"grade must be 6 numbers\"}");
+            "{\"ok\":false,\"stage\":\"args\",\"error\":\"grade must be at least 6 numbers\"}");
     }
     if (argc >= 5) read_lgg(env, args[4], &grade);
     if (argc >= 6) read_curves(env, args[5], &grade);

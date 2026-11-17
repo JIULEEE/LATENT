@@ -8,23 +8,29 @@
  * - 市场详情一次只渲一张（单槽 pending）；配方页一次要渲 7 张，所以这里是**任务队列**，
  *   按请求顺序串行跑，每张渲完立刻回调（卡片逐个出图，不阻塞整页）。
  * - 失败**不返回空**：把内置样张原图复制成 `_fallback.jpg` 返回，卡片至少不是白块。
- * - 缓存键 = 配方正文 JSON + 样张 id + 实现版本，正文改一个字就重渲。
+ * - 缓存键 = 配方**可见字段**的确定性投影 + 样张 id + 实现版本；不含创建/更新时间与源图尺寸。
  */
 import { normalizeSpace } from '../model/colorSpace';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { closeSession, engineStatusAsync, initEngine, openSession, renderSession, setSessionParams } from './engineService';
+import { pairCanvasRgba } from './pairCompose';
 import { DEFAULT_FILM_ID, defaultPaperFor, findFilm, isCompatible, findPaper } from '../model/materials';
 import { PreparedImage, prepareImage } from './imageService';
-import { frameForEngine, NEUTRAL_FRAME, normalizeFrame, frameJson, FRAME_FORMATS, FrameFormat, FrameParams } from '../model/frameParams';
+import { frameForEngine, NEUTRAL_FRAME, normalizeFrame, frameJson, frameGateRatio, FrameParams } from '../model/frameParams';
 import { geometryJson, isNeutralGeometry, parseGeometry } from '../model/geometryParams';
+import type { GeometryParams } from '../model/geometryParams';
 import { localJson, normalizeLocalAdjust } from '../model/localAdjust';
+import type { LocalAdjustParams } from '../model/localAdjust';
 import { FILTER_SHIFT_SCALE } from '../model/printParams';
+import type { PrintParams } from '../model/printParams';
 import { sessionPrintJson } from '../model/batchMath';
 import { PreviewFile, pickPresetPreview } from '../model/previewCache';
 import { NEUTRAL_SHOOT, normalizeShoot, shootJson } from '../model/shootParams';
+import type { ShootParams } from '../model/shootParams';
 import { parseCurves, parseGrade, parseHsl, parseLgg, curveToArray, gradeToArray, hslToArray, lggToArray } from '../model/gradeParams';
+import type { CurvesParams, GradeParams, HslParams, LggParams } from '../model/gradeParams';
 import { PresetBody } from '../model/preset';
 import { ensureResourcesAsync } from './resourceService';
 import { LogService } from './logService';
@@ -38,7 +44,16 @@ const SOURCE_EDGE = 320;
 const PREVIEW_PARAM_LONG_EDGE = 800;
 const JPEG_QUALITY = 85;
 const SAMPLE_RAWFILE = 'sample/default_scene.jpg';
-const CACHE_VERSION = 'v1';
+/**
+ * v4：缓存键改用 `previewKeyBody()` 的投影（见下方），不再包含 createdAt / updatedAt /
+ * sourceWidth / sourceHeight / sourceBits。官方配方 JSON 没有时间戳，`normalizePresetBody`
+ * 每次解析都用 `Date.now()` 补，整份 body 入键会让同一配方每次启动都得到新键：15 张缩略图
+ * 全部重渲、旧图被 prune。v3 的磁盘键因此全部作废，升级后重渲一次。
+ * v3：反转片开始下发 scan_film=true（v0.59.12）。旧缓存是用「负片→相纸」渲出的
+ * 过曝橙红图，而缓存键只看配方正文，升级后正文没变就会命中旧图、永远不重渲。
+ * 升版本让旧缓存变成 stale 占位并重渲。v2：135 半格双帧预览按单片门裁切修复。
+ */
+const CACHE_VERSION = 'v4';
 
 export interface PresetPreviewResult {
   /** 请求时带的键（官方配方 id / 我的配方 id），供 UI 对号入座。 */
@@ -87,6 +102,25 @@ interface CachedEntry {
   height: number;
 }
 
+/**
+ * 预览缓存键的投影：只保留真正参与 320px 样张渲染的 12 个字段。
+ * 刻意不含 createdAt / updatedAt / sourceWidth / sourceHeight / sourceBits（见 `previewKeyBody`）。
+ */
+interface PreviewKeyBody {
+  schema: number;
+  filmId: string;
+  paperId: string;
+  print?: PrintParams;
+  shoot?: ShootParams;
+  frame?: FrameParams;
+  grade?: GradeParams;
+  lgg?: LggParams;
+  curves?: CurvesParams;
+  hsl?: HslParams;
+  geometry?: GeometryParams;
+  localAdjust?: LocalAdjustParams;
+}
+
 function messageOf(error: Object): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -101,13 +135,70 @@ function shortHash(text: string): string {
   return hash.toString(16).padStart(8, '0');
 }
 
-/** 片门比例（宽/高）；`FRAME_FORMATS.ratio` 是 高/宽。 */
-function frameCropRatio(frameId: string): number {
-  for (let i = 0; i < FRAME_FORMATS.length; i++) {
-    const fmt: FrameFormat = FRAME_FORMATS[i];
-    if (fmt.id === frameId && fmt.ratio > 0) return 1 / fmt.ratio;
+/**
+ * 缓存键用的确定性序列化：对象键名递归排序，数组保持原顺序，undefined 键按
+ * `JSON.stringify` 的语义跳过。
+ * 为什么不能直接 `JSON.stringify(obj)`：对象键的顺序取决于构造顺序，同一份参数
+ * 换个构造路径就会得到不同字符串；缓存键必须是「同值 = 同键」。
+ */
+function canonicalJson(value: Object | null | undefined): string {
+  if (value === null || value === undefined) return 'null';
+  if (Array.isArray(value)) {
+    const list = value as Object[];
+    const items: string[] = [];
+    for (let i = 0; i < list.length; i++) items.push(canonicalJson(list[i]));
+    return `[${items.join(',')}]`;
   }
-  return 0;
+  const kind = typeof value;
+  if (kind === 'string' || kind === 'number' || kind === 'boolean') {
+    return JSON.stringify(value) as string;
+  }
+  const record = value as Record<string, Object | null | undefined>;
+  const keys = Object.keys(record).sort();
+  const parts: string[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const child = record[keys[i]];
+    if (child === undefined) continue;
+    parts.push(`${JSON.stringify(keys[i])}:${canonicalJson(child)}`);
+  }
+  return `{${parts.join(',')}}`;
+}
+
+/**
+ * 预览缓存键投影：只包含真正影响 320px 样张出图的 12 个字段。
+ * 为什么不能直接 `JSON.stringify(body)`：
+ * - 官方配方 JSON（rawfile/presets/official.json）没有 createdAt/updatedAt，
+ *   `normalizePresetBody` 每次解析都用 `Date.now()` 补；把整份 body 算进键，
+ *   同一配方每次启动都会得到新键 → 15 张缩略图全部重渲、旧图被 prune。
+ * - sourceWidth/sourceHeight/sourceBits 只是源图元数据，样张固定走内置样张，不参与渲染。
+ * 投影后的对象再交给 `canonicalJson` 递归排序，避免字段构造顺序影响键值。
+ */
+export function previewKeyBody(body: PresetBody): string {
+  const projected: PreviewKeyBody = {
+    schema: body.schema,
+    filmId: body.filmId,
+    paperId: body.paperId,
+    print: body.print,
+    shoot: body.shoot,
+    frame: body.frame,
+    grade: body.grade,
+    lgg: body.lgg,
+    curves: body.curves,
+    hsl: body.hsl,
+    geometry: body.geometry,
+    localAdjust: body.localAdjust
+  };
+  return canonicalJson(projected);
+}
+
+/**
+ * 片门裁切比例（宽/高）。必须走 `frameGateRatio`：135 半格双帧（pair）的整幅是
+ * 37:24，不是单片门的 24:18；只按 `FRAME_FORMATS.ratio` 会裁出 24:18 的画幅，
+ * 引擎直接拒渲染（`a 284 x 214 frame is not the 135_half gate's shape (37 x 24)`）。
+ */
+function frameCropRatio(frameId: string, pair: boolean): number {
+  const ratio = frameGateRatio(frameId, pair);
+  return ratio > 0 ? 1 / ratio : 0;
 }
 
 /** 居中裁到 `ratio = 宽/高`（取偶）；已经同形时原样返回。 */
@@ -221,9 +312,29 @@ class PresetPreviewService {
     this.holders.clear();
   }
 
-  /** M6：卡片 onError 时作废该 key 的内存缓存（坏文件不校验大小/内容，必须干掉重渲）。 */
+  /**
+   * M6：卡片 onError 时作废该 key 的内存**和磁盘**缓存（坏文件可能 >1 KB，
+   * `usable()` 只拦得住 0 字节/半张；不删盘上文件的话下次 `preview()` 仍走
+   * `disk-hit` 把同一张坏图塞回来，onError 会被无限触发）。
+   */
   invalidate(key: string): void {
     this.paths.delete(key);
+    if (this.dir.length === 0) return;
+    let names: string[] = [];
+    try {
+      names = fs.listFileSync(this.dir);
+    } catch (error) {
+      return;
+    }
+    // 复用严格文件名解析：`abc` 不会误删 `abc_def_…` 的图。
+    const pick = pickPresetPreview(names, safeKey(key), '');
+    for (let i = 0; i < pick.stale.length; i++) {
+      try {
+        fs.unlinkSync(`${this.dir}/${pick.stale[i].name}`);
+      } catch (error) {
+        // 删不掉不影响下次重渲
+      }
+    }
   }
 
   dispose(): void {
@@ -261,9 +372,19 @@ class PresetPreviewService {
       if (film === null) throw new Error(`unknown film ${task.body.filmId}`);
       const printId = paper !== null && isCompatible(film, paper)
         ? paper.id : defaultPaperFor(film).id;
-      // 片门要按门比例裁，否则引擎拒渲染。
-      const small = frame.overscan_active
-        ? cropPrepared(base, frameCropRatio(frame.overscan_format)) : base;
+      // 片门要按门比例裁，否则引擎拒渲染（overscan 形状闸）。
+      // 135 半格双帧是例外：必须走 `pairCanvasRgba` 拼成 37:24（与编辑器/批量同一入口）。
+      // 只把单张图裁成 37:24 虽然能过形状闸，但引擎会把一张照片切成左右两扇「错位窗」。
+      let small = base;
+      if (frame.overscan_active) {
+        if (frame.overscan_pair && frame.overscan_format === '135_half') {
+          const paired = pairCanvasRgba(base);
+          small = paired !== null
+            ? paired : cropPrepared(base, frameCropRatio(frame.overscan_format, true));
+        } else {
+          small = cropPrepared(base, frameCropRatio(frame.overscan_format, frame.overscan_pair));
+        }
+      }
       try {
         fs.mkdirSync(this.dir, true);
       } catch (error) {
@@ -461,9 +582,12 @@ class PresetPreviewService {
     LogService.append(this.logPath, TAG, `engine init resources=${this.resourcesDir}`);
   }
 
-  /** 正文指纹：正文或实现版本改动后旧图自然失配。 */
+  /**
+   * 正文指纹：只对预览真正用到的字段做确定性投影（不含时间戳 / 源图尺寸）。
+   * 正文里影响出图的字段或实现版本改动后，旧图自然失配。
+   */
   private bodyHash(key: string, body: PresetBody): string {
-    return shortHash(`${key}|${JSON.stringify(body)}|${CACHE_VERSION}`);
+    return shortHash(`${key}|${previewKeyBody(body)}|${CACHE_VERSION}`);
   }
 
   /** 缓存文件名主干 = `<safeKey>_<指纹>`（解析规则见 model/previewCache.ets）。 */

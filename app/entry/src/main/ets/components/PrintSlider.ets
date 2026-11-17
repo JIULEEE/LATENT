@@ -29,9 +29,13 @@ const HAPTIC_STEPS = 16;
  * 参数名与「!」已上移到页面自绘的标题行（圆钮在 v0.44.4 被否决并删除）。
  */
 const ROW_H = 48;
-const KNOB_DIRTY_LINE = '#E8A317';
-const READOUT_NEUTRAL = '#A0A0A6';
-const READOUT_W = 38;
+// v0.59.18：38 → 56。44vp 扣除 SPACE.xs 左右内边距后仍装不下最宽读数
+// （`360°` / `+100` / `−100`），末字符 `°` 被 maxLines(1) 截掉——显示错数值比
+// 布局位移严重；实测 56 才装下。左侧刻度尺是 layoutWeight(1)，多出的 12vp 只压缩
+// 刻度；`归零` 在最右端，位置与行高都不动（真机 dumpLayout 前后实测）。
+// 另加 minFontSize(9) / maxFontSize(TYPE.captionSize) 兜底：极端字体缩放下自动缩字，
+// 不再裁字符（行模式与非行模式两处读数都加）。
+const READOUT_W = 56;
 
 interface TickMark {
   index: number;
@@ -212,7 +216,7 @@ export struct PrintSlider {
         Button('确认')
           .layoutWeight(1)
           .backgroundColor(DARK.accent)
-          .fontColor(Color.White)
+          .fontColor(DARK.onAccent)
           .onClick(() => {
             this.commitInput();
           })
@@ -282,12 +286,20 @@ export struct PrintSlider {
         .fontFeature(FONT_TABULAR)
         .fontSize(TYPE.captionSize)
         .fontWeight(600)
-        .fontColor(this.isDirty() ? KNOB_DIRTY_LINE : READOUT_NEUTRAL)
+        .fontColor(this.isDirty() ? DARK.accentInk : DARK.textSecondary)
         .width(READOUT_W)
         .height(18)
+        // v0.59.17：读数只加「数字下 1vp 细线」，像可填写的下划线；不加底色、不加四边框。
+        // 水平内边距取最小 SPACE，让细线比数字略宽；宽高与热区都不动，整行没有位移。
+        // 中性字 textSecondary (#9BA3A8) 压 bgBase = 7.68:1；脏态 accentInk = 9.12:1。
+        .border({ width: { bottom: RADIUS.hairline }, color: DARK.lineStrong })
+        .padding({ left: SPACE.xs, right: SPACE.xs })
         .textAlign(TextAlign.End)
         .maxLines(1)
-        .responseRegion({ x: 0, y: -13, width: 44, height: 44 })
+        // v0.59.18：极端字体缩放下自动缩字（9…13fp），而不是把末字符裁掉。
+        .minFontSize(9)
+        .maxFontSize(TYPE.captionSize)
+        .responseRegion({ x: 0, y: -13, width: READOUT_W, height: 44 })
         .gesture(
           // v0.48.3 / FR-141：单击 → 数字输入；长按 → 归零。两个手势互斥，
           // 单击再也不可能直接归零（旧版读数点击就是归零，误触代价太大）。
@@ -358,7 +370,7 @@ export struct PrintSlider {
           .height(13)
           .borderRadius(8)
           .backgroundColor(DARK.bgRaised)
-          .border({ width: 1.5, color: DARK.accent })
+          .border({ width: 1.5, color: DARK.accentInk })
           .margin({ top: 10.5 })
       }
       .width(15)
@@ -425,7 +437,7 @@ export struct PrintSlider {
     .width(big ? 18 : 15)
     .height(big ? 18 : 15)
     .borderRadius(big ? 9 : 8)
-    .backgroundColor('#16FFFFFF')
+    .backgroundColor(DARK.wash)
     .justifyContent(FlexAlign.Center)
     .responseRegion(big ? { x: -3, y: -3, width: 24, height: 24 } : { x: -7, y: -7, width: 29, height: 29 })
     .accessibilityText('参数说明')
@@ -482,7 +494,15 @@ export struct PrintSlider {
             .fontFamily(FONT_FAMILY)
             .fontFeature(FONT_TABULAR)
             .fontSize(TYPE.readoutSize)
-            .fontColor(DARK.textPrimary)
+            .fontColor(this.isDirty() ? DARK.accentInk : DARK.textSecondary)
+            // v0.59.17：与行模式读数同一套「数字下 1vp 细线」外观（同一个视觉出口）。
+            .height(18)
+            .border({ width: { bottom: RADIUS.hairline }, color: DARK.lineStrong })
+            .padding({ left: SPACE.xs, right: SPACE.xs })
+            // v0.59.18：与行模式同一套兜底——极端情况自动缩字，不裁字符。
+            .maxLines(1)
+            .minFontSize(9)
+            .maxFontSize(TYPE.captionSize)
             // v0.48.3 / FR-141：非行模式的读数同样可点（弹输入）与长按（归零），
             // 热区外扩到 44×44，与行模式一致。
             .responseRegion({ x: -8, y: -12, width: 60, height: 44 })

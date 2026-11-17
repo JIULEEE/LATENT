@@ -36,41 +36,92 @@ function ok(name, fn) {
 const N = G.NEUTRAL_GRADE;
 
 console.log('\n1. 中性 = 恒等');
-ok('NEUTRAL_GRADE 六项全 0', () => {
-  for (const k of G.GRADE_KEYS) assert.equal(G.getGrade(N, k), 0, k);
+ok('NEUTRAL_GRADE 二十四项都等于各自中性值（暗角范围是 50）', () => {
+  for (const k of G.GRADE_KEYS) assert.equal(G.getGrade(N, k), G.neutralOf(k), k);
 });
 ok('isNeutralGrade(neutral) === true', () => assert.equal(G.isNeutralGrade(N), true));
+ok('GRADE_BASE_KEYS 是前 12 支、GRADE_KEYS 是 24 支且前 12 个不变', () => {
+  assert.equal(G.GRADE_BASE_KEYS.length, 12);
+  assert.equal(G.GRADE_KEYS.length, 24);
+  assert.deepEqual(G.GRADE_KEYS.slice(0, 12), G.GRADE_BASE_KEYS);
+  assert.deepEqual(G.GRADE_KEYS.slice(12), G.GRADE_BALANCE_KEYS);
+});
+ok('isNeutralGradeBase：中性 true、基础键偏离 false、与 isNeutralGrade 同义', () => {
+  assert.equal(G.isNeutralGradeBase(N), true);
+  assert.equal(G.isNeutralGradeBase(G.withGrade(N, 'highlights', 1)), false);
+  assert.equal(G.isNeutralGradeBase(G.withGrade(N, 'shadows', -1)), false);
+  for (const k of G.GRADE_BASE_KEYS) {
+    const p = G.withGrade(N, k, G.neutralOf(k) + 1);
+    assert.equal(G.isNeutralGradeBase(p), G.isNeutralGrade(p), k);
+  }
+});
+ok('只改平衡时：isNeutralGradeBase 仍 true、isNeutralGrade false', () => {
+  for (const k of G.GRADE_BALANCE_KEYS) {
+    const p = G.withGrade(N, k, G.neutralOf(k) + 1);
+    assert.equal(G.isNeutralGradeBase(p), true, k);
+    assert.equal(G.isNeutralGrade(p), false, k);
+  }
+});
 ok('gradeJson(neutral) === "{}"（中性不进配方）', () => assert.equal(G.gradeJson(N), '{}'));
-ok('gradeToArray(neutral) 是长度 6 全 0', () =>
-  assert.deepEqual(G.gradeToArray(N), [0, 0, 0, 0, 0, 0]));
-ok('neutralGradeArray() 是长度 6 全 0（与上面同一份）', () =>
+ok('gradeToArray(neutral) 是长度 24（0×9 + 50 + 0×2 + 0×12）', () =>
+  assert.deepEqual(G.gradeToArray(N), [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  ]));
+ok('neutralGradeArray() 与 gradeToArray(neutral) 同一份（长度 24）', () =>
   assert.deepEqual(G.neutralGradeArray(), G.gradeToArray(N)));
-ok('任一非 0 即非中性（6 支逐个试）', () => {
+ok('gradeToArray 下标：arr[10] === highlights、arr[11] === shadows、12…23 平衡', () => {
+  const p = G.withGrade(G.withGrade(N, 'highlights', 34), 'shadows', -21);
+  const arr = G.gradeToArray(p);
+  assert.equal(arr.length, 24);
+  assert.equal(arr[10], 34, 'arr[10] 必须是 highlights');
+  assert.equal(arr[11], -21, 'arr[11] 必须是 shadows');
+  // 12…23 精确顺序：master(h,s,l) → shadows → midtones → highlights
+  const vals = [111, 22, 33, 144, 55, -66, 177, 77, 88, 200, 99, -100];
+  let q = N;
+  G.GRADE_BALANCE_KEYS.forEach((k, i) => { q = G.withGrade(q, k, vals[i]); });
+  const b = G.gradeToArray(q);
+  assert.deepEqual(b.slice(12), vals);
+});
+ok('任一偏离中性即非中性（24 支逐个试；暗角范围的中性值是 50）', () => {
   for (const k of G.GRADE_KEYS) {
-    const one = G.withGrade(N, k, 1);
-    assert.equal(G.isNeutralGrade(one), false, `${k}=1 仍被判中性`);
-    assert.equal(G.getGrade(one, k), 1, k);
+    const neutral = G.neutralOf(k);
+    const away = neutral + 1;
+    const one = G.withGrade(N, k, away);
+    assert.equal(G.isNeutralGrade(one), false, `${k}=${away} 仍被判中性`);
+    assert.equal(G.getGrade(one, k), away, k);
     // 只动了这一支
     for (const other of G.GRADE_KEYS) {
       if (other === k) continue;
-      assert.equal(G.getGrade(one, other), 0, `${k} 的改动漏到了 ${other}`);
+      assert.equal(G.getGrade(one, other), G.neutralOf(other), `${k} 的改动漏到了 ${other}`);
     }
   }
 });
+ok('暗角范围：App 判「改过」（撤销 / 直出判据），native 判「画面未变」（强度 0）——两边各管一头', () => {
+  const only = G.withGrade(N, 'vignette_mid', 30);
+  assert.equal(G.getGrade(only, 'vignette_mid'), 30, '值要留住');
+  assert.equal(G.isNeutralGrade(only), false, 'App 侧：拖过就是改过（与 sameGrade 同口径）');
+  const h = readFileSync(join(ROOT, 'app/entry/src/main/cpp/grade_kernel.h'), 'utf8');
+  assert.equal(/vignette_mid - 50\.0\) > 1e-6/.test(h), false, 'native normalise 不看 mid');
+});
+ok('neutralOf：前 6 支与暗角是 0，暗角范围是 50', () => {
+  for (const k of G.GRADE_KEYS) assert.equal(G.neutralOf(k), k === 'vignette_mid' ? 50 : 0, k);
+});
 
 console.log('\n2. 夹取与步进');
-ok('越界夹到 ±100', () => {
+ok('越界夹到各自量程（前 6 支 ±100 / 黑白场 0…50 / 暗角 ±100 / 暗角范围 0…100）', () => {
   for (const k of G.GRADE_KEYS) {
-    assert.equal(G.clampGrade(k, 1e9), 100, k);
-    assert.equal(G.clampGrade(k, -1e9), -100, k);
-    assert.equal(G.clampGrade(k, 101), 100, k);
-    assert.equal(G.clampGrade(k, -101), -100, k);
+    const spec = G.gradeSpecOf(k);
+    assert.equal(G.clampGrade(k, 1e9), spec.max, k);
+    assert.equal(G.clampGrade(k, -1e9), spec.min, k);
+    assert.equal(G.clampGrade(k, spec.max + 1), spec.max, k);
+    assert.equal(G.clampGrade(k, spec.min - 1), spec.min, k);
   }
 });
-ok('NaN / ±Infinity → 0（不给 native 送脏数）', () => {
+ok('NaN / ±Infinity → 该键的中性值（暗角范围是 50，不是 0）', () => {
   for (const k of G.GRADE_KEYS) {
     for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
-      assert.equal(G.clampGrade(k, bad), 0, `${k} + ${bad}`);
+      assert.equal(G.clampGrade(k, bad), G.neutralOf(k), `${k} + ${bad}`);
       assert.ok(Number.isFinite(G.gradeToArray(G.withGrade(N, k, bad))[0]));
     }
   }
@@ -79,6 +130,8 @@ ok('吸到 step（1）：12.4 → 12，12.6 → 13', () => {
   assert.equal(G.clampGrade('contrast', 12.4), 12);
   assert.equal(G.clampGrade('contrast', 12.6), 13);
   assert.equal(G.clampGrade('contrast', -12.6), -13);
+  assert.equal(G.clampGrade('black_point', 12.6), 13);
+  assert.equal(G.clampGrade('vignette_mid', 49.4), 49);
 });
 ok('withGrade 不改原对象（快照靠不可变）', () => {
   const base = G.withGrade(N, 'saturation', 30);
@@ -87,34 +140,79 @@ ok('withGrade 不改原对象（快照靠不可变）', () => {
   assert.equal(next.saturation, 30);
   assert.equal(next.vibrance, 10);
 });
-ok('GRADE_SPECS 量纲：6 支、−100…100、step 1、majorStep 10', () => {
-  assert.equal(G.GRADE_SPECS.length, 6);
+ok('GRADE_SPECS 量纲：12 支、key 与前 12 个 GRADE_KEYS 同序、各自量程', () => {
+  assert.equal(G.GRADE_SPECS.length, 12);
+  assert.deepEqual(G.GRADE_SPECS.map((s) => s.key), G.GRADE_KEYS.slice(0, 12));
+  const want = {
+    temperature: [-100, 100],
+    tint: [-100, 100],
+    contrast: [-100, 100],
+    brightness: [-100, 100],
+    saturation: [-100, 100],
+    vibrance: [-100, 100],
+    black_point: [0, 50],
+    white_point: [0, 50],
+    vignette: [-100, 100],
+    vignette_mid: [0, 100],
+    highlights: [-100, 100],
+    shadows: [-100, 100]
+  };
   for (const s of G.GRADE_SPECS) {
-    assert.equal(s.min, -100, s.key);
-    assert.equal(s.max, 100, s.key);
+    assert.equal(s.min, want[s.key][0], s.key);
+    assert.equal(s.max, want[s.key][1], s.key);
     assert.equal(s.step, 1, s.key);
     assert.equal(s.majorStep, 10, s.key);
     assert.equal(s.decimals, 0, s.key);
     assert.equal(s.scale, 1, s.key);
   }
-  assert.deepEqual(G.GRADE_SPECS.map((s) => s.key), G.GRADE_KEYS);
 });
-ok('gradeSpecOf 每支都查得到自己的定义', () => {
+ok('BALANCE_SPECS 量纲：12 支、key 与 GRADE_KEYS 后 12 个同序、量程正确', () => {
+  assert.equal(G.BALANCE_SPECS.length, 12);
+  assert.deepEqual(G.BALANCE_SPECS.map((s) => s.key), G.GRADE_KEYS.slice(12));
+  for (let i = 0; i < G.BALANCE_SPECS.length; i++) {
+    const s = G.BALANCE_SPECS[i];
+    const attr = G.BALANCE_ATTRS[i % 3];
+    assert.equal(s.min, attr === 'lum' ? -100 : 0, s.key);
+    assert.equal(s.max, attr === 'hue' ? 360 : (attr === 'sat' ? 100 : 100), s.key);
+    assert.equal(s.step, 1, s.key);
+    assert.equal(s.scale, 1, s.key);
+  }
+  assert.deepEqual(G.BALANCE_ATTR_SPECS.map((s) => s.label), G.BALANCE_ATTR_LABELS);
+  assert.deepEqual(G.BALANCE_ATTR_SHORT, ['色', '饱', '明']);
+});
+ok('balanceKeyOf：4 区 × 3 属性 = 12 个键，顺序与 GRADE_BALANCE_KEYS 一致', () => {
+  const keys = [];
+  for (const z of G.BALANCE_ZONES) {
+    for (const a of G.BALANCE_ATTRS) keys.push(G.balanceKeyOf(z, a));
+  }
+  assert.deepEqual(keys, G.GRADE_BALANCE_KEYS);
+  assert.deepEqual(G.BALANCE_ZONE_LABELS, ['全局', '阴影', '中间调', '高光']);
+});
+ok('gradeSpecOf 每支都查得到自己的定义（含平衡 12 项）', () => {
   for (const k of G.GRADE_KEYS) assert.equal(G.gradeSpecOf(k).key, k);
 });
 
 console.log('\n3. delta 往返');
-ok('单支改动只出一个键', () => {
+ok('单支改动只出一个键（12 支逐个试）', () => {
   for (const k of G.GRADE_KEYS) {
-    const next = G.withGrade(N, k, 25);
+    const neutral = G.neutralOf(k);
+    const next = G.withGrade(N, k, neutral + 25 <= G.gradeSpecOf(k).max ? neutral + 25 : neutral + 10);
     const json = G.gradeDelta(next, N);
     assert.deepEqual(Object.keys(JSON.parse(json)), [k], json);
-    assert.equal(JSON.parse(json)[k], 25);
+    assert.equal(JSON.parse(json)[k], G.getGrade(next, k));
   }
 });
-ok('6 支都改：delta 六个键，读回来逐字段相等', () => {
+ok('24 支都改：delta 二十四个键，读回来逐字段相等', () => {
   let p = N;
-  const vals = { temperature: 12, tint: -8, contrast: 20, brightness: -15, saturation: 35, vibrance: 40 };
+  const vals = {
+    temperature: 12, tint: -8, contrast: 20, brightness: -15, saturation: 35, vibrance: 40,
+    black_point: 18, white_point: 22, vignette: -30, vignette_mid: 65,
+    highlights: -22, shadows: 16,
+    balance_hue_master: 111, balance_sat_master: 22, balance_lum_master: 33,
+    balance_hue_shadows: 144, balance_sat_shadows: 55, balance_lum_shadows: -66,
+    balance_hue_midtones: 177, balance_sat_midtones: 77, balance_lum_midtones: 88,
+    balance_hue_highlights: 200, balance_sat_highlights: 99, balance_lum_highlights: -100
+  };
   for (const k of G.GRADE_KEYS) p = G.withGrade(p, k, vals[k]);
   const back = G.parseGrade(JSON.parse(G.gradeJson(p)));
   assert.equal(G.sameGrade(back, p), true, JSON.stringify(back));
@@ -122,10 +220,13 @@ ok('6 支都改：delta 六个键，读回来逐字段相等', () => {
 });
 ok('delta(同一份, 同一份) === "{}"', () =>
   assert.equal(G.gradeDelta(N, N), '{}'));
-ok('sameGrade：只差 1 以内算不同，1e-7 算同', () => {
-  assert.equal(G.sameGrade(N, G.withGrade(N, 'contrast', 1)), false);
-  const tiny = { ...N, contrast: 1 + 1e-7 };
-  assert.equal(G.sameGrade(tiny, G.withGrade(N, 'contrast', 1)), true);
+ok('sameGrade：只差 1 以内算不同，1e-7 算同（12 支逐个试）', () => {
+  for (const k of G.GRADE_KEYS) {
+    assert.equal(G.sameGrade(N, G.withGrade(N, k, G.neutralOf(k) + 1)), false, k);
+    const tiny = { ...N, [k]: G.neutralOf(k) + 1 + 1e-7 };
+    const base = { ...N, [k]: G.neutralOf(k) + 1 };
+    assert.equal(G.sameGrade(tiny, base), true, k);
+  }
 });
 
 console.log('\n4. 序列化兼容（升级用户）');
@@ -134,22 +235,48 @@ ok('老 recipe.json 没有 grade 键 → 中性，不抛', () => {
   assert.equal(G.isNeutralGrade(back), true);
   assert.equal(G.sameGrade(back, N), true);
 });
-ok('null / {} / 只写了一部分键 → 缺的按中性补', () => {
+ok('null / {} / 只写了一部分键 → 缺的按中性补（暗角范围补 50）', () => {
   assert.equal(G.isNeutralGrade(G.parseGrade(null)), true);
   assert.equal(G.isNeutralGrade(G.parseGrade({})), true);
   const half = G.parseGrade({ contrast: 18 });
   assert.equal(half.contrast, 18);
   assert.equal(half.temperature, 0);
   assert.equal(half.vibrance, 0);
+  assert.equal(half.black_point, 0);
+  assert.equal(half.vignette, 0);
+  assert.equal(half.vignette_mid, 50, '缺 vignette_mid 必须补 50（不是 0）');
+  assert.equal(half.highlights, 0, '缺 highlights 必须补 0');
+  assert.equal(half.shadows, 0, '缺 shadows 必须补 0');
 });
-ok('脏值（字符串 / 越界 / NaN）→ 不会崩，落回范围或 0', () => {
+ok('老配方（v0.59.12 的 6 键）读回 = 中性，且不抛', () => {
+  const old = { temperature: 10, tint: -5, contrast: 12, brightness: 3, saturation: 20, vibrance: 8 };
+  const back = G.parseGrade(old);
+  assert.equal(back.black_point, 0);
+  assert.equal(back.white_point, 0);
+  assert.equal(back.vignette, 0);
+  assert.equal(back.vignette_mid, 50);
+  assert.equal(back.highlights, 0);
+  assert.equal(back.shadows, 0);
+  assert.equal(G.isNeutralGrade(G.parseGrade({})), true);
+  // 老配方整体仍带原来的 6 个值
+  for (const k of ['temperature', 'tint', 'contrast', 'brightness', 'saturation', 'vibrance']) {
+    assert.equal(G.getGrade(back, k), old[k], k);
+  }
+});
+ok('脏值（字符串 / 越界 / NaN）→ 不会崩，落回范围或中性', () => {
   const dirty = G.parseGrade({
     temperature: '20',
     tint: 1e9,
     contrast: Number.NaN,
     brightness: -1e9,
     saturation: 12.7,
-    vibrance: null
+    vibrance: null,
+    black_point: 999,
+    white_point: -5,
+    vignette: Number.NaN,
+    vignette_mid: 'x',
+    highlights: 1e9,
+    shadows: -1e9
   });
   assert.equal(dirty.temperature, 0, '字符串当 0');
   assert.equal(dirty.tint, 100, '越界夹到 100');
@@ -157,37 +284,213 @@ ok('脏值（字符串 / 越界 / NaN）→ 不会崩，落回范围或 0', () =
   assert.equal(dirty.brightness, -100);
   assert.equal(dirty.saturation, 13, '吸到 step');
   assert.equal(dirty.vibrance, 0);
+  assert.equal(dirty.black_point, 50, '越界夹到 50');
+  assert.equal(dirty.white_point, 0, '负数夹到 0');
+  assert.equal(dirty.vignette, 0, 'NaN 当中性');
+  assert.equal(dirty.vignette_mid, 50, '字符串当中性 50');
+  assert.equal(dirty.highlights, 100, '越界夹到 100');
+  assert.equal(dirty.shadows, -100, '越界夹到 -100');
 });
 ok('parseGrade 之后 gradeToArray 全是有限数', () => {
   const back = G.parseGrade({ temperature: Number.NaN, contrast: 1e9 });
   for (const v of G.gradeToArray(back)) assert.ok(Number.isFinite(v), String(v));
 });
 
+console.log('\n4b. 4 区色彩平衡（v0.59.17 / G6）');
+ok('12 个新键单项改：getGrade 读回、其它 23 键不动、isNeutralGrade=false、sameGrade 不同', () => {
+  for (const k of G.GRADE_BALANCE_KEYS) {
+    const away = 7;
+    const one = G.withGrade(N, k, away);
+    assert.equal(G.getGrade(one, k), away, k);
+    for (const other of G.GRADE_KEYS) {
+      if (other === k) continue;
+      assert.equal(G.getGrade(one, other), G.neutralOf(other), `${k} 的改动漏到了 ${other}`);
+    }
+    assert.equal(G.isNeutralGrade(one), false, k);
+    assert.equal(G.sameGrade(one, N), false, k);
+    assert.equal(G.formatGrade(k, away), k.indexOf('balance_lum_') === 0 ? '+7' : '7', k);
+  }
+});
+ok('balanceKeyOf 的键都在 GRADE_KEYS 且下标 = 12 + z*3 + a', () => {
+  G.BALANCE_ZONES.forEach((zone, z) => {
+    G.BALANCE_ATTRS.forEach((attr, a) => {
+      const key = G.balanceKeyOf(zone, attr);
+      assert.equal(G.GRADE_KEYS.indexOf(key), 12 + z * 3 + a, `${zone}/${attr}`);
+    });
+  });
+});
+ok('isNeutralBalanceZone：只反映本区 3 键', () => {
+  for (let z = 0; z < G.BALANCE_ZONES.length; z++) {
+    const zone = G.BALANCE_ZONES[z];
+    assert.equal(G.isNeutralBalanceZone(N, zone), true, zone);
+    for (const attr of G.BALANCE_ATTRS) {
+      const p = G.withGrade(N, G.balanceKeyOf(zone, attr), 9);
+      assert.equal(G.isNeutralBalanceZone(p, zone), false, `${zone}/${attr}`);
+      for (let other = 0; other < G.BALANCE_ZONES.length; other++) {
+        if (other === z) continue;
+        assert.equal(G.isNeutralBalanceZone(p, G.BALANCE_ZONES[other]), true,
+          `${zone}/${attr} 漏到了 ${G.BALANCE_ZONES[other]}`);
+      }
+    }
+  }
+});
+ok('resetBalanceZone：只清当前区 3 键，其余区原样', () => {
+  let p = N;
+  for (const k of G.GRADE_BALANCE_KEYS) p = G.withGrade(p, k, 11);
+  const reset = G.resetBalanceZone(p, 'midtones');
+  assert.equal(G.isNeutralBalanceZone(reset, 'midtones'), true);
+  for (const zone of ['master', 'shadows', 'highlights']) {
+    assert.equal(G.isNeutralBalanceZone(reset, zone), false, zone);
+  }
+  // 基础 12 键也不动（暗角范围的中性是 50）
+  for (const k of G.GRADE_BASE_KEYS) assert.equal(G.getGrade(reset, k), G.neutralOf(k), k);
+});
+ok('parseGrade：v0.59.16 的老配方缺 12 个平衡键 → 全中性且不抛', () => {
+  const old = {
+    temperature: 10, tint: -5, contrast: 12, brightness: 3, saturation: 20, vibrance: 8,
+    black_point: 4, white_point: 6, vignette: -12, vignette_mid: 60, highlights: -8, shadows: 9
+  };
+  const back = G.parseGrade(old);
+  assert.equal(G.isNeutralBalanceZone(back, 'master'), true);
+  assert.equal(G.isNeutralBalanceZone(back, 'shadows'), true);
+  assert.equal(G.isNeutralBalanceZone(back, 'midtones'), true);
+  assert.equal(G.isNeutralBalanceZone(back, 'highlights'), true);
+  assert.equal(back.highlights, -8);
+  assert.equal(back.shadows, 9);
+});
+
 console.log('\n5. 下标顺序 = native `read_grade()`');
-ok('GRADE_KEYS 顺序固定为 温度/色调/对比/亮度/饱和/鲜艳度', () => {
+ok('GRADE_KEYS 顺序固定为 12 基础 + 12 平衡（master→shadows→midtones→highlights）', () => {
   assert.deepEqual(G.GRADE_KEYS, [
     'temperature',
     'tint',
     'contrast',
     'brightness',
     'saturation',
-    'vibrance'
+    'vibrance',
+    'black_point',
+    'white_point',
+    'vignette',
+    'vignette_mid',
+    'highlights',
+    'shadows',
+    'balance_hue_master',
+    'balance_sat_master',
+    'balance_lum_master',
+    'balance_hue_shadows',
+    'balance_sat_shadows',
+    'balance_lum_shadows',
+    'balance_hue_midtones',
+    'balance_sat_midtones',
+    'balance_lum_midtones',
+    'balance_hue_highlights',
+    'balance_sat_highlights',
+    'balance_lum_highlights'
   ]);
 });
-ok('napi_init.cpp 的 `out->x = v[i]` 下标与 GRADE_KEYS 一致', () => {
+ok('napi_init.cpp 的 `out->x = v[i]` 下标与前 12 个 GRADE_KEYS 一致', () => {
   const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
-  const re = /out->(temperature|tint|contrast|brightness|saturation|vibrance) = v\[(\d)\];/g;
+  const re = /out->(temperature|tint|contrast|brightness|saturation|vibrance|black_point|white_point|vignette|vignette_mid|highlights|shadows) =\s*(?:std::clamp\()?v\[(\d+)\]/g;
   const seen = [];
   let m;
   while ((m = re.exec(cpp)) !== null) {
     assert.equal(Number(m[2]), seen.length, `${m[1]} 的下标是 ${m[2]}，应为 ${seen.length}`);
     seen.push(m[1]);
   }
-  assert.deepEqual(seen, G.GRADE_KEYS);
+  assert.deepEqual(seen, G.GRADE_KEYS.slice(0, 12));
+  // v0.59.17：平衡 12 个从 12 开始、按 h/s/l × z 逐个读。
+  assert.equal(/if \(take >= 24u\)/.test(cpp), true, '≥24 才读平衡');
+  assert.equal(/out->balance_hue\[z\] = std::clamp\(v\[12 \+ z \* 3 \+ 0\], 0\.0, 360\.0\);/.test(cpp), true);
+  assert.equal(/out->balance_sat\[z\] = std::clamp\(v\[12 \+ z \* 3 \+ 1\], 0\.0, 100\.0\);/.test(cpp), true);
+  assert.equal(/out->balance_lum\[z\] = std::clamp\(v\[12 \+ z \* 3 \+ 2\], -100\.0, 100\.0\);/.test(cpp), true);
+});
+ok('napi_init.cpp 的 `read_grade()` 收 6…24 个：n<6 拒、grade_take 分档、≥10/≥12/≥24 才读新键', () => {
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  assert.equal(/if \(n < 6\) return false;/.test(cpp), true, '不足 6 个数必须拒');
+  assert.equal(/const uint32_t take = latent_grade::grade_take\(n\);/.test(cpp), true, '用 grade_take 分档');
+  assert.equal(/if \(take >= 10u\)/.test(cpp), true, '≥10 才读黑白场/暗角');
+  assert.equal(/if \(take >= 12u\)/.test(cpp), true, '≥12 才读高光/阴影');
+  assert.equal(/out->black_point = std::clamp\(v\[6\], 0\.0, 50\.0\);/.test(cpp), true, 'black 下标/量纲');
+  assert.equal(/out->white_point = std::clamp\(v\[7\], 0\.0, 50\.0\);/.test(cpp), true, 'white 下标/量纲');
+  assert.equal(/out->vignette = std::clamp\(v\[8\], -100\.0, 100\.0\);/.test(cpp), true, 'vignette 下标/量纲');
+  assert.equal(/out->vignette_mid = std::clamp\(v\[9\], 0\.0, 100\.0\);/.test(cpp), true, 'mid 下标/量纲');
+  assert.equal(/out->highlights = std::clamp\(v\[10\], -100\.0, 100\.0\);/.test(cpp), true, 'highlights 下标/量纲');
+  assert.equal(/out->shadows = std::clamp\(v\[11\], -100\.0, 100\.0\);/.test(cpp), true, 'shadows 下标/量纲');
+  assert.equal(/double v\[24\] = \{\};/.test(cpp), true, 'v 扩到 24 槽');
+  assert.equal(/v\[9\] = 50\.0;/.test(cpp), true, 'vignette_mid 初值 50');
+});
+ok('grade_kernel.h：黑白场折进 tone_at、暗角在内层且顺序在 HSL 之后', () => {
+  const h = readFileSync(join(ROOT, 'app/entry/src/main/cpp/grade_kernel.h'), 'utf8');
+  assert.equal(/double black_point = 0\.0;/.test(h), true, 'Grade::black_point');
+  assert.equal(/double vignette_mid = 50\.0;/.test(h), true, 'Grade::vignette_mid 中性 50');
+  assert.equal(/if \(t\.do_black\) c = \(c - t\.black\) \/ std::max\(1\.0 - t\.black, 0\.05\);/.test(h), true,
+    '黑场公式');
+  assert.equal(/if \(t\.do_white\) c = c \/ std::max\(1\.0 - t\.white, 0\.05\);/.test(h), true, '白场公式');
+  assert.equal(/inline void apply_vignette\(double& cr, double& cg, double& cb, uint32_t x, uint32_t y, uint32_t w,/.test(h), true,
+    'apply_vignette 存在');
+  assert.equal(/if \(!t\.do_vignette\) return;/.test(h), true, '全中性整段跳过');
+  // v0.59.16 / G6：高光 / 阴影。
+  assert.equal(/double highlights = 0\.0;/.test(h), true, 'Grade::highlights');
+  assert.equal(/double shadows = 0\.0;/.test(h), true, 'Grade::shadows');
+  assert.equal(/std::fabs\(g->highlights\) > 1e-6/.test(h), true, 'normalise 看 highlights');
+  assert.equal(/std::fabs\(g->shadows\) > 1e-6/.test(h), true, 'normalise 看 shadows');
+  assert.equal(/inline void apply_shadow_highlight\(double& cr, double& cg, double& cb, const Tap& t, double l\)/.test(h),
+    true, 'apply_shadow_highlight 存在');
+  assert.equal(/if \(!t\.do_shadow && !t\.do_highlight\) return;/.test(h), true, '全中性整段跳过');
+  assert.equal(/inline uint32_t grade_take\(uint32_t n\)/.test(h), true, 'grade_take 存在');
+  // 顺序：tone_at 里黑/白场在 LGG gain 之后；内层里 apply_vignette 在 apply_hsl 之后。
+  const toneIdx = h.indexOf('if (t.do_gain) c *= t.gain_lgg[channel];');
+  const blackIdx = h.indexOf('if (t.do_black) c = (c - t.black)');
+  assert.ok(toneIdx > 0 && blackIdx > toneIdx, '黑场必须在 LGG gain 之后');
+  const hslIdx = h.indexOf('detail::apply_hsl(c0, c1, c2, tap);');
+  const vigIdx = h.indexOf('detail::apply_vignette(c0, c1, c2, x, y, w, h, tap);');
+  assert.ok(hslIdx > 0 && vigIdx > hslIdx, '暗角必须在 HSL 之后');
+  // v0.59.16：LUT → 阴影/高光 → apply_tone。
+  const shIdx = h.indexOf('detail::apply_shadow_highlight(c0, c1, c2, tap, detail::luma(c0, c1, c2));');
+  const toneCallIdx = h.indexOf('detail::apply_tone(c0, c1, c2, tap);');
+  assert.ok(shIdx > 0 && toneCallIdx > shIdx, '阴影/高光必须在 apply_tone 之前');
+  // v0.59.17 / G6：4 区平衡。
+  assert.equal(/double balance_hue\[4\] = \{0, 0, 0, 0\};/.test(h), true, 'Grade::balance_hue');
+  assert.equal(/double balance_sat\[4\] = \{0, 0, 0, 0\};/.test(h), true, 'Grade::balance_sat');
+  assert.equal(/double balance_lum\[4\] = \{0, 0, 0, 0\};/.test(h), true, 'Grade::balance_lum');
+  assert.equal(/std::fabs\(g->balance_sat\[z\]\) > 1e-6 \|\| std::fabs\(g->balance_lum\[z\]\) > 1e-6/.test(h), true,
+    'normalise 只看 sat / lum，不看 hue');
+  assert.equal(/inline void apply_balance\(double& cr, double& cg, double& cb, const Tap& t, double l\)/.test(h), true,
+    'apply_balance 存在');
+  assert.equal(/if \(!t\.do_balance\) return;/.test(h), true, '平衡全中性整段跳过');
+  const balIdx = h.indexOf('detail::apply_balance(c0, c1, c2, tap, detail::luma(c0, c1, c2));');
+  assert.ok(balIdx > toneCallIdx, '平衡必须在 apply_tone 之后');
+  assert.ok(hslIdx > balIdx, '平衡必须在 HSL 之前');
+  assert.equal(/if \(n >= 24\) return 24;/.test(h), true, 'grade_take 有 24 档');
 });
 ok('grade_kernel.h 里没有出现 `set_params` / 引擎键（调色不改引擎）', () => {
   const h = readFileSync(join(ROOT, 'app/entry/src/main/cpp/grade_kernel.h'), 'utf8');
   assert.equal(/set_params/.test(h), false);
+});
+
+console.log('\n5b. formatGrade：带符号 / 无符号');
+ok('前 6 支、暗角、高光、阴影：带符号，0 显示 0', () => {
+  for (const k of ['temperature', 'tint', 'contrast', 'brightness', 'saturation', 'vibrance', 'vignette',
+    'highlights', 'shadows']) {
+    assert.equal(G.formatGrade(k, 12), '+12', k);
+    assert.equal(G.formatGrade(k, -5), '−5', k);
+    assert.equal(G.formatGrade(k, 0), '0', k);
+  }
+});
+ok('黑场 / 白场 / 暗角范围 / 平衡色相与饱和：无符号整数，0 仍显示 0', () => {
+  for (const k of ['black_point', 'white_point', 'vignette_mid',
+    'balance_hue_master', 'balance_sat_master', 'balance_hue_shadows', 'balance_sat_shadows',
+    'balance_hue_midtones', 'balance_sat_midtones', 'balance_hue_highlights', 'balance_sat_highlights']) {
+    assert.equal(G.formatGrade(k, 12), '12', k);
+    assert.equal(G.formatGrade(k, 50), '50', k);
+    assert.equal(G.formatGrade(k, 0), '0', k);
+  }
+  for (const k of ['balance_lum_master', 'balance_lum_shadows', 'balance_lum_midtones', 'balance_lum_highlights']) {
+    assert.equal(G.formatGrade(k, 12), '+12', k);
+    assert.equal(G.formatGrade(k, -5), '−5', k);
+    assert.equal(G.formatGrade(k, 0), '0', k);
+  }
+  assert.equal(G.formatGrade('vignette_mid', 49.6), '50', '吸到 step 再显示');
 });
 
 console.log('\n6. LGG 三色轮（v0.38.0 / B2-1）');

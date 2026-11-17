@@ -110,7 +110,7 @@ ok('A6 手调中性滤镜会置 neutralManual，并随配方落盘 / 读回', ()
 ok('A6 syncParams 与 pushPrintCommit 换纸后都调 reconcileNeutral', () => {
   const sync = between(VM, 'private async syncParams(job: number)', 'private geometryJsonForSession()');
   assert.ok(sync.includes('await this.reconcileNeutral(job, reply.neutral);'));
-  const push = between(VM, 'const delta = this.buildDelta(next, paperId);', 'private buildDelta(');
+  const push = between(VM, 'const delta = this.buildDelta(next, paperId, direct);', 'private buildDelta(');
   assert.ok(push.includes('await this.reconcileNeutral(job, reply.neutral);'));
 });
 

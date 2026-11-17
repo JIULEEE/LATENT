@@ -27,7 +27,7 @@ export interface ShootCategory {
 
 /** 类别顺序 = 上排 chip 顺序；第一项是进前期页的默认类别。 */
 export const SHOOT_CATEGORY_LABELS: string[] = [
-  '曝光', '颗粒', '光晕', '高光阴影', '光学', '局部', '背印', '旋转', '裁切'
+  '曝光', '颗粒', '光晕', '高光阴影', '光学', '局部', '背印', '旋转', '裁切', '透视'
 ];
 
 export const SHOOT_CATEGORIES: ShootCategory[] = [
@@ -49,7 +49,9 @@ export const SHOOT_CATEGORIES: ShootCategory[] = [
   // 旋转 / 裁切是整块面板）。下排 chip 行保留等高空行，参数区总高不变。
   { label: '背印', chips: [] },
   { label: '旋转', chips: [] },
-  { label: '裁切', chips: [] }
+  { label: '裁切', chips: [] },
+  // A2 透视（梯形校正）：四角拖动 + 重置 + 应用，整块面板，无下排参数。
+  { label: '透视', chips: [] }
 ];
 
 /** 当前类别下的 chip 文案；越界时回第一类。 */

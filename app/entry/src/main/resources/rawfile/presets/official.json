@@ -253,5 +253,566 @@
         ]
       }
     }
+  },
+  {
+    "id": "official_kodachrome_memory",
+    "name": "Kodachrome 怀旧",
+    "desc": "Kodachrome 64 × Crystal Archive II。反差 +12、红蓝加深、绿带收 6，复古反转片的厚红与深蓝。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_kodachrome_64",
+      "paperId": "fujifilm_crystal_archive_typeii",
+      "print": { "print_exposure": 1.0 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.8,
+        "halation_active": true, "halation_amount": 0.2
+      },
+      "grade": {
+        "temperature": 2, "tint": -1, "contrast": 12,
+        "brightness": 0, "saturation": -6, "vibrance": 4
+      },
+      "lgg": {
+        "liftR": 0.004, "liftG": 0, "liftB": 0.006,
+        "gammaR": 1.02, "gammaG": 1.0, "gammaB": 1.02,
+        "gainR": 1.03, "gainG": 1.0, "gainB": 0.97
+      },
+      "curves": {
+        "rgb": [0, 0.22, 0.50, 0.79, 1],
+        "r": [0, 0.23, 0.51, 0.79, 1],
+        "g": [0, 0.21, 0.49, 0.78, 1],
+        "b": [0, 0.20, 0.48, 0.78, 1]
+      },
+      "hsl": {
+        "bands": [
+          { "hue": 0, "sat": 10, "lum": 0 },
+          { "hue": 0, "sat": 6, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": -2, "sat": -6, "lum": -2 },
+          { "hue": 0, "sat": -2, "lum": 0 },
+          { "hue": 0, "sat": 8, "lum": -2 },
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 2, "lum": 0 }
+        ]
+      }
+    }
+  },
+  {
+    "id": "official_pro400h_airy",
+    "name": "400H 清风",
+    "desc": "Pro 400H × Crystal Archive II。反差 −10、亮度 +5，黑位抬到 0.27；窗光人像的通透青绿。",
+    "body": {
+      "schema": 1,
+      "filmId": "fujifilm_pro_400h",
+      "paperId": "fujifilm_crystal_archive_typeii",
+      "print": { "print_exposure": 1.03 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.8,
+        "halation_active": true, "halation_amount": 0.25
+      },
+      "grade": {
+        "temperature": -3, "tint": 2, "contrast": -10,
+        "brightness": 5, "saturation": -10, "vibrance": 8
+      },
+      "lgg": {
+        "liftR": 0.002, "liftG": 0.006, "liftB": 0.008,
+        "gammaR": 0.99, "gammaG": 0.99, "gammaB": 0.99,
+        "gainR": 0.99, "gainG": 1.01, "gainB": 1.02
+      },
+      "curves": {
+        "rgb": [0, 0.27, 0.53, 0.78, 1],
+        "r": [0, 0.27, 0.53, 0.78, 1],
+        "g": [0, 0.28, 0.54, 0.79, 1],
+        "b": [0, 0.27, 0.53, 0.78, 1]
+      },
+      "hsl": {
+        "bands": [
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 2, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 6, "lum": 2 },
+          { "hue": 0, "sat": 4, "lum": 0 },
+          { "hue": 0, "sat": -4, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 }
+        ]
+      }
+    }
+  },
+  {
+    "id": "official_hp5_night",
+    "name": "HP5 夜行",
+    "desc": "HP5 Plus 400 × Multigrade IV RC。饱和 −100、反差 +16、黑位压到 0.18；颗粒 1.8 的夜行粗粝。",
+    "body": {
+      "schema": 1,
+      "filmId": "ilford_hp5_plus_400",
+      "paperId": "ilford_multigrade_iv_rc",
+      "print": { "print_exposure": 1.05 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.8,
+        "halation_active": false, "halation_amount": 0
+      },
+      "grade": {
+        "temperature": 0, "tint": 0, "contrast": 16,
+        "brightness": -4, "saturation": -100, "vibrance": 0
+      },
+      "lgg": {
+        "gammaR": 1.06, "gammaG": 1.06, "gammaB": 1.06
+      },
+      "curves": {
+        "rgb": [0, 0.18, 0.50, 0.82, 1],
+        "r": [0, 0.18, 0.50, 0.82, 1],
+        "g": [0, 0.18, 0.50, 0.82, 1],
+        "b": [0, 0.18, 0.50, 0.82, 1]
+      }
+    }
+  },
+  {
+    "id": "official_xpan_cinema",
+    "name": "XPAN 宽银幕",
+    "desc": "Vision3 250D × Endura Premier，135 XPAN 宽幅。阴影偏青、高光留暖，像一格电影宽银幕。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_vision3_250d",
+      "paperId": "kodak_endura_premier",
+      "print": { "print_exposure": 1.0 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.9,
+        "halation_active": true, "halation_amount": 0.35
+      },
+      "grade": {
+        "temperature": 2, "tint": -2, "contrast": 8,
+        "brightness": 0, "saturation": -2, "vibrance": 4
+      },
+      "lgg": {
+        "liftR": 0, "liftG": 0.003, "liftB": 0.008,
+        "gammaR": 1.0, "gammaG": 1.0, "gammaB": 1.0,
+        "gainR": 1.02, "gainG": 1.0, "gainB": 0.99
+      },
+      "curves": {
+        "rgb": [0, 0.24, 0.50, 0.77, 1],
+        "r": [0, 0.25, 0.51, 0.78, 1],
+        "g": [0, 0.24, 0.50, 0.77, 1],
+        "b": [0, 0.23, 0.49, 0.76, 1]
+      },
+      "hsl": {
+        "bands": [
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 6, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 4, "lum": 0 },
+          { "hue": 0, "sat": 4, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 }
+        ]
+      },
+      "frame": {
+        "overscan_active": true,
+        "overscan_format": "135_xpan",
+        "overscan_holes": "white",
+        "overscan_leaks": 0.1,
+        "overscan_fog": 1.0
+      }
+    }
+  },
+  {
+    "id": "official_tmax_studio",
+    "name": "T-Max 棚拍",
+    "desc": "T-Max 100 × Multigrade IV RC，6×7 片门。颗粒 0.45、反差 +10，棚拍皮肤与布料都干净。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_tmax_100",
+      "paperId": "ilford_multigrade_iv_rc",
+      "print": { "print_exposure": 1.02 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.45,
+        "halation_active": false, "halation_amount": 0,
+        "film_format_mm": 69.5
+      },
+      "grade": {
+        "temperature": 0, "tint": 0, "contrast": 10,
+        "brightness": 2, "saturation": -100, "vibrance": 0
+      },
+      "lgg": {
+        "gammaR": 1.03, "gammaG": 1.03, "gammaB": 1.03
+      },
+      "curves": {
+        "rgb": [0, 0.21, 0.50, 0.80, 1],
+        "r": [0, 0.21, 0.50, 0.80, 1],
+        "g": [0, 0.21, 0.50, 0.80, 1],
+        "b": [0, 0.21, 0.50, 0.80, 1]
+      },
+      "frame": {
+        "overscan_active": true,
+        "overscan_format": "120_6x7",
+        "overscan_holes": "white",
+        "overscan_leaks": 0.05,
+        "overscan_fog": 1.0
+      }
+    }
+  },
+  {
+    "id": "official_portra160_soft",
+    "name": "Portra 160 柔光",
+    "desc": "Portra 160 × Portra Endura，6×6 方画幅。反差 −8、颗粒 0.6，窗光肤色的柔和过渡。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_portra_160",
+      "paperId": "kodak_portra_endura",
+      "print": { "print_exposure": 1.02 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.6,
+        "halation_active": true, "halation_amount": 0.2,
+        "film_format_mm": 56.0
+      },
+      "grade": {
+        "temperature": 3, "tint": 1, "contrast": -8,
+        "brightness": 4, "saturation": -6, "vibrance": 5
+      },
+      "lgg": {
+        "liftR": 0.004, "liftG": 0.002, "liftB": 0.004,
+        "gammaR": 1.01, "gammaG": 1.01, "gammaB": 1.01,
+        "gainR": 1.02, "gainG": 1.01, "gainB": 0.99
+      },
+      "curves": {
+        "rgb": [0, 0.26, 0.52, 0.77, 1],
+        "r": [0, 0.27, 0.53, 0.78, 1],
+        "g": [0, 0.26, 0.52, 0.77, 1],
+        "b": [0, 0.25, 0.51, 0.76, 1]
+      },
+      "frame": {
+        "overscan_active": true,
+        "overscan_format": "120_6x6",
+        "overscan_holes": "white",
+        "overscan_leaks": 0.05,
+        "overscan_fog": 1.0
+      }
+    }
+  },
+  {
+    "id": "official_acros_red",
+    "name": "Acros 红镜",
+    "desc": "Acros II × Multigrade IV RC，Wratten 25 红镜。天空压暗、云层立起来，颗粒 0.7 保住细节。",
+    "body": {
+      "schema": 1,
+      "filmId": "fujifilm_neopan_acros_100_ii",
+      "paperId": "ilford_multigrade_iv_rc",
+      "print": { "print_exposure": 1.02 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.7,
+        "halation_active": false, "halation_amount": 0,
+        "camera_filter": "w25"
+      },
+      "grade": {
+        "temperature": 0, "tint": 0, "contrast": 20,
+        "brightness": -2, "saturation": -100, "vibrance": 0
+      },
+      "lgg": {
+        "gammaR": 1.04, "gammaG": 1.04, "gammaB": 1.04
+      },
+      "curves": {
+        "rgb": [0, 0.18, 0.50, 0.82, 1],
+        "r": [0, 0.18, 0.50, 0.82, 1],
+        "g": [0, 0.18, 0.50, 0.82, 1],
+        "b": [0, 0.18, 0.50, 0.82, 1]
+      }
+    }
+  },
+  {
+    "id": "official_vision3_500t",
+    "name": "500T 都市",
+    "desc": "Vision3 500T × Ultra Endura。钨丝灯底、光晕 0.7；夜景招牌的暖橙与青影。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_vision3_500t",
+      "paperId": "kodak_ultra_endura",
+      "print": { "print_exposure": 1.02 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.3,
+        "halation_active": true, "halation_amount": 0.7,
+        "halation_boost_ev": 0.4
+      },
+      "grade": {
+        "temperature": 4, "tint": -3, "contrast": 6,
+        "brightness": 3, "saturation": -2, "vibrance": 6
+      },
+      "lgg": {
+        "liftR": 0.004, "liftG": 0.006, "liftB": 0.014,
+        "gammaR": 1.0, "gammaG": 1.0, "gammaB": 1.0,
+        "gainR": 1.03, "gainG": 1.01, "gainB": 1.02
+      },
+      "curves": {
+        "rgb": [0, 0.25, 0.52, 0.79, 1],
+        "r": [0, 0.26, 0.53, 0.80, 1],
+        "g": [0, 0.25, 0.52, 0.79, 1],
+        "b": [0, 0.24, 0.51, 0.78, 1]
+      },
+      "hsl": {
+        "bands": [
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 4, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 6, "lum": 0 },
+          { "hue": 0, "sat": 4, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 },
+          { "hue": 0, "sat": 0, "lum": 0 }
+        ]
+      }
+    }
+  },
+  {
+    "id": "official_portrait_golden_hour",
+    "name": "人像 · 黄金时刻",
+    "desc": "暖金高光、暗部留细节，日落侧逆光下肤色不脏。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_portra_400",
+      "paperId": "kodak_endura_premier",
+      "print": { "print_exposure": 1.03 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.0,
+        "halation_active": true, "halation_amount": 0.55
+      },
+      "grade": {
+        "temperature": 10, "tint": 2, "contrast": -8,
+        "brightness": 4, "saturation": -2, "vibrance": 8
+      },
+      "lgg": {
+        "liftR": 0.010, "liftG": 0.004, "liftB": 0.002,
+        "gammaR": 1.02, "gammaG": 1.01, "gammaB": 0.99,
+        "gainR": 1.04, "gainG": 1.01, "gainB": 0.97
+      },
+      "curves": {
+        "rgb": [0, 0.245, 0.510, 0.775, 1],
+        "r": [0, 0.250, 0.515, 0.780, 1],
+        "g": [0, 0.245, 0.510, 0.775, 1],
+        "b": [0, 0.235, 0.490, 0.740, 1]
+      }
+    }
+  },
+  {
+    "id": "official_portrait_studio_clean",
+    "name": "人像 · 棚拍干净",
+    "desc": "645 中性白棚、低饱和，高光平滑，适合证件与形象照。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_portra_160",
+      "paperId": "kodak_portra_endura",
+      "print": { "print_exposure": 1.01 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.6,
+        "halation_active": true, "halation_amount": 0.2
+      },
+      "grade": {
+        "temperature": 0, "tint": 1, "contrast": -4,
+        "brightness": 5, "saturation": -6, "vibrance": 4
+      },
+      "lgg": {
+        "liftR": 0.004, "liftG": 0.004, "liftB": 0.004,
+        "gammaR": 1.01, "gammaG": 1.01, "gammaB": 1.00,
+        "gainR": 1.01, "gainG": 1.00, "gainB": 1.00
+      },
+      "curves": {
+        "rgb": [0, 0.260, 0.530, 0.790, 1],
+        "r": [0, 0.260, 0.530, 0.790, 1],
+        "g": [0, 0.260, 0.530, 0.790, 1],
+        "b": [0, 0.255, 0.525, 0.785, 1]
+      },
+      "frame": {
+        "overscan_active": true,
+        "overscan_format": "120_645",
+        "overscan_holes": "white",
+        "overscan_leaks": 0.05,
+        "overscan_fog": 1.0
+      }
+    }
+  },
+  {
+    "id": "official_portrait_neon_night",
+    "name": "人像 · 霓虹夜",
+    "desc": "3200K 钨丝底配青品霓虹，光晕拉满，夜景人像肤色仍收在中间调。",
+    "body": {
+      "schema": 1,
+      "filmId": "cinestill_800t",
+      "paperId": "kodak_ultra_endura",
+      "print": { "print_exposure": 1.0 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.4,
+        "halation_active": true, "halation_amount": 1.0
+      },
+      "grade": {
+        "temperature": -10, "tint": 6, "contrast": 2,
+        "brightness": 2, "saturation": 8, "vibrance": 10
+      },
+      "lgg": {
+        "liftR": 0.002, "liftG": 0.004, "liftB": 0.012,
+        "gammaR": 1.00, "gammaG": 1.01, "gammaB": 1.03,
+        "gainR": 0.98, "gainG": 1.00, "gainB": 1.05
+      },
+      "curves": {
+        "rgb": [0, 0.250, 0.510, 0.780, 1],
+        "r": [0, 0.250, 0.515, 0.780, 1],
+        "g": [0, 0.250, 0.510, 0.775, 1],
+        "b": [0, 0.260, 0.530, 0.790, 1]
+      }
+    }
+  },
+  {
+    "id": "official_portrait_bw_soft",
+    "name": "人像 · 黑白柔光",
+    "desc": "6×7 中画幅 HP5 柔反差，提亮暗部像加了反光板，适合窗光肖像。",
+    "body": {
+      "schema": 1,
+      "filmId": "ilford_hp5_plus_400",
+      "paperId": "ilford_multigrade_iv_rc",
+      "print": { "print_exposure": 1.04 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.5,
+        "halation_active": false, "halation_amount": 0
+      },
+      "grade": {
+        "temperature": 0, "tint": 0, "contrast": -10,
+        "brightness": 4, "saturation": 0, "vibrance": 0
+      },
+      "lgg": {
+        "liftR": 0.012, "liftG": 0.012, "liftB": 0.012,
+        "gammaR": 1.03, "gammaG": 1.03, "gammaB": 1.03,
+        "gainR": 0.98, "gainG": 0.98, "gainB": 0.98
+      },
+      "curves": {
+        "rgb": [0, 0.270, 0.540, 0.790, 1],
+        "r": [0, 0.270, 0.540, 0.790, 1],
+        "g": [0, 0.270, 0.540, 0.790, 1],
+        "b": [0, 0.270, 0.540, 0.790, 1]
+      },
+      "frame": {
+        "overscan_active": true,
+        "overscan_format": "120_6x7",
+        "overscan_holes": "white",
+        "overscan_leaks": 0.05,
+        "overscan_fog": 1.0
+      }
+    }
+  },
+  {
+    "id": "official_daily_cafe",
+    "name": "日常 · 咖啡馆",
+    "desc": "暖木色与奶泡高光，低反差，3000–4000K 室内光最稳。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_gold_200",
+      "paperId": "fujifilm_crystal_archive_typeii",
+      "print": { "print_exposure": 1.0 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.1,
+        "halation_active": true, "halation_amount": 0.45
+      },
+      "grade": {
+        "temperature": 6, "tint": 2, "contrast": -2,
+        "brightness": 2, "saturation": 2, "vibrance": 6
+      },
+      "lgg": {
+        "liftR": 0.006, "liftG": 0.003, "liftB": 0.004,
+        "gammaR": 1.01, "gammaG": 1.01, "gammaB": 1.01,
+        "gainR": 1.03, "gainG": 1.01, "gainB": 0.97
+      },
+      "curves": {
+        "rgb": [0, 0.250, 0.510, 0.775, 1],
+        "r": [0, 0.255, 0.515, 0.780, 1],
+        "g": [0, 0.250, 0.510, 0.775, 1],
+        "b": [0, 0.245, 0.500, 0.765, 1]
+      }
+    }
+  },
+  {
+    "id": "official_daily_home_window",
+    "name": "日常 · 居家窗光",
+    "desc": "阴天窗光的低反差高调，白墙不偏黄，肤色通透。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_portra_400",
+      "paperId": "kodak_portra_endura",
+      "print": { "print_exposure": 1.02 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.9,
+        "halation_active": true, "halation_amount": 0.4
+      },
+      "grade": {
+        "temperature": -2, "tint": 1, "contrast": -6,
+        "brightness": 6, "saturation": -4, "vibrance": 5
+      },
+      "lgg": {
+        "liftR": 0.008, "liftG": 0.008, "liftB": 0.009,
+        "gammaR": 1.02, "gammaG": 1.02, "gammaB": 1.02,
+        "gainR": 1.00, "gainG": 1.00, "gainB": 1.01
+      },
+      "curves": {
+        "rgb": [0, 0.265, 0.535, 0.790, 1],
+        "r": [0, 0.265, 0.535, 0.790, 1],
+        "g": [0, 0.265, 0.535, 0.790, 1],
+        "b": [0, 0.260, 0.530, 0.785, 1]
+      }
+    }
+  },
+  {
+    "id": "official_daily_commute",
+    "name": "日常 · 通勤快照",
+    "desc": "消费级快照的硬度与颗粒，地铁、便利店随手拍有劲。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_ultramax_400",
+      "paperId": "kodak_ektacolor_edge",
+      "print": { "print_exposure": 0.99 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.3,
+        "halation_active": true, "halation_amount": 0.55
+      },
+      "grade": {
+        "temperature": 3, "tint": -1, "contrast": 8,
+        "brightness": 0, "saturation": 6, "vibrance": 10
+      },
+      "lgg": {
+        "liftR": 0.002, "liftG": 0.002, "liftB": 0.002,
+        "gammaR": 1.01, "gammaG": 1.01, "gammaB": 1.01,
+        "gainR": 1.02, "gainG": 1.00, "gainB": 0.99
+      },
+      "curves": {
+        "rgb": [0, 0.235, 0.500, 0.765, 1],
+        "r": [0, 0.240, 0.505, 0.770, 1],
+        "g": [0, 0.235, 0.500, 0.765, 1],
+        "b": [0, 0.230, 0.495, 0.760, 1]
+      }
+    }
+  },
+  {
+    "id": "official_daily_rainy_walk",
+    "name": "日常 · 雨天散步",
+    "desc": "青灰冷调、低饱和，湿地面反光与阴天最像日系日常。",
+    "body": {
+      "schema": 1,
+      "filmId": "fujifilm_c200",
+      "paperId": "fujifilm_crystal_archive_typeii",
+      "print": { "print_exposure": 1.01 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.0,
+        "halation_active": true, "halation_amount": 0.35
+      },
+      "grade": {
+        "temperature": -8, "tint": -2, "contrast": -3,
+        "brightness": 2, "saturation": -2, "vibrance": 4
+      },
+      "lgg": {
+        "liftR": 0.003, "liftG": 0.005, "liftB": 0.010,
+        "gammaR": 1.00, "gammaG": 1.01, "gammaB": 1.03,
+        "gainR": 0.99, "gainG": 1.00, "gainB": 1.03
+      },
+      "curves": {
+        "rgb": [0, 0.250, 0.510, 0.775, 1],
+        "r": [0, 0.245, 0.505, 0.770, 1],
+        "g": [0, 0.250, 0.510, 0.775, 1],
+        "b": [0, 0.255, 0.520, 0.785, 1]
+      }
+    }
   }
 ]

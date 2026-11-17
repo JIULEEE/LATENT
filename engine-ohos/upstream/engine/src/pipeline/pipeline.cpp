@@ -423,6 +423,40 @@ bool Pipeline::build(const Params& params, std::string& error) {
         if (!baked_.output_matrix) return false;
     }
 
+    // --- the direct-output path's input -> output matrix -------------------
+    // Only needed when the frames genuinely differ. The engine's input is
+    // always linear float32 RGB (the app applies the sRGB EOTF itself before
+    // `spk_open`; `input_cctf_decoding` is for callers that hand over encoded
+    // codes instead), so the same input and output space is an identity
+    // matrix and the node is skipped. When the spaces differ (the host
+    // harness hands over linear ProPhoto and asks for sRGB, for instance) the
+    // source still has to be brought into the output space before the
+    // encoder, or every pixel is mislabelled.
+    //
+    // ★ The output CCTF is a separate decision: `run_source_direct` encodes
+    //   whenever `io.output_cctf_encoding` is set, matching the print chain's
+    //   `node_cctf`. It must not be gated on this matrix -- doing so returned
+    //   linear values for the app's sRGB -> sRGB configuration.
+    source_direct_matrix_ = false;
+    if (params_.io.source_direct) {
+        source_direct_matrix_ =
+            params_.io.input_color_space != params_.io.output_color_space;
+        if (source_direct_matrix_) {
+            Mat3 m;
+            // CAT02, like the print chain's `matrix_XYZ_to_RGB`: ProPhoto's
+            // D50 white and sRGB's D65 white are different, and without an
+            // adaptation the source would come out with a warm cast (B
+            // measured -13 DN on the host's linear-ProPhoto input).
+            if (!colour_->matrix_RGB_to_RGB(params_.io.input_color_space,
+                                            params_.io.output_color_space, "CAT02", m, error))
+                return false;
+            double row[9];
+            transposed(m, row);   // spk_matmul3's convention
+            baked_.source_direct_matrix = gpu_->upload_persistent_f32(row, 9, error);
+            if (!baked_.source_direct_matrix) return false;
+        }
+    }
+
     // EDR is applied to the completed linear print scan immediately before
     // CCTF encoding. Each print profile carries its measured native-Y ->
     // extended-Y table. No table means no calibrated EDR; never substitute
@@ -497,6 +531,19 @@ bool Pipeline::build(const Params& params, std::string& error) {
     // The node count the frontend's progress bar divides by. Counted the same
     // way as `len(pipe._topology)`: the nodes that survive pruning.
     node_count_ = 0;
+    if (params_.io.source_direct) {
+        node_count_ += 1;                                                // input_cast
+        node_count_ += params_.io.input_cctf_decoding ? 1 : 0;           // decode_input
+        node_count_ += params_.io.geometry.is_identity() ? 0 : 1;        // geometry
+        // The border / date back, now drawn inside the direct run (0.59.3).
+        node_count_ += (params_.film_render.overscan.active ||
+                        params_.film_render.date_imprint.active) ? 1 : 0; // overscan
+        node_count_ += params_.film_render.overscan.active ? 1 : 0;       // overscan_light
+        node_count_ += source_direct_matrix_ ? 1 : 0;                     // input -> output RGB
+        node_count_ += params_.io.output_cctf_encoding ? 1 : 0;           // cctf_encode
+        built_ = true;
+        return true;
+    }
     node_count_ += 1;                                                    // input_cast
     node_count_ += params_.io.input_cctf_decoding ? 1 : 0;               // decode_input
     node_count_ += params_.io.geometry.is_identity() ? 0 : 1;            // geometry
@@ -2537,8 +2584,101 @@ std::vector<StripSpan> Pipeline::strip_plan(uint32_t plane_h) const {
     return plan;
 }
 
+bool Pipeline::run_source_direct(const Image& in, Image& out, Progress* progress,
+                                 std::string& error) {
+    if (!built_) { error = "pipeline was not built"; return false; }
+    progress_ = progress;
+    begin_progress();
+    last_ae_ev_.reset();
+
+    Image cur = in, next;
+    // The same preprocessing the normal chain starts with, then geometry --
+    // the crop and the turns are what the editor's "original" means. Nothing
+    // below the film prefix runs: no film, no exposure, no print, no scanner.
+    SPK_NODE(node_input_cast(cur, next, error)); cur = next;
+    SPK_NODE(node_decode_input(cur, next, error)); cur = next;
+    SPK_NODE(node_geometry(cur, next, error)); cur = next;
+    // The film's pixel pitch, in `film_prefix`'s own expression (RFC-032 §27:
+    // with overscan on the frame *is* the format's gate, so its long edge in
+    // millimetres is the format's). `node_geometry` has already recorded the
+    // pre-crop long edge above, so this is the same pitch the print chain
+    // would fix for this frame.
+    //
+    // It has to be set *here*, before `node_overscan`: that node turns
+    // millimetres into pixels (`frame_w_mm_ = frame.w * pixel_size_um_ / 1000`)
+    // and lays out the gate, rebate and date with `pixel_size_um_`. With the
+    // border off the value is the same one the old tail recorded, so an
+    // untouched direct frame stays byte-identical.
+    if (source_long_edge_ == 0) source_long_edge_ = std::max(in.h, in.w);
+    {
+        const double long_mm = overscan_wanted()
+            ? overscan_gate_long_mm()
+            : (params_.camera.film_format_mm > 0.0 ? params_.camera.film_format_mm : 35.0);
+        pixel_size_um_ = long_mm * 1000.0 / double(source_long_edge_);
+    }
+    // The border and the date back live in the film's **linear scene exposure
+    // domain** -- the print chain hands `node_overscan` exactly that after
+    // `film_scale_and_expose` / `film_boost`. The direct run's frame is in
+    // that domain here too: the engine's input is always linear float32 RGB
+    // (the app applies the sRGB EOTF before `spk_open`; `input_cctf_decoding`
+    // only matters for callers that hand over encoded codes, and even then
+    // `node_decode_input` has already linearised it above). So the canvas is
+    // built before the matrix: the whole canvas -- picture and film -- then
+    // goes through the one direct transform, which is what keeps the picture
+    // area equal to the untransformed source. Building it after `matmul3`
+    // would instead feed the kernel output-space values and add the film's
+    // exposure in the wrong primaries.
+    if (overscan_wanted() || params_.film_render.date_imprint.active) {
+        SPK_NODE(node_overscan(cur, next, error)); cur = next;
+    }
+    if (overscan_wanted()) {
+        // `node_overscan` lays out the film's *exposure*; where there is no
+        // film is an alpha in the layout, and the perforations are punched by
+        // the print stage's `overscan_light` (it composites the scan's white
+        // through `film_alpha`). The direct run has no print stage, so run the
+        // same node here. It is alpha compositing: every pixel with film
+        // (the picture included) is returned unchanged; only holes and the
+        // carrier are replaced. The value is the same linear light the print
+        // chain uses (white for `holes = white`), so the holes do not go grey.
+        SPK_NODE(node_overscan_light(cur, next, error)); cur = next;
+    }
+    // The tail is the print chain's, minus gamut compression and EDR (which
+    // would no longer be the source): bring the frame into the output
+    // primaries, then encode it. Both steps are decided independently.
+    //
+    // ★ The matrix runs only when the spaces differ (identity otherwise), but
+    //   the encoder follows `io.output_cctf_encoding` alone -- the same
+    //   condition `node_cctf` uses on the print side. Gating the encoder on
+    //   the matrix was the defect: with the app's sRGB -> sRGB configuration
+    //   nothing ran, and linear values were returned to a caller that decodes
+    //   them as encoded (`(q+128)>>8`), darkening every frame by one stop.
+    if (source_direct_matrix_) {
+        // `build()` counts this node; without a Timer the progress bar stops at
+        // the previous node and then jumps to 100. The Timer lives at this call
+        // site (the only place the direct matrix is used) so the old chain's
+        // `scanning.xyz_to_rgb` node keeps exactly one fired node, as before.
+        Timer t(this, "source_direct.rgb");
+        SPK_NODE(matmul3(cur, baked_.source_direct_matrix, next, error));
+        cur = next;
+    }
+    if (params_.io.output_cctf_encoding) {
+        SPK_NODE(node_cctf(cur, next, error)); cur = next;
+    }
+    // `run_print` asks for a positive pitch (every reprint is preceded by a
+    // film run that made one); this path has no film, so the pitch was
+    // recorded before the border node above.
+    out = cur;
+    if (progress_) {
+        std::lock_guard<std::mutex> guard(progress_->mutex);
+        progress_->done = true;
+    }
+    progress_ = nullptr;
+    return true;
+}
+
 bool Pipeline::run_film(const Image& in, Image& out, Progress* progress, std::string& error) {
     if (!built_) { error = "pipeline was not built"; return false; }
+    if (params_.io.source_direct) return run_source_direct(in, out, progress, error);
     progress_ = progress;
     begin_progress();
     last_ae_ev_.reset();
@@ -2794,6 +2934,9 @@ bool Pipeline::band_into(const Image& band, const BandRead& read, Image& plane,
 bool Pipeline::run_film_striped(const Image& in, Image& out, Progress* progress,
                                std::string& error) {
     if (!built_) { error = "pipeline was not built"; return false; }
+    // The direct path is three nodes over the whole plane; stripping it would
+    // buy nothing and geometry is whole-frame anyway.
+    if (params_.io.source_direct) return run_source_direct(in, out, progress, error);
     progress_ = progress;
     begin_progress();
     last_ae_ev_.reset();
@@ -2855,6 +2998,20 @@ bool Pipeline::run_print(const Image& cmy, Image& out, Progress* progress, std::
         error = "run_print was called before any run_film, so the film's pixel pitch is unknown";
         return false;
     }
+    // `run_source_direct` already produced the final frame; the print chain
+    // would put a paper, exposure and scanner back on top of the source. This
+    // is after the pitch check so a mis-called direct pipeline still reports
+    // the missing film instead of silently passing the input through.
+    if (params_.io.source_direct) {
+        begin_progress();
+        out = cmy;
+        if (progress_) {
+            std::lock_guard<std::mutex> guard(progress_->mutex);
+            progress_->done = true;
+        }
+        progress_ = nullptr;
+        return true;
+    }
     if (!print_prefix(error)) { progress_ = nullptr; return false; }
     if (!prepare_contrast_mask(cmy, error)) { progress_ = nullptr; return false; }
     const bool ok = print_segment(cmy, out, error);
@@ -2875,6 +3032,18 @@ bool Pipeline::run_print_striped(const Image& cmy, Image& out, Progress* progres
     if (pixel_size_um_ <= 0.0) {
         error = "run_print was called before any run_film, so the film's pixel pitch is unknown";
         return false;
+    }
+    // As `run_print`: the source is the completed frame. After the pitch check,
+    // so a direct pipeline that never ran its film half still reports the error.
+    if (params_.io.source_direct) {
+        begin_progress();
+        out = cmy;
+        if (progress_) {
+            std::lock_guard<std::mutex> guard(progress_->mutex);
+            progress_->done = true;
+        }
+        progress_ = nullptr;
+        return true;
     }
     if (!print_prefix(error)) { progress_ = nullptr; return false; }
     if (!prepare_contrast_mask(cmy, error)) { progress_ = nullptr; return false; }

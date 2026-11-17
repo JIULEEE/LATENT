@@ -35,9 +35,122 @@ FILM = "kodak_portra_400"
 PRINT = "kodak_portra_endura"
 
 
+RUNTIME_DLLS = ("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")
+
+# The status codes a Windows loader produces before `main` runs. Both arrive
+# with an empty stdout and an empty stderr, which is why the old script's
+# reader could only say "stdout closed".
+STATUS_DLL_NOT_FOUND = 0xC0000135
+STATUS_ENTRYPOINT_NOT_FOUND = 0xC0000139
+
+
+def _runtime_dir(directory):
+    """The directory itself if all three MinGW runtime DLLs are in it."""
+    if directory and all(os.path.isfile(os.path.join(directory, n)) for n in RUNTIME_DLLS):
+        return directory
+    return None
+
+
+def _candidate_dirs():
+    """Every plausible runtime directory, in the order worth trying.
+
+    ★ The compiler the binary was linked with comes first. `C:/msys64/mingw64`
+      and `C:/msys64/ucrt64` (and Git's own `D:/Software/Git/ucrt64`) both
+      carry a `libstdc++-6.dll`, but they are different ABIs; loading the
+      ucrt64 one into a mingw64-linked host fails at the loader with
+      `0xC0000139` (ENTRYPOINT_NOT_FOUND). "Found a DLL on PATH" is therefore
+      not the same as "found the right DLL", and PATH order decides.
+    """
+    dirs = []
+    cache = os.path.join(ROOT, "engine-ohos", "build", "host-film", "CMakeCache.txt")
+    try:
+        with open(cache, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("CMAKE_CXX_COMPILER:") and "=" in line:
+                    dirs.append(os.path.dirname(line.split("=", 1)[1].strip()))
+                    break
+    except OSError:
+        pass
+    dirs += [r"C:\msys64\mingw64\bin", r"C:\msys64\ucrt64\bin"]
+    dirs.append(os.path.dirname(HOST))
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        dirs.append(entry)
+    seen, out = set(), []
+    for d in dirs:
+        key = os.path.normcase(os.path.abspath(d)) if d else ""
+        if key and key not in seen and _runtime_dir(d):
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+def _launches(directory):
+    """Does the host actually start with `directory` first on PATH?
+
+    `--version` runs before any engine setup and prints one line, so it is a
+    cheap launcher probe: a wrong-ABI runtime fails here, at the loader, not
+    later inside a session. Returns None on success, else a short reason.
+    """
+    if not os.path.isfile(HOST):
+        return "host binary missing: %s" % HOST
+    env = dict(os.environ)
+    if directory:
+        env["PATH"] = directory + os.pathsep + env.get("PATH", "")
+    try:
+        p = subprocess.run([HOST, "--version"], capture_output=True, env=env, timeout=60)
+    except OSError as e:
+        return "could not start host: %s" % e
+    except subprocess.TimeoutExpired:
+        return "host --version did not finish within 60 s"
+    if p.returncode == 0 and p.stdout.strip():
+        return None
+    status = p.returncode & 0xFFFFFFFF
+    if status == STATUS_DLL_NOT_FOUND:
+        return "0xC0000135 DLL not found"
+    if status == STATUS_ENTRYPOINT_NOT_FOUND:
+        return "0xC0000139 entry point not found (wrong MinGW ABI)"
+    return "exit %d (0x%08X), stderr %r" % (p.returncode, status,
+                                            p.stderr[:160].decode("utf-8", "replace"))
+
+
+def ensure_host_runtime_on_path():
+    """Put a MinGW runtime the host can actually load first on PATH.
+
+    The host is linked by `C:/msys64/mingw64/bin/g++.exe` and imports
+    libstdc++-6.dll / libgcc_s_seh-1.dll / libwinpthread-1.dll. Launched from
+    a plain shell it dies in the loader -- `0xC0000135` when the DLLs are
+    absent, `0xC0000139` when the ones on PATH belong to another ABI (Git's
+    ucrt64 is on the default PATH here and is exactly that) -- with no stdout
+    and no stderr. That is the `host stdout closed` the script used to report;
+    the protocol was never the problem.
+
+    Candidates are probed with `--version` and the first one that really
+    starts is prepended to PATH. Returns the directory, or None when the
+    binary starts with the PATH as it is.
+    """
+    if _launches(None) is None:
+        return None
+    reasons = []
+    for directory in _candidate_dirs():
+        why = _launches(directory)
+        if why is None:
+            os.environ["PATH"] = directory + os.pathsep + os.environ.get("PATH", "")
+            return directory
+        reasons.append("%s: %s" % (directory, why))
+    raise RuntimeError("no usable MinGW runtime for %s; tried %s" % (
+        HOST, "; ".join(reasons) or "nothing"))
+
+
 class Host:
     def __init__(self, exe, resources, log_path):
+        self.runtime_dir = ensure_host_runtime_on_path()
+        if not os.path.isfile(exe):
+            raise RuntimeError(
+                "host binary missing: %s (build engine-ohos/build/host-film first)" % exe)
         self.log = open(log_path, "w", encoding="utf-8")
+        if self.runtime_dir:
+            self.log.write("[launcher] MinGW runtime from %s\n" % self.runtime_dir)
+            self.log.flush()
         self.proc = subprocess.Popen(
             [exe, "--resources", resources, "--log-level", "debug"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -55,6 +168,34 @@ class Host:
             self.log.write("[host] " + line + "\n")
             self.log.flush()
 
+    def _exit_diagnosis(self):
+        """Why the child stopped answering: exit code, hex status, stderr tail.
+
+        The old script raised a bare `host stdout closed`, which hid the real
+        cause (a launcher failure -- missing DLLs -- looks identical to a
+        protocol error from the reader's side). Windows exit codes are 32-bit
+        status values, so print both the signed form `Popen.returncode` gives
+        and the unsigned/hex form `0xC0000135` users search for.
+        """
+        try:
+            code = self.proc.wait(timeout=2)
+        except Exception:
+            return "host is alive but stopped writing (no exit within 2 s)"
+        status = code & 0xFFFFFFFF
+        hint = ""
+        if status == STATUS_DLL_NOT_FOUND:
+            hint = (" -- STATUS_DLL_NOT_FOUND: libstdc++-6.dll / libgcc_s_seh-1.dll / "
+                    "libwinpthread-1.dll not on PATH. The launcher should have added %s; "
+                    "check that directory still has the three DLLs." % (
+                        self.runtime_dir or "a MinGW bin directory"))
+        elif status == STATUS_ENTRYPOINT_NOT_FOUND:
+            hint = (" -- STATUS_ENTRYPOINT_NOT_FOUND: a different-ABI MinGW runtime "
+                    "shadowed %s (Git's ucrt64 is the usual culprit)."
+                    % (self.runtime_dir or "the linked runtime"))
+        tail = " | ".join(self._stderr_lines[-4:])
+        return "host exited with code %d (0x%08X)%s%s" % (
+            code, status, hint, ("; stderr: " + tail) if tail else "; stderr empty")
+
     def _write(self, obj, payload=b""):
         head = json.dumps(obj, separators=(",", ":")).encode()
         self.proc.stdin.write(struct.pack("<II", len(head), len(payload)) + head + payload)
@@ -65,7 +206,8 @@ class Host:
         while len(buf) < n:
             chunk = self.proc.stdout.read(n - len(buf))
             if not chunk:
-                raise RuntimeError("host stdout closed")
+                raise RuntimeError("host stdout closed at %d/%d bytes: %s" % (
+                    len(buf), n, self._exit_diagnosis()))
             buf += chunk
         return buf
 
@@ -91,7 +233,13 @@ class Host:
             self.proc.wait(timeout=10)
         except Exception:
             self.proc.kill()
+            self.proc.wait(timeout=10)
         self._t.join(timeout=2)
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
         self.log.close()
 
 
@@ -119,6 +267,43 @@ def stats(rgb):
 def rmse(a, b):
     d = a.astype(np.float64) - b.astype(np.float64)
     return round(float(np.sqrt((d * d).mean())), 3)
+
+
+def srgb_decode(codes):
+    """sRGB 8-bit codes in 0..1 -> linear light, the EOTF the App applies."""
+    c = np.clip(codes, 0.0, 1.0)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def app_linear_srgb_input(path=INPUT, long_edge=LONG_EDGE):
+    """The App's actual engine input for an 8-bit sRGB JPEG.
+
+    `napi_init.cpp` runs the sRGB EOTF over the RGBA8 buffer and then opens
+    with `input_color_space="sRGB"` (not ProPhoto). A host script that feeds
+    a JPEG with `input_color_space="ProPhoto RGB"` is a *different* pipeline
+    -- the memory `latent-host-harness-not-app-config` records the 0.59.0
+    false-green this caused. This returns the same linear floats the App
+    hands `spk_open`.
+    """
+    im = Image.open(path).convert("RGB")
+    scale = long_edge / max(im.size)
+    if scale < 1:
+        im = im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))),
+                       Image.LANCZOS)
+    return srgb_decode(np.asarray(im, dtype=np.float64) / 255.0)
+
+
+def write_linear_srgb_tiff(linear_srgb, path):
+    """Write App-style linear sRGB floats so the host passes them unchanged.
+
+    `image_io.cpp` treats an untagged 32-bit float TIFF as linear ProPhoto and
+    then applies `inv(PP)·PP` = identity, so these values reach the engine
+    exactly as written. A pre-warped 8-bit PNG is not usable: relabelling sRGB
+    codes as ProPhoto puts 35 % of `default_scene.jpg` outside the sRGB gamut.
+    """
+    import tifffile
+    tifffile.imwrite(path, linear_srgb.astype(np.float32), photometric="rgb")
+    return path
 
 
 def border_scan(rgb, inner):

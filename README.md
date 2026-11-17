@@ -9,7 +9,7 @@ LATENT（中文名「潜影」）是一款基于 ArkTS / ArkUI 的鸿蒙原生�
 HarmonyOS 上：导入一张 RAW，选好胶片与相纸，几十秒内得到一张按物理过程建模的照片——
 81 个波长穿过染料层，颗粒、光晕与成色剂耦合都按画幅的微米尺度计算，而不是 LUT 套色。
 
-- 当前版本：**0.56.0**（bundle `com.latentfilm.app`）
+- 当前版本：**0.58.0**（bundle `com.latentfilm.app`）
 - 目标平台：HarmonyOS NEXT（HarmonyOS 6.1.1 / API 24）
 - 开源协议：**GPL-3.0**
 

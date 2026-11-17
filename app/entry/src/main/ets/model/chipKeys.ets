@@ -58,6 +58,8 @@ export const CHIP_OVERSCAN_F = 'overscan_f';
 export const CHIP_IMPRINT = 'imprint';
 export const CHIP_ROTATE = 'rotate';
 export const CHIP_CROP = 'crop';
+/** A2 透视（梯形校正）：四角拖动面板，无下排参数（整块面板）。 */
+export const CHIP_PERSPECTIVE = 'perspective';
 /** v0.49.x：印相 EDR（引擎键 extended_dynamic_range），UI 放在前期 › 光学。 */
 export const CHIP_EDR = 'edr';
 // 镜头彩色滤镜（Wratten）：deckChip 状态键，取值域见 model/cameraFilters。
@@ -136,6 +138,7 @@ const CHIP_ENTRIES: ChipEntry[] = [
   new ChipEntry(CHIP_IMPRINT, '背印'),
   new ChipEntry(CHIP_ROTATE, '旋转'),
   new ChipEntry(CHIP_CROP, '裁切'),
+  new ChipEntry(CHIP_PERSPECTIVE, '透视'),
   new ChipEntry(CHIP_EDR, '高动态范围'),
   new ChipEntry(CHIP_CAMERA_FILTER, '滤镜'),
   // 局部调整

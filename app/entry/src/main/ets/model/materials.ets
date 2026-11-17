@@ -295,6 +295,12 @@ export function findFilm(id: string): FilmStock | null {
   return null;
 }
 
+/** 彩色反转片（profile type=positive）：开会话时必须 scan_film=true。 */
+export function isPositiveFilmId(id: string): boolean {
+  const film = findFilm(id);
+  return film !== null && film.kind === 'color-reversal';
+}
+
 export function findPaper(id: string): PaperStock | null {
   for (const paper of ALL_PAPERS) {
     if (paper.id === id) return paper;

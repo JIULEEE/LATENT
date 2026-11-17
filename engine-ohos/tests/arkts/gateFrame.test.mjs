@@ -14,7 +14,7 @@ const ETS = join(ROOT, 'app/entry/src/main/ets');
 const SRC = join(ETS, 'model');
 const BUILD = join(HERE, '.build');
 mkdirSync(BUILD, { recursive: true });
-for (const name of ['gateCrop', 'geometryParams', 'frameParams', 'paramSpec', 'errorText',
+for (const name of ['gateCrop', 'perspectiveMath', 'geometryParams', 'frameParams', 'paramSpec', 'errorText',
   'renderLifecycle', 'splitMath']) {
   let text = readFileSync(join(SRC, `${name}.ets`), 'utf8');
   text = text.replace(/from '\.\/([A-Za-z0-9_]+)'/g, "from './$1.ts'");
@@ -327,8 +327,10 @@ ok('换项目 / 换照片 / 进双帧时片门取景状态归零；取景进会�
   assert.match(between(VM, 'private currentSignature(): string {', '\n  }\n'), /\|gate=\$\{this\.gateKey\}/);
 });
 ok('裁切页：提案乘在眼前这块取景上（appliedCrop），不是直接乘用户裁切', () => {
-  assert.match(between(VM, '  appliedCrop(): CropRect {', '\n  }\n'),
-    /return this\.gateBaked \? this\.gateDisplay : this\.geometry\.crop;/);
+  // A2 透视起：取景 = effectiveCrop()（quad 的自动内接框）；烘片门时再映射回显示帧。
+  const body = between(VM, '  appliedCrop(): CropRect {', '\n  }\n');
+  assert.ok(body.includes('effectiveCrop(this.geometry)'));
+  assert.match(body, /mapCropFromUnit\(this\.gateDisplay, effectiveCrop\(this\.sessionGeometry\(\)\)\)/);
   assert.ok(PAGE.includes('composeCrop(this.vm.appliedCrop(), this.pendingCrop)'));
 });
 
@@ -486,9 +488,10 @@ ok('6 接线：S2Editor 裁切层 / 比例卡都用 cropRectValue()；CropOverla
   const body = build.slice(build.indexOf('  build() {'));
   const xs = body.split('\n').filter((l) => /^\s+x: /.test(l) || /\{ x: /.test(l));
   assert.ok(xs.length >= 13);
-  for (const l of xs) assert.ok(l.includes('this.ox()'), l);
+  // 裁切分支写 this.ox()；透视分支走 kx()/ky()（内部同样先加 this.ox()/this.oy()，见 CropOverlay 注释）。
+  for (const l of xs) assert.ok(l.includes('this.ox()') || l.includes('this.kx('), l);
   const ys = body.split('\n').filter((l) => /^\s+y: /.test(l));
-  for (const l of ys) assert.ok(l.includes('this.oy()'), l);
+  for (const l of ys) assert.ok(l.includes('this.oy()') || l.includes('this.ky('), l);
   assert.match(OVERLAY, /this\.downX = Number\(t\.x\) - this\.ox\(\);\n\s+this\.downY = Number\(t\.y\) - this\.oy\(\);/);
   assert.match(OVERLAY, /private ox\(\): number \{\n    return this\.rect\.left;/);
 });

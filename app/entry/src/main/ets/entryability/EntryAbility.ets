@@ -17,6 +17,10 @@ import { applySystemBars, IMMERSIVE_KEY, readCutoutInset } from '../services/sys
 import { normalizeSpace } from '../model/colorSpace';
 import { preferences } from '@kit.ArkData';
 import { IMPORT_LIMIT_PREF_KEY, IMPORT_PREFS_STORE, resolveImportLimit } from '../model/imageBudget';
+// 皮肤：冷启动回填活色板（页面只读 tokens#DARK），窗口底色/系统栏跟随当前皮肤。
+import { barContentColor, bootTheme } from '../services/themeApply';
+import { currentThemeId, isDarkTheme } from '../theme/active';
+import { DARK } from '../theme/tokens';
 
 const DOMAIN = 0xD005;
 const TAG = 'LatentM1';
@@ -66,9 +70,13 @@ export default class EntryAbility extends UIAbility {
       types = -1;
       count = 0;
     }
-    // 全站只有暗色一套令牌；不钉进程色档，HDS 会按系统浅色给胶囊画白底。
+    // 全站皮肤：先把上次选择写进活色板（页面只信任 tokens#DARK），再按深浅色档钉进程色档。
+    // 顺序不能反：色档要读 bootTheme 之后的 currentThemeId()。
+    bootTheme(this.context);
     try {
-      this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
+      this.context.getApplicationContext().setColorMode(
+        isDarkTheme(currentThemeId()) ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
+          : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'setColorMode failed: %{public}s', JSON.stringify(e));
     }
@@ -239,16 +247,17 @@ export default class EntryAbility extends UIAbility {
     LogService.flushAll();
   }
 
-  /** 暗底 App 必须自己改窗口底色，否则底部手势条区域与回弹都会露白。 */
+  /** 暗底 App 必须自己改窗口底色，否则底部手势条区域与回弹都会露白。颜色跟随当前皮肤。 */
   private paintWindowBase(windowStage: window.WindowStage): void {
     try {
       const mainWindow = windowStage.getMainWindowSync();
-      mainWindow.setWindowBackgroundColor('#0A0A0C');
+      const contentColor = barContentColor();
+      mainWindow.setWindowBackgroundColor(DARK.bgBase);
       mainWindow.setWindowSystemBarProperties({
-        statusBarColor: '#0A0A0C',
-        navigationBarColor: '#0A0A0C',
-        statusBarContentColor: '#F2F2F4',
-        navigationBarContentColor: '#F2F2F4'
+        statusBarColor: DARK.bgBase,
+        navigationBarColor: DARK.bgBase,
+        statusBarContentColor: contentColor,
+        navigationBarContentColor: contentColor
       }).catch((error: Error) => {
         hilog.warn(DOMAIN, TAG, 'system bar colors unavailable: %{public}s', error.message);
       });

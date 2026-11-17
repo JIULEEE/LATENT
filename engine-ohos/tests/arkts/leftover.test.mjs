@@ -70,7 +70,7 @@ ok('项2 接线：S2Editor.splitBar 边框分支用 splitBarLayout + pictureRect
 });
 
 // ---------------------------------------------------------------------------- 项 3
-for (const n of ['geometryParams', 'frameParams', 'paramSpec']) load(n);
+for (const n of ['perspectiveMath', 'geometryParams', 'frameParams', 'paramSpec']) load(n);
 const GATE = await import(load('gateCrop'));
 const geo = (c, o = {}) => Object.assign({ quarterTurns: 0, rotationDeg: 0, flipH: false, flipV: false,
   crop: c, lockGate: true }, o);

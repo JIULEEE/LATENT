@@ -164,7 +164,7 @@ struct AboutDetailPage {
         Text(spec.value)
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.bodySize)
-          .fontColor(spec.accent ? DARK.accent : DARK.textTertiary)
+          .fontColor(spec.accent ? DARK.accentInk : DARK.textTertiary)
       }
 
       if (spec.chevron) {

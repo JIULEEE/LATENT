@@ -6,7 +6,9 @@
     "products": [
       {
         "name": "default",
-        "targetSdkVersion": "6.1.1(24)",
+        // API 26 起 HarmonyOS 平台版本采用 26.0.0 的点分写法（无 "(NN)" 后缀）；
+        // SDK 的 hos-config.json 映射：26.0.0 <-> 26.0.0。
+        "targetSdkVersion": "26.0.0",
         "compatibleSdkVersion": "6.1.0(23)",
         "runtimeOS": "HarmonyOS",
         "buildOption": {
@@ -26,7 +28,7 @@
       // IDE 会写入加密口令 + material/，再给这里补 "signingConfig": "release" 即可。
       {
         "name": "release",
-        "targetSdkVersion": "6.1.1(24)",
+        "targetSdkVersion": "26.0.0",
         "compatibleSdkVersion": "6.1.0(23)",
         "runtimeOS": "HarmonyOS",
         "buildOption": {

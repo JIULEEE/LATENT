@@ -49,6 +49,7 @@ import {
   findFilm,
   isNoFilm
 } from '../model/materials';
+import { shouldSourceDirect } from '../model/sourceDirect';
 import { PresetBody } from '../model/preset';
 import { normalizePrint, neutralResyncDelta, FILTER_SHIFT_SCALE } from '../model/printParams';
 import { NeutralFilters, OpenReport, RenderParams, RenderReport } from '../model/types';
@@ -368,7 +369,8 @@ export class BatchExporter {
         }
       }
       item.prepared = prepared;
-      const params = this.params(recipe);
+      const direct = this.sourceDirect(recipe, frame);
+      const params = this.params(recipe, direct);
       this.emit(index, total, name, 'render');
       let outWidth = prepared.width;
       let outHeight = prepared.height;
@@ -395,7 +397,7 @@ export class BatchExporter {
           throw new Error(opened.error ?? '引擎会话打开失败');
         }
         item.token = opened.token;
-        const delta = this.fullDelta(recipe, frame, geometry, opened.neutral);
+        const delta = this.fullDelta(recipe, frame, geometry, opened.neutral, direct);
         if (delta.length > 2) {
           const set = await setSessionParams(item.token, delta);
           if (!set.ok) throw new Error(set.error ?? '参数下发失败');
@@ -524,7 +526,7 @@ export class BatchExporter {
   }
 
   /** 新会话的渲染参数：与 EditorVM 的 `params()` 同形，批量不读编辑器状态。 */
-  private params(recipe: Recipe): RenderParams {
+  private params(recipe: Recipe, direct: boolean): RenderParams {
     const film = findFilm(recipe.filmId);
     const noFilm = isNoFilm(film);
     return {
@@ -533,14 +535,39 @@ export class BatchExporter {
       film_stock: noFilm ? DEFAULT_FILM_ID : recipe.filmId,
       print_stock: recipe.paperId,
       film_bypass: noFilm,
+      // 默认态直出：配方全默认时，批量出的图必须和编辑器的原图一致。
+      // 引擎只认这一个显式键，判定口径与 EditorVM 共用 `model/sourceDirect`。
+      source_direct: direct,
       preview_long_edge: 1600,
       filter_shift_scale: FILTER_SHIFT_SCALE
     };
   }
 
+  /**
+   * 批量侧的默认态直出判定：配方里带着与编辑器快照相同的全部字段，直接套
+   * `shouldSourceDirect()`（单一口径）。几何不参与判定，直出路径仍应用几何。
+   */
+  private sourceDirect(recipe: Recipe, frame: FrameParams): boolean {
+    return shouldSourceDirect({
+      noFilm: isNoFilm(findFilm(recipe.filmId)),
+      paperId: recipe.paperId,
+      // 与 `fullDelta()` 同口径：设置里关掉边框/背印时引擎收到的就是全关。
+      frame: frameForEngine(frame, AppStorage.get<boolean>('experimentalUi') ?? true),
+      print: normalizePrint(recipe.print),
+      neutralManual: recipe.neutralManual === true,
+      grade: parseGrade(recipe.grade),
+      lgg: parseLgg(recipe.lgg),
+      curves: parseCurves(recipe.curves),
+      hsl: parseHsl(recipe.hsl),
+      local: normalizeLocalAdjust(recipe.localAdjust),
+      shoot: normalizeShoot(recipe.shoot),
+      geometry: parseGeometry(recipe.geometry)
+    });
+  }
+
   /** 全量下发配方：新会话里引擎是默认值，只发差异会留下上一张的残留。 */
   private fullDelta(recipe: Recipe, frame: FrameParams, geometry: GeometryParams,
-    neutral: NeutralFilters | undefined): string {
+    neutral: NeutralFilters | undefined, direct: boolean): string {
     // v0.49.0 审查 M10：老 recipe 的 shoot/frame/print 可能缺键；统一补齐后再序列化，
     // 否则会拼出 `"overscan_pair":undefined` 这类非法 JSON。
     // `frame` / `geometry` 由 runOne 传入：它们可能是「仅本次渲染」的版本（清双帧 / 片门裁切）。
@@ -561,6 +588,8 @@ export class BatchExporter {
     const curve = recipe.latitudeCurve;
     if (curve !== undefined && curve.length > 2 && curve[0] === '{') this.pushObject(parts, curve);
     parts.push(`"film_bypass":${noFilm}`);
+    // 会话是按同一个判定开的；这里再显式写一次，避免任何参数树重建把它带回 false。
+    parts.push(`"source_direct":${direct}`);
     return `{${parts.join(',')}}`;
   }
 

@@ -57,7 +57,8 @@ import {
   VISUAL_SLIDER,
   VISUAL_SWITCH
 } from '../model/editorGuide';
-import { DARK, FONT_FAMILY, MOTION, RADIUS, SPACE, TYPE } from '../theme/tokens';
+import { DARK, FONT_FAMILY, METRICS, MOTION, RADIUS, SPACE, TYPE } from '../theme/tokens';
+import { glassBlur, glassBorderColor, glassBorderWidth, glassFillColor } from '../theme/glass';
 
 /**
  * v0.51.0：分组从 7 组涨到 8 组，单行横滑会把「市场与配方」藏到屏幕外。
@@ -68,8 +69,16 @@ const CHIP_ROW_H = 44;
 /** 每行最多几组：等于组数的一半向上取整，新增分组时自动重排。 */
 const CHIP_SPLIT = Math.ceil(EDITOR_GUIDE.length / 2);
 const CHIP_BAR_H = CHIP_ROW_H * 2;
-/** 分组「!」直径：与 S2Editor 材料卡 BADGE_SIZE 同款（18vp 磨砂圆 + 白「!」+ 24vp 热区）。 */
+/** 分组「!」直径：与 S2Editor 材料卡 BADGE_SIZE 同款（18vp 圆 + 「!」+ 44vp 热区）。 */
 const GROUP_HELP_BADGE: number = 18;
+/**
+ * 分组「!」的可点容器边长（AGENTS §1.2）。
+ * ★ 必须是**真实布局尺寸**，不能再靠 responseRegion 外扩：真机实测外扩会被父 Row 裁掉，
+ *   有效热区只剩标题行高（24vp）。18vp 视觉圆仍居中/贴边放在这个 44vp 容器里。
+ */
+const GROUP_HELP_HIT: number = METRICS.touchMin;
+/** 44 → 18 的单侧回填量；用于保持圆心的视觉位置不变。 */
+const GROUP_HELP_HIT_INSET: number = (GROUP_HELP_HIT - GROUP_HELP_BADGE) / 2;
 
 /** `#RRGGBB` → `rgba(r,g,b,a)`：`linearGradient` 的 colors 不吃 8 位 hex，只能拼串。
  *  与 `components/EdgeFade.ets` 的 `withAlpha` 同一算法（那里是私有的，不改共享组件就复制这 5 行）。 */
@@ -87,9 +96,18 @@ function withAlpha(hex: string, alpha: number): string {
  */
 const CHIP_SCRIM_H = GLASS_BAR_BREATH + CHIP_BAR_H + SPACE.m;
 /** 软底三档：条下沿处接近页面底色（标题/胶囊仍然压得住卡片），下沿归零。 */
-const CHIP_SCRIM_SOLID = withAlpha(DARK.bgBase, 0.94);
-const CHIP_SCRIM_SOFT = withAlpha(DARK.bgBase, 0.58);
-const CHIP_SCRIM_CLEAR = withAlpha(DARK.bgBase, 0);
+/** ★ skin：每次现读 DARK.bgBase，模块级常量切皮肤后会留旧色。 */
+function chipScrimSolid(): string {
+  return withAlpha(DARK.bgBase, 0.94);
+}
+
+function chipScrimSoft(): string {
+  return withAlpha(DARK.bgBase, 0.58);
+}
+
+function chipScrimClear(): string {
+  return withAlpha(DARK.bgBase, 0);
+}
 /** 刻度带格数：24 格可以把 0.15 这种小区间也画出来（再多就碎成点阵）。 */
 const TICK_CELLS = 24;
 /** ForEach 的 key 源；ArkTS 不允许在 build 里现造数组字面量。 */
@@ -159,28 +177,69 @@ struct EditorGuidePage {
   // -------------------------------------------------------------------------
 
   /**
-   * 18vp 磨砂圆 + 白「!」，与 S2Editor 材料卡 materialHelpBadge 同一套控件语言。
+   * 18vp 圆 + 「!」，与 S2Editor 材料卡 materialHelpBadge 同一套控件语言（帮助/提示徽标）。
+   * 本页徽标不压照片，按 design/18 §1.4 走 `badge` 档（COMPONENT_THICK + 随皮肤的 glassFill）。
+   * 底色**跟随皮肤**（`glassFillColor`），收边用 `glassBorderBadge()`（0.36 主文字色）。
+   * 四套皮肤的**形状线索全部只由那圈 36% 描边承担**：深色皮肤是亮环，浅色皮肤是墨环。
+   * 浅色皮肤的盘面与页面底几乎同亮度（线性模型值 1.00–1.10:1，四皮肤 × 三底；
+   * 盘面几乎不提供形状线索），所以「浅色靠盘压底」的说法不成立；
+   * `badge` 档的 6% 描边对 18vp 小圆也不够
+   * （真机实测负片/校样两皮肤，盘 1.22–1.26、环 1.17–1.24，等于没有），因此单独走 `glassBorderBadge()`。
+   *
+   * 真机实测（设备 2NP0224A10015764，截图像素采样；环 vs 底）：
+   * | 调用点 | 底 | 负片 | 校样 |
+   * |---|---|---|---|
+   * | 卡片头（`bgSurface`） | 卡片面 | 2.84:1 | 2.24:1 |
+   * | 分组引言 / chip 行（`bgBase`） | 页面底 | 2.53:1 | 2.35:1 |
+   *
+   * 这是该强度的**已知上限**：1px 细线受抗锯齿与背景模糊影响，实测低于理论值。
+   * 0.59.5 之前是深 2.48 / 浅 2.08，本轮是深 2.5–2.8 / 浅 2.2–2.4，均高于旧值，
+   * 但**未达 `design/18` 的 3:1 装饰线门槛** —— 属明确接受的取舍（用户已确认保持 0.36）。
+   * `acrylic` 只给照片上的三颗浮钮，这里不用。
+   * 页面不直接写 BlurStyle / 色值，模糊与底色都经 theme/glass.ets。
    * 圆不参与标题文字的 layoutWeight：标题 Row 末尾固定 18vp，文字自动让位，不会挡字。
-   * responseRegion 外挑 3vp → 24×24 热区，与参数行「!」一致。
+   *
+   * ★ 热区（v0.59.11）：外层是**真实布局 44×44** 的 Stack，`onClick` / `accessibilityText`
+   *   都挂在它上面；18vp 视觉圆只是 Stack 的子节点。旧写法把 18vp 组件用
+   *   `responseRegion({ x:-13, y:-13, width:44, height:44 })` 外扩，真机实拍外扩部分被父 Row
+   *   裁掉，有效热区只有标题行高（24vp）。按 AGENTS §1.2 改成真实尺寸后不再依赖父级裁剪行为。
+   *
+   * 横向回填 `margin.left`：44vp 容器比原来的 18vp 多占 26vp，直接用会把圆推走。
+   *   · `Alignment.Center`（chip 行 / 分组标题）：左回填 13，圆心位置不变；
+   *   · `Alignment.End`（卡片标题，右侧是卡片 padding）：左回填 26，圆贴容器右缘，
+   *     视觉圆与旧布局重合，且不挤占左侧参数名的 layoutWeight。
+   * 纵向：
+   *   · chip 行 / 卡片标题：Stack 高度 44 直接作为 Row 的一行，圆心居中；
+   *   · 分组标题（`Alignment.Top`）：标题行被锁成 44 高后，圆从顶部偏移 (24-18)/2 = 3，
+   *     与 24vp 标题行的中线对齐；Row 用 `margin.bottom: -20` 把多出的 20vp 回填，
+   *     分组引言的总高度与视觉位置保持不变。
    */
   @Builder
-  groupHelpBadge(title: string) {
-    Column() {
-      Text('!')
-        .fontFamily(FONT_FAMILY)
-        .fontSize(12)
-        .fontColor(Color.White)
-        .textShadow({ radius: 3, color: 'rgba(0,0,0,0.55)', offsetX: 0, offsetY: 1 })
+  groupHelpBadge(title: string, align: Alignment) {
+    Stack({ alignContent: align }) {
+      Column() {
+        Text('!')
+          .fontFamily(FONT_FAMILY)
+          .fontSize(12)
+          // 「!」是文字：必须用 textPrimary（design/18 §1.4）。
+          .fontColor(DARK.textPrimary)
+      }
+      .width(GROUP_HELP_BADGE)
+      .height(GROUP_HELP_BADGE)
+      .borderRadius(GROUP_HELP_BADGE / 2)
+      .justifyContent(FlexAlign.Center)
+      .backgroundBlurStyle(glassBlur('badge'))
+      .backgroundColor(glassFillColor('badge'))
+      .border({ width: glassBorderWidth('badge'), color: glassBorderColor('badge') })
+      // 圆本身不参与触摸：整块 44×44 都归外层 Stack。
+      .hitTestBehavior(HitTestMode.None)
+      // `Alignment.Top` 时把圆下移 (24-18)/2 = 3vp，对齐 24vp 标题行的中线；其它档居中。
+      .margin({ top: align === Alignment.Top ? (TYPE.sectionLine - GROUP_HELP_BADGE) / 2 : 0 })
     }
-    .width(GROUP_HELP_BADGE)
-    .height(GROUP_HELP_BADGE)
-    .borderRadius(GROUP_HELP_BADGE / 2)
-    .justifyContent(FlexAlign.Center)
-    .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-    .backgroundColor('rgba(28,28,30,0.34)')
-    .border({ width: 1, color: 'rgba(255,255,255,0.28)' })
-    .shadow({ radius: 6, color: 'rgba(0,0,0,0.45)', offsetY: 1 })
-    .responseRegion({ x: -3, y: -3, width: 24, height: 24 })
+    .width(GROUP_HELP_HIT)
+    .height(GROUP_HELP_HIT)
+    // Center → 左回填 13；End → 左回填 26（圆贴右缘）；Top → 同 Center。
+    .margin({ left: align === Alignment.End ? -GROUP_HELP_HIT_INSET * 2 : -GROUP_HELP_HIT_INSET })
     .flexShrink(0)
     .accessibilityText(`这一组干什么：${title}`)
     .onClick(() => {
@@ -249,14 +308,14 @@ struct EditorGuidePage {
                 Text(group.title)
                   .fontFamily(FONT_FAMILY)
                   .fontSize(TYPE.captionSize)
-                  .fontColor(this.groupIndex === (row === 0 ? i : CHIP_SPLIT + i) ? DARK.bgBase : DARK.textSecondary)
+                  .fontColor(this.groupIndex === (row === 0 ? i : CHIP_SPLIT + i) ? DARK.onAccent : DARK.textSecondary)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .flexShrink(1)
                 Text(`${group.count}`)
                   .fontFamily(FONT_FAMILY)
                   .fontSize(TYPE.microSize)
-                  .fontColor(this.groupIndex === (row === 0 ? i : CHIP_SPLIT + i) ? DARK.bgBase : DARK.textTertiary)
+                  .fontColor(this.groupIndex === (row === 0 ? i : CHIP_SPLIT + i) ? DARK.onAccent : DARK.textTertiary)
                   .opacity(0.72)
               }
               .height(32)
@@ -265,14 +324,15 @@ struct EditorGuidePage {
               .backgroundColor(this.groupIndex === (row === 0 ? i : CHIP_SPLIT + i) ? DARK.accent : DARK.bgRaised)
               .border({
                 width: 1,
-                color: this.groupIndex === (row === 0 ? i : CHIP_SPLIT + i) ? DARK.accent : DARK.lineSubtle
+                color: this.groupIndex === (row === 0 ? i : CHIP_SPLIT + i) ? DARK.accentInk : DARK.lineSubtle
               })
               .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
               .onClick(() => {
                 // 点 chip = 直接翻到那一组的第一条（Swiper 认 `.index()` 的变化）。
                 this.pickGroup(row === 0 ? i : CHIP_SPLIT + i);
               })
-              this.groupHelpBadge(group.title)
+              // 44×44 热区就落在这条 44vp 高的 Row 内，不需要再外扩。
+              this.groupHelpBadge(group.title, Alignment.Center)
             }
             .height(CHIP_ROW_H)
           }
@@ -293,12 +353,12 @@ struct EditorGuidePage {
   }
 
   /**
-   * chip 行的软底：不复用 `EdgeFadeTop()`，因为它只盖「条子下沿往下 14vp」那一条，
+   * chip 行的软底：不复用组件内置软边（v0.56.5 已删顶部软边），因为原来的顶部软边只盖「条子下沿往下 14vp」那一条，
    * 而这里要一直淡到 chip 行**下沿以后再 8vp**，否则 chip 行自己会变成一条硬边黑带。
    * 渐变两端都用 `DARK.bgBase`（只是透明度不同），所以视觉上是「淡出到页面底色」，
    * 不是「加一条压暗带」。
    *
-   * 位置 = 玻璃条下沿（`glassBarInset() - GLASS_BAR_BREATH`，与 `edgeFadeTopInset()` 同一算式）。
+   * 位置 = 玻璃条下沿（`glassBarInset() - GLASS_BAR_BREATH`，沿用原顶部软边的算式）。
    * 只画不接触摸：`HitTestMode.None`，chip 行横滑与列表竖滑都不受影响。
    */
   @Builder
@@ -308,7 +368,7 @@ struct EditorGuidePage {
       .height(CHIP_SCRIM_H)
       .linearGradient({
         angle: 180,
-        colors: [[CHIP_SCRIM_SOLID, 0], [CHIP_SCRIM_SOFT, 0.55], [CHIP_SCRIM_CLEAR, 1]]
+        colors: [[chipScrimSolid(), 0], [chipScrimSoft(), 0.55], [chipScrimClear(), 1]]
       })
       .margin({ top: glassBarInset() - GLASS_BAR_BREATH })
       .hitTestBehavior(HitTestMode.None)
@@ -358,7 +418,7 @@ struct EditorGuidePage {
       Text(label)
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
-        .fontColor(accent ? DARK.accent : DARK.textTertiary)
+        .fontColor(accent ? DARK.accentInk : DARK.textTertiary)
         .width(52)
         .textAlign(TextAlign.Start)
         .margin({ top: 2 })
@@ -400,7 +460,7 @@ struct EditorGuidePage {
         Text(this.figureSuggest(v))
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.microSize)
-          .fontColor(v.kind === VISUAL_SLIDER ? DARK.accent : DARK.textSecondary)
+          .fontColor(v.kind === VISUAL_SLIDER ? DARK.accentInk : DARK.textSecondary)
       }
       .width('100%')
     }
@@ -467,11 +527,11 @@ struct EditorGuidePage {
       Text('开')
         .fontFamily(FONT_FAMILY)
         .fontSize(TYPE.microSize)
-        .fontColor(DARK.accent)
+        .fontColor(DARK.accentInk)
         .padding({ left: 10, right: 10, top: 3, bottom: 3 })
         .borderRadius(RADIUS.pill)
         .backgroundColor(DARK.accentGhost)
-        .border({ width: 1, color: 'rgba(232,163,61,0.45)' })
+        .border({ width: 1, color: DARK.accentInk })
       Blank()
     }
     .width('100%')
@@ -491,7 +551,7 @@ struct EditorGuidePage {
             Stack() {
               SymbolGlyph($r('sys.symbol.checkmark'))
                 .fontSize(12)
-                .fontColor([DARK.accent])
+                .fontColor([DARK.accentInk])
             }
             .width(16)
             .height(16)
@@ -502,7 +562,7 @@ struct EditorGuidePage {
         .height(22)
         .borderRadius(RADIUS.control)
         .backgroundColor(i === v.pick ? DARK.accentGhost : DARK.bgRaised)
-        .border({ width: 1, color: i === v.pick ? DARK.accent : DARK.lineSubtle })
+        .border({ width: 1, color: i === v.pick ? DARK.accentInk : DARK.lineSubtle })
       }, (i: number) => `${i}`)
     }
     .width('100%')
@@ -519,7 +579,7 @@ struct EditorGuidePage {
       Stack() {
         SymbolGlyph(v.icon)
           .fontSize(16)
-          .fontColor([DARK.accent])
+          .fontColor([DARK.accentInk])
       }
       .width(16)
       .height(16)
@@ -583,13 +643,13 @@ struct EditorGuidePage {
           // 24vp：卡片图标要能独立认出形状（任务书 24–32vp），18vp 在深色底上会糊成一团。
           SymbolGlyph(guideVisual(entry.name).icon)
             .fontSize(24)
-            .fontColor([DARK.accent])
+            .fontColor([DARK.accentInk])
         }
         .width(40)
         .height(40)
         .borderRadius(20)
         .backgroundColor(DARK.accentGhost)
-        .border({ width: 1, color: 'rgba(232,163,61,0.28)' })
+        .border({ width: 1, color: DARK.accentInk })
 
         Text(entry.name)
           .fontFamily(FONT_FAMILY)
@@ -597,7 +657,8 @@ struct EditorGuidePage {
           .fontColor(DARK.textPrimary)
           .layoutWeight(1)
         // 卡片大标题右侧：与 chip 行 / 组头同一颗，点开讲这一组。
-        this.groupHelpBadge(groupTitle)
+        // End：44 容器只向左回填，视觉圆贴右缘与原位置重合，参数名宽度不变。
+        this.groupHelpBadge(groupTitle, Alignment.End)
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -638,14 +699,24 @@ struct EditorGuidePage {
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.sectionSize)
           .fontColor(DARK.textPrimary)
-        this.groupHelpBadge(group.title)
+        // Top：44vp 热区框从标题行顶边开始，圆下移 3vp 正好对齐 24vp 标题行的中线。
+        this.groupHelpBadge(group.title, Alignment.Top)
         Blank()
-        Text(`${group.count} 条`)
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.microSize)
-          .fontColor(DARK.textTertiary)
+        // Row 改成顶对齐后，条数要自己锁 24vp 行高再居中，否则会贴到 44vp 的顶边。
+        Row() {
+          Text(`${group.count} 条`)
+            .fontFamily(FONT_FAMILY)
+            .fontSize(TYPE.microSize)
+            .fontColor(DARK.textTertiary)
+        }
+        .height(TYPE.sectionLine)
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
+      .height(GROUP_HELP_HIT)
+      .alignItems(VerticalAlign.Top)
+      // 多出来的 44-24=20vp 用负底边距回填：标题、提示、组间距的视觉位置都与旧版一致。
+      .margin({ bottom: -(GROUP_HELP_HIT - TYPE.sectionLine) })
 
       Text(group.hint)
         .fontFamily(FONT_FAMILY)
@@ -654,6 +725,9 @@ struct EditorGuidePage {
         .lineHeight(TYPE.microSize + 5)
         .width('100%')
         .margin({ top: 3 })
+        // 44vp 热区框会盖到提示文字上；提示没有交互，跳过触摸测试，
+        // 否则下半段会被 Text 吃掉、点不开「!」。
+        .hitTestBehavior(HitTestMode.None)
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)

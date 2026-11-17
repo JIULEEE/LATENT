@@ -18,8 +18,11 @@
 
 /** 编辑器竖向骨架（设计文档 §1.1）。 */
 export interface EditorLayout {
-  /** 参数区总高：四个页签同一个值（设计文档 §2.4 的 200/210/228 变体作废）。 */
+  /** 参数区总高：曲线 / 色彩 / 细节页签；材料页签见 materialDeckH（设计文档 §2.4 的 200/210/228 变体作废）。 */
   readonly deckH: number;
+  /** 材料页签 deck 总高：比其它页签多一行「品牌筛选」（28 + 8）。
+   *  账：18(状态) + 8 + 28(文字切换) + 8 + 28(品牌行) + 8 + 112(卡片) + 22(底) = 232。 */
+  readonly materialDeckH: number;
   /** 曲线展开时多出来的高度（面板 300 向上长，胶囊与底行不动）。 */
   readonly deckCurveExtra: number;
   /** deck 内部行高：标题 20 / 控件槽 52 / 二级药丸行 50 / 一级圆行 56 / 行间距 6。
@@ -108,6 +111,7 @@ export interface EditorMiscLayout {
 
 export const EDITOR: EditorLayout = {
   deckH: 196,
+  materialDeckH: 232,
   deckCurveExtra: 300,
   titleH: 20,
   slotH: 52,

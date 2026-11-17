@@ -1372,6 +1372,35 @@ const PrintLut* prepare_lut(spk_session* session, const char* print_stock, const
     // print-layer edit has never seen one.
     session->pipeline->set_source_long_edge(std::max(tier_source.h, tier_source.w),
                                               std::max(session->source.h, session->source.w));
+    // A direct session's cached "negative" is the already-encoded source
+    // (`run_film` early-exits), so the two legacy entry points that use this
+    // table -- `spk_preview_stock_lut` and `spk_export_di` -- would index it
+    // with a display-encoded frame. The app does not call either (it uses
+    // `spk_render_digital_intermediate`), but they must not silently return a
+    // wrong picture. Render a real negative through a pipeline of its own with
+    // the switch off, exactly as the DI export does; the session's canvas and
+    // cached negative are left untouched.
+    if (session->params.io.source_direct) {
+        Params params = session->params;
+        params.io.source_direct = false;
+        Pipeline pipeline(engine->gpu, &engine->colour, &engine->blob, &engine->setup_cache);
+        const uint32_t edge = std::max(tier_source.h, tier_source.w);
+        const uint32_t frame = std::max(session->source.h, session->source.w);
+        if (!pipeline.build(params, error)) return nullptr;
+        pipeline.set_source_long_edge(edge, frame);
+        // The same meter EV the canvas negative would have used (RFC-015 P.1).
+        if (!ensure_meter(session, error)) return nullptr;
+        const CameraParams& camera = session->params.camera;
+        pipeline.set_auto_exposure_ev(
+            camera.auto_exposure
+                ? std::optional<double>(session->meter.evs.of(camera.auto_exposure_method))
+                : std::nullopt);
+        if (!pipeline.run_film(tier_source, negative, &session->progress, error)) return nullptr;
+        uint32_t frame_w = 0, frame_h = 0;
+        pipeline.overscan_frame(frame_w, frame_h);
+        if (!pipeline.set_overscan_frame(frame_w, frame_h, error)) return nullptr;
+        return lut;
+    }
     if (!negative_for(session, tier, &session->progress, negative, error)) return nullptr;
     return lut;
 }
@@ -1607,9 +1636,10 @@ spk_status spk_preview_stock_lut(spk_session* session, const char* print_stock,
     out->elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - started).count();
     // Reported as a reprint because that is what it is -- the negative was
-    // reused and only the print side was replaced.
+    // reused and only the print side was replaced. On a direct session it was
+    // not: `prepare_lut` rendered a real one, as the DI export does.
     out->reprint = 1;
-    out->negative_was_cached = 1;
+    out->negative_was_cached = session->params.io.source_direct ? 0 : 1;
     std::snprintf(out->progress_id, sizeof out->progress_id, "%s",
                   session->progress.progress_id.c_str());
     session->progress.finish();
@@ -1671,7 +1701,10 @@ spk_status spk_export_di(spk_session* session, const char* print_stock, spk_resu
     out->elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - started).count();
     out->reprint = 1;
-    out->negative_was_cached = 1;
+    // `prepare_lut` avoided the cached negative on a direct session (it was the
+    // encoded source) and rendered one, as `spk_render_digital_intermediate`
+    // does.
+    out->negative_was_cached = session->params.io.source_direct ? 0 : 1;
     std::snprintf(out->progress_id, sizeof out->progress_id, "%s",
                   session->progress.progress_id.c_str());
     session->progress.finish();
@@ -1712,6 +1745,16 @@ spk_status spk_render_digital_intermediate(spk_session* session, spk_result* out
     Params params = session->params;
     params.io.digital_intermediate = true;
     params.io.scan_film = false;
+    // A DI/DNG file is a Cineon-coded negative. Under `io.source_direct` the
+    // session's cached negative is the already-encoded source frame, which the
+    // DNG writer (decode_cineon=true) and `spk_di_normalise` would decode a
+    // second time -- colours and levels come out wrong. The export therefore
+    // always renders a real negative: this temporary pipeline has the switch
+    // off, and when the session itself is direct its cached negative is not
+    // reusable. The session is left untouched, so the canvas keeps the direct
+    // output.
+    const bool direct_canvas = session->params.io.source_direct;
+    params.io.source_direct = false;
     gpu->begin_frame();
     std::string error;
     Image tier_source, negative, rgb;
@@ -1721,10 +1764,30 @@ spk_status spk_render_digital_intermediate(spk_session* session, spk_result* out
         const uint32_t edge = std::max(tier_source.h, tier_source.w);
         const uint32_t frame = std::max(session->source.h, session->source.w);
         session->pipeline->set_source_long_edge(edge, frame);
-        ok = negative_for(session, kTiers[2], &session->progress, negative, error) &&
-             pipeline.build(params, error);
-        if (ok) {
-            pipeline.set_source_long_edge(edge, frame);
+        ok = pipeline.build(params, error);
+        if (ok) pipeline.set_source_long_edge(edge, frame);
+        if (ok && direct_canvas) {
+            // Same meter EV the canvas negative would have used (RFC-015 P.1),
+            // then the film run on the export pipeline itself.
+            if (!ensure_meter(session, error)) {
+                ok = false;
+            } else {
+                const CameraParams& camera = session->params.camera;
+                pipeline.set_auto_exposure_ev(
+                    camera.auto_exposure
+                        ? std::optional<double>(session->meter.evs.of(camera.auto_exposure_method))
+                        : std::nullopt);
+                ok = pipeline.run_film(tier_source, negative, &session->progress, error);
+                if (ok) {
+                    uint32_t frame_w = 0, frame_h = 0;
+                    pipeline.overscan_frame(frame_w, frame_h);
+                    ok = pipeline.set_overscan_frame(frame_w, frame_h, error);
+                }
+            }
+        } else if (ok) {
+            ok = negative_for(session, kTiers[2], &session->progress, negative, error);
+        }
+        if (ok && !direct_canvas) {
             const spk_session::TierState& state = session->tiers[kTiers[2].name];
             ok = pipeline.set_overscan_frame(state.overscan_frame_w, state.overscan_frame_h, error);
         }
@@ -1741,7 +1804,9 @@ spk_status spk_render_digital_intermediate(spk_session* session, spk_result* out
     out->elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - started).count();
     out->reprint = 1;
-    out->negative_was_cached = 1;
+    // A direct canvas cannot hand its cached negative to the export: it was the
+    // encoded source, so the export rendered one above instead.
+    out->negative_was_cached = direct_canvas ? 0 : 1;
     std::snprintf(out->progress_id, sizeof out->progress_id, "%s",
                   session->progress.progress_id.c_str());
     session->progress.finish();
@@ -1895,6 +1960,19 @@ constexpr double kRampLo = -12.0, kRampHi = 12.0;
 
 Params medium_probe_params(const Params& session) {
     Params p = session;
+    // The probe measures the medium, not the direct bypass. With
+    // `io.source_direct` set, `run_film`/`run_print` return the source frame
+    // unchanged (the pipeline's early exits), so the +/-12 EV ramp goes in and
+    // comes out as-is: `read_boundaries` then reports ~23.7 stops (measured
+    // 2026-11-16) and `fit.valid` comes back true for a medium that was never
+    // developed. A default-state session has `source_direct=true`, and the app
+    // measures latitude *before* flipping `scene_latitude_active`, so this is
+    // the path that reaches SHOOT. The probe is a medium measurement, read
+    // the same way as the DI export (which also forces the switch off);
+    // turning it off here also makes `medium_key` -- built from
+    // `read_params(medium_probe_params())` -- equal for a direct and a
+    // non-direct session with the same parameters.
+    p.io.source_direct = false;
     p.camera.auto_exposure = false;
     p.camera.scene_latitude.active = false;
     p.film_render.grain.active = false;

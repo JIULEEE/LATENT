@@ -1,7 +1,7 @@
 import type { SliderSpec } from './paramSpec';
 
 /**
- * 做什么：调色层（第六个页签）的参数模型——6 支滑杆、LGG 九支、四通道曲线、
+ * 做什么：调色层（第六个页签）的参数模型——基础 12 支 + 4 区平衡 12 项、LGG 九支、四通道曲线、
  *         HSL 八带（v0.41.0）——中性值、夹取、增量序列化。
  * 依赖谁：只依赖 `paramSpec` 的 `SliderSpec`（interface，运行期没有实体）。
  * 被谁用：`pages/S2Editor.ets`（滑杆）、`viewmodels/EditorVM.ets`（提交 / 撤销 / 快照）、
@@ -10,22 +10,47 @@ import type { SliderSpec } from './paramSpec';
  *
  * ★ 为什么不 import 任何 @kit：这个文件必须能在 Node 上 `--experimental-strip-types` 直跑
  *   （run.sh 的传统）。一旦引入 `@ohos.*`，单测就必须连设备，夹取和序列化就没人查了。
- * ★ 为什么没有 `enabled` 字段：中性 = 6 个 0，判据只有一处（`isNeutralGrade`）。多一个
- *   布尔位就会和「6 个 0」走神，而 A1 的判据是字节，不是标志。
+ * ★ 为什么没有 `enabled` 字段：中性 = 全 0（`vignette_mid` 的中性是 50），判据只有一处
+ *   （`isNeutralGrade`）。多一个布尔位就会和「全中性」走神，而 A1 的判据是字节，不是标志。
  * ★ 顺序即 ABI：native 的 `read_grade()` 按下标读 temperature, tint, contrast,
- *   brightness, saturation, vibrance。`gradeToArray()` 是唯一的桥，别在别处手写下标。
+ *   brightness, saturation, vibrance，v0.59.13 起可选的 6…9 是
+ *   black_point, white_point, vignette, vignette_mid，v0.59.16 起可选的 10…11 是
+ *   highlights, shadows，v0.59.17 起可选的 12…23 是 4 区平衡（h,s,l × master/shadows/
+ *   midtones/highlights）。`gradeToArray()` 是唯一的桥，别在别处手写下标。
  */
 
-/** 6 支滑杆的键（与 native 下标同序）。 */
+/** 24 支滑杆的键（与 native 下标同序：前 12 基础 + 后 12 四区平衡）。 */
 export type GradeKey =
   | 'temperature'
   | 'tint'
   | 'contrast'
   | 'brightness'
   | 'saturation'
-  | 'vibrance';
+  | 'vibrance'
+  | 'black_point'
+  | 'white_point'
+  | 'vignette'
+  | 'vignette_mid'
+  | 'highlights'
+  | 'shadows'
+  | 'balance_hue_master'
+  | 'balance_sat_master'
+  | 'balance_lum_master'
+  | 'balance_hue_shadows'
+  | 'balance_sat_shadows'
+  | 'balance_lum_shadows'
+  | 'balance_hue_midtones'
+  | 'balance_sat_midtones'
+  | 'balance_lum_midtones'
+  | 'balance_hue_highlights'
+  | 'balance_sat_highlights'
+  | 'balance_lum_highlights';
 
-/** 调色参数。6 项都是 −100…100，0 = 中性（中性即恒等，FR-104①）。 */
+/**
+ * 调色参数。前 6 项与高光 / 阴影是 −100…100、0 = 中性；v0.59.13 / G6 的 4 项量纲不同：
+ * `black_point` / `white_point` 0…50（0 = 中性）、`vignette` −100…100（0 = 中性）、
+ * `vignette_mid` 0…100（**50** = 中性，不是 0）。
+ */
 export interface GradeParams {
   temperature: number;
   tint: number;
@@ -33,6 +58,25 @@ export interface GradeParams {
   brightness: number;
   saturation: number;
   vibrance: number;
+  black_point: number;
+  white_point: number;
+  vignette: number;
+  vignette_mid: number;
+  highlights: number;
+  shadows: number;
+  /** 4 区色彩平衡（v0.59.17 / G6）：色相 0…360、饱和 0…100、明暗 −100…100。 */
+  balance_hue_master: number;
+  balance_sat_master: number;
+  balance_lum_master: number;
+  balance_hue_shadows: number;
+  balance_sat_shadows: number;
+  balance_lum_shadows: number;
+  balance_hue_midtones: number;
+  balance_sat_midtones: number;
+  balance_lum_midtones: number;
+  balance_hue_highlights: number;
+  balance_sat_highlights: number;
+  balance_lum_highlights: number;
 }
 
 /** 带量纲的滑杆定义（复用印相/前期的 `SliderSpec` 约定）。 */
@@ -40,31 +84,102 @@ export interface GradeParamSpec extends SliderSpec {
   key: GradeKey;
 }
 
-/** 中性：全 0。千万别写成对象再改它——快照是浅拷贝字段。 */
+/** 中性：前 6 支与 `vignette` 是 0，`vignette_mid` 是 50。千万别写成对象再改它——快照是浅拷贝字段。 */
 export const NEUTRAL_GRADE: GradeParams = {
   temperature: 0,
   tint: 0,
   contrast: 0,
   brightness: 0,
   saturation: 0,
-  vibrance: 0
+  vibrance: 0,
+  black_point: 0,
+  white_point: 0,
+  vignette: 0,
+  vignette_mid: 50,
+  highlights: 0,
+  shadows: 0,
+  balance_hue_master: 0,
+  balance_sat_master: 0,
+  balance_lum_master: 0,
+  balance_hue_shadows: 0,
+  balance_sat_shadows: 0,
+  balance_lum_shadows: 0,
+  balance_hue_midtones: 0,
+  balance_sat_midtones: 0,
+  balance_lum_midtones: 0,
+  balance_hue_highlights: 0,
+  balance_sat_highlights: 0,
+  balance_lum_highlights: 0
 };
 
 /**
  * UI 顺序 = native 下标顺序 = Android 的顺序。
- * 前两支是色温/色调（白平衡），后四支是影调与色彩——先定色偏，再定反差与浓度。
+ * 前两支是色温/色调（白平衡），中四支是影调与色彩，v0.59.13 补的 4 支是黑白场与暗角
+ * （黑白场是端点、暗角是画框，放在基础组末尾与 Android 面板的顺序一致），
+ * v0.59.16 的高光 / 阴影接在最后（**ABI 必须是旧 10 支 + 新 2 支**，否则旧调用方错位）。
  */
-export const GRADE_KEYS: GradeKey[] = [
+export const GRADE_BASE_KEYS: GradeKey[] = [
   'temperature',
   'tint',
   'contrast',
   'brightness',
   'saturation',
-  'vibrance'
+  'vibrance',
+  'black_point',
+  'white_point',
+  'vignette',
+  'vignette_mid',
+  'highlights',
+  'shadows'
+];
+
+/** 4 区顺序（与 native `balance_hue[4]` 下标一致）。 */
+export const BALANCE_ZONES: string[] = ['master', 'shadows', 'midtones', 'highlights'];
+export const BALANCE_ZONE_LABELS: string[] = ['全局', '阴影', '中间调', '高光'];
+/** 每区三属性顺序（与 native `12 + 3z + 0/1/2` 一致）。 */
+export const BALANCE_ATTRS: string[] = ['hue', 'sat', 'lum'];
+export const BALANCE_ATTR_LABELS: string[] = ['色相', '饱和', '明暗'];
+export const BALANCE_ATTR_SHORT: string[] = ['色', '饱', '明'];
+/** 段控 / 滑杆用：色相 0…360、饱和 0…100、明暗 −100…100，全部步长 1、中性 0。 */
+export const BALANCE_ATTR_SPECS: SliderSpec[] = [
+  { label: '色相', unit: '°', min: 0, max: 360, step: 1, majorStep: 30, decimals: 0, scale: 1 },
+  { label: '饱和', unit: '', min: 0, max: 100, step: 1, majorStep: 10, decimals: 0, scale: 1 },
+  { label: '明暗', unit: '', min: -100, max: 100, step: 1, majorStep: 10, decimals: 0, scale: 1 }
+];
+
+/** 12 个平衡键：master(h,s,l) → shadows → midtones → highlights。 */
+export const GRADE_BALANCE_KEYS: GradeKey[] = [
+  'balance_hue_master',
+  'balance_sat_master',
+  'balance_lum_master',
+  'balance_hue_shadows',
+  'balance_sat_shadows',
+  'balance_lum_shadows',
+  'balance_hue_midtones',
+  'balance_sat_midtones',
+  'balance_lum_midtones',
+  'balance_hue_highlights',
+  'balance_sat_highlights',
+  'balance_lum_highlights'
 ];
 
 /**
- * 6 支滑杆的量纲：全部 −100…100、step 1、刻度每 10 一格。
+ * UI 顺序 = native 下标顺序 = Android 的顺序：基础 12 支 + 4 区平衡 12 支 = 24。
+ * ★ ABI 必须是「旧 12 支 + 新 12 支」：前 12 个下标一个都不能动，否则旧调用方错位。
+ */
+export const GRADE_KEYS: GradeKey[] = GRADE_BASE_KEYS.concat(GRADE_BALANCE_KEYS);
+
+/** 由区与属性取键（`zone` ∈ `BALANCE_ZONES`、`attr` ∈ `BALANCE_ATTRS`）。 */
+export function balanceKeyOf(zone: string, attr: string): GradeKey {
+  const z = BALANCE_ZONES.indexOf(zone);
+  const a = BALANCE_ATTRS.indexOf(attr);
+  const zi = z >= 0 ? z : 0;
+  const ai = a >= 0 ? a : 0;
+  return GRADE_BALANCE_KEYS[zi * 3 + ai];
+}
+
+/**
+ * 12 支滑杆的量纲：前 6 支与高光/阴影 −100…100；黑白场 0…50；暗角强度 −100…100；暗角范围 0…100。
  * `scale` 是 PrintSlider 的「引擎值 = scale × UI 值」约定；这里 UI 值就是引擎值，所以 1。
  */
 export const GRADE_SPECS: GradeParamSpec[] = [
@@ -133,13 +248,98 @@ export const GRADE_SPECS: GradeParamSpec[] = [
     majorStep: 10,
     decimals: 0,
     scale: 1
+  },
+  {
+    key: 'black_point',
+    label: '黑场',
+    unit: '',
+    min: 0,
+    max: 50,
+    step: 1,
+    majorStep: 10,
+    decimals: 0,
+    scale: 1
+  },
+  {
+    key: 'white_point',
+    label: '白场',
+    unit: '',
+    min: 0,
+    max: 50,
+    step: 1,
+    majorStep: 10,
+    decimals: 0,
+    scale: 1
+  },
+  {
+    key: 'vignette',
+    label: '暗角',
+    unit: '',
+    min: -100,
+    max: 100,
+    step: 1,
+    majorStep: 10,
+    decimals: 0,
+    scale: 1
+  },
+  {
+    key: 'vignette_mid',
+    label: '暗角范围',
+    unit: '',
+    min: 0,
+    max: 100,
+    step: 1,
+    majorStep: 10,
+    decimals: 0,
+    scale: 1
+  },
+  {
+    key: 'highlights',
+    label: '高光',
+    unit: '',
+    min: -100,
+    max: 100,
+    step: 1,
+    majorStep: 10,
+    decimals: 0,
+    scale: 1
+  },
+  {
+    key: 'shadows',
+    label: '阴影',
+    unit: '',
+    min: -100,
+    max: 100,
+    step: 1,
+    majorStep: 10,
+    decimals: 0,
+    scale: 1
   }
 ];
 
-/** 键 → 定义；查不到退第一支（页面不用判空）。 */
+/** 4 区平衡的 12 条滑杆定义（顺序 = `GRADE_BALANCE_KEYS` = native 下标 12…23）。 */
+export const BALANCE_SPECS: GradeParamSpec[] = [
+  { key: 'balance_hue_master', label: '全局 · 色相', unit: '°', min: 0, max: 360, step: 1, majorStep: 30, decimals: 0, scale: 1 },
+  { key: 'balance_sat_master', label: '全局 · 饱和', unit: '', min: 0, max: 100, step: 1, majorStep: 10, decimals: 0, scale: 1 },
+  { key: 'balance_lum_master', label: '全局 · 明暗', unit: '', min: -100, max: 100, step: 1, majorStep: 10, decimals: 0, scale: 1 },
+  { key: 'balance_hue_shadows', label: '阴影 · 色相', unit: '°', min: 0, max: 360, step: 1, majorStep: 30, decimals: 0, scale: 1 },
+  { key: 'balance_sat_shadows', label: '阴影 · 饱和', unit: '', min: 0, max: 100, step: 1, majorStep: 10, decimals: 0, scale: 1 },
+  { key: 'balance_lum_shadows', label: '阴影 · 明暗', unit: '', min: -100, max: 100, step: 1, majorStep: 10, decimals: 0, scale: 1 },
+  { key: 'balance_hue_midtones', label: '中间调 · 色相', unit: '°', min: 0, max: 360, step: 1, majorStep: 30, decimals: 0, scale: 1 },
+  { key: 'balance_sat_midtones', label: '中间调 · 饱和', unit: '', min: 0, max: 100, step: 1, majorStep: 10, decimals: 0, scale: 1 },
+  { key: 'balance_lum_midtones', label: '中间调 · 明暗', unit: '', min: -100, max: 100, step: 1, majorStep: 10, decimals: 0, scale: 1 },
+  { key: 'balance_hue_highlights', label: '高光 · 色相', unit: '°', min: 0, max: 360, step: 1, majorStep: 30, decimals: 0, scale: 1 },
+  { key: 'balance_sat_highlights', label: '高光 · 饱和', unit: '', min: 0, max: 100, step: 1, majorStep: 10, decimals: 0, scale: 1 },
+  { key: 'balance_lum_highlights', label: '高光 · 明暗', unit: '', min: -100, max: 100, step: 1, majorStep: 10, decimals: 0, scale: 1 }
+];
+
+/** 键 → 定义；查不到退第一支（页面不用判空）。基础 12 支与平衡 12 支都要能查到。 */
 export function gradeSpecOf(key: GradeKey): GradeParamSpec {
   for (let i = 0; i < GRADE_SPECS.length; i++) {
     if (GRADE_SPECS[i].key === key) return GRADE_SPECS[i];
+  }
+  for (let i = 0; i < BALANCE_SPECS.length; i++) {
+    if (BALANCE_SPECS[i].key === key) return BALANCE_SPECS[i];
   }
   return GRADE_SPECS[0];
 }
@@ -151,20 +351,47 @@ export function getGrade(params: GradeParams, key: GradeKey): number {
   if (key === 'contrast') return params.contrast;
   if (key === 'brightness') return params.brightness;
   if (key === 'saturation') return params.saturation;
-  return params.vibrance;
-}
-
-/** NaN / Infinity / 非数字 → 中性 0，绝不把脏值送进 native（那里会被当 0，但日志会脏）。 */
-function finite(value: number): number {
-  return Number.isFinite(value) ? value : 0;
+  if (key === 'vibrance') return params.vibrance;
+  if (key === 'black_point') return params.black_point;
+  if (key === 'white_point') return params.white_point;
+  if (key === 'vignette') return params.vignette;
+  if (key === 'vignette_mid') return params.vignette_mid;
+  if (key === 'highlights') return params.highlights;
+  if (key === 'shadows') return params.shadows;
+  // v0.59.17：4 区平衡 12 项逐个显式分支。★ 不许再写「未知 → 某一支」的末位兜底：
+  // 漏一个键会让拖平衡滑杆改到别的参数，而且编译期、运行期都不报错。
+  if (key === 'balance_hue_master') return params.balance_hue_master;
+  if (key === 'balance_sat_master') return params.balance_sat_master;
+  if (key === 'balance_lum_master') return params.balance_lum_master;
+  if (key === 'balance_hue_shadows') return params.balance_hue_shadows;
+  if (key === 'balance_sat_shadows') return params.balance_sat_shadows;
+  if (key === 'balance_lum_shadows') return params.balance_lum_shadows;
+  if (key === 'balance_hue_midtones') return params.balance_hue_midtones;
+  if (key === 'balance_sat_midtones') return params.balance_sat_midtones;
+  if (key === 'balance_lum_midtones') return params.balance_lum_midtones;
+  if (key === 'balance_hue_highlights') return params.balance_hue_highlights;
+  if (key === 'balance_sat_highlights') return params.balance_sat_highlights;
+  if (key === 'balance_lum_highlights') return params.balance_lum_highlights;
+  // 联合类型之外的值（手改 JSON）：给中性 0，绝不回落到某个真实参数。
+  return 0;
 }
 
 /**
- * 夹取 + 吸到 step。范围外的值不报错：滑杆本来就拖不出去，这里只防 Recipe / 旧工程。
+ * 各键的中性值：前 6 支与暗角是 0，**暗角范围是 50**。
+ * 老快照缺这个键时 `getGrade` 会读到 `undefined`，`clampGrade` 再按中性补——
+ * 但「中性」对 `vignette_mid` 不是 0，所以这里给一处显式的真值。
+ */
+export function neutralOf(key: GradeKey): number {
+  return key === 'vignette_mid' ? 50 : 0;
+}
+
+/** 夹取 + 吸到 step。范围外的值不报错：滑杆本来就拖不出去，这里只防 Recipe / 旧工程。
+ * ★ 非数字落回该键的**中性值**（`neutralOf`），不是 0——否则老配方缺 `vignette_mid`
+ *   时会被读成 0（= 暗角从最中心开始），一打开旧工程暗角范围就跳到端点。
  */
 export function clampGrade(key: GradeKey, value: number): number {
   const spec = gradeSpecOf(key);
-  const v = finite(value);
+  const v = Number.isFinite(value) ? value : neutralOf(key);
   if (v <= spec.min) return spec.min;
   if (v >= spec.max) return spec.max;
   const snapped = Math.round(v / spec.step) * spec.step;
@@ -180,27 +407,101 @@ export function withGrade(params: GradeParams, key: GradeKey, value: number): Gr
     contrast: params.contrast,
     brightness: params.brightness,
     saturation: params.saturation,
-    vibrance: params.vibrance
+    vibrance: params.vibrance,
+    black_point: params.black_point,
+    white_point: params.white_point,
+    vignette: params.vignette,
+    vignette_mid: params.vignette_mid,
+    highlights: params.highlights,
+    shadows: params.shadows,
+    balance_hue_master: params.balance_hue_master,
+    balance_sat_master: params.balance_sat_master,
+    balance_lum_master: params.balance_lum_master,
+    balance_hue_shadows: params.balance_hue_shadows,
+    balance_sat_shadows: params.balance_sat_shadows,
+    balance_lum_shadows: params.balance_lum_shadows,
+    balance_hue_midtones: params.balance_hue_midtones,
+    balance_sat_midtones: params.balance_sat_midtones,
+    balance_lum_midtones: params.balance_lum_midtones,
+    balance_hue_highlights: params.balance_hue_highlights,
+    balance_sat_highlights: params.balance_sat_highlights,
+    balance_lum_highlights: params.balance_lum_highlights
   };
+  // 24 个键逐个显式分支（不写末位兜底，理由同 `getGrade`）。
   if (key === 'temperature') next.temperature = v;
   else if (key === 'tint') next.tint = v;
   else if (key === 'contrast') next.contrast = v;
   else if (key === 'brightness') next.brightness = v;
   else if (key === 'saturation') next.saturation = v;
-  else next.vibrance = v;
+  else if (key === 'vibrance') next.vibrance = v;
+  else if (key === 'black_point') next.black_point = v;
+  else if (key === 'white_point') next.white_point = v;
+  else if (key === 'vignette') next.vignette = v;
+  else if (key === 'vignette_mid') next.vignette_mid = v;
+  else if (key === 'highlights') next.highlights = v;
+  else if (key === 'shadows') next.shadows = v;
+  else if (key === 'balance_hue_master') next.balance_hue_master = v;
+  else if (key === 'balance_sat_master') next.balance_sat_master = v;
+  else if (key === 'balance_lum_master') next.balance_lum_master = v;
+  else if (key === 'balance_hue_shadows') next.balance_hue_shadows = v;
+  else if (key === 'balance_sat_shadows') next.balance_sat_shadows = v;
+  else if (key === 'balance_lum_shadows') next.balance_lum_shadows = v;
+  else if (key === 'balance_hue_midtones') next.balance_hue_midtones = v;
+  else if (key === 'balance_sat_midtones') next.balance_sat_midtones = v;
+  else if (key === 'balance_lum_midtones') next.balance_lum_midtones = v;
+  else if (key === 'balance_hue_highlights') next.balance_hue_highlights = v;
+  else if (key === 'balance_sat_highlights') next.balance_sat_highlights = v;
+  else if (key === 'balance_lum_highlights') next.balance_lum_highlights = v;
   return next;
 }
 
-/** 6 项全 0 才算中性。1e-6 与 native 的 `normalise()` 同口径。 */
+/**
+ * 基础组（`GRADE_BASE_KEYS`，索引 0…11）是否全中性。基础的「重置」只清这一组；
+ * 4 区平衡另起一组（索引 12…23），`isNeutralGrade` 判全部、这里只判基础，两者不能混用。
+ * ★ 用 `clampGrade` 读：老快照缺键时按该键中性值补（`vignette_mid` → 50），不会误判成「改过」。
+ */
+export function isNeutralGradeBase(params: GradeParams): boolean {
+  for (let i = 0; i < GRADE_BASE_KEYS.length; i++) {
+    const key = GRADE_BASE_KEYS[i];
+    if (Math.abs(clampGrade(key, getGrade(params, key)) - neutralOf(key)) >= 1e-6) return false;
+  }
+  return true;
+}
+
+/**
+ * 全项全中性才算中性：基础 12 支 + 4 区平衡 12 项。`isNeutralGradeBase` 保持只判基础，
+ * 基础的「重置」才不会清掉平衡。
+ * ★ `vignette_mid` 偏离 50 也算「改过」，即使暗角强度是 0（此时它不改变任何像素）。
+ *   这与 `sourceDirect.ets` 里「开关关着也照样比 `contrast_mask_*`」的既有口径一致：
+ *   App 记的是「用户动过哪些参数」，native 的 `normalise()` 记的是「画面变没变」。
+ * ★ 同理，「只拖平衡色相、sat 仍为 0」在 App 侧算改过（`isNeutralGrade=false`），
+ *   native 侧 `normalise()` 仍判中性（色相不改变像素）——这是本轮有意保留的口径差异。
+ */
 export function isNeutralGrade(params: GradeParams): boolean {
-  return (
-    Math.abs(finite(params.temperature)) < 1e-6 &&
-    Math.abs(finite(params.tint)) < 1e-6 &&
-    Math.abs(finite(params.contrast)) < 1e-6 &&
-    Math.abs(finite(params.brightness)) < 1e-6 &&
-    Math.abs(finite(params.saturation)) < 1e-6 &&
-    Math.abs(finite(params.vibrance)) < 1e-6
-  );
+  if (!isNeutralGradeBase(params)) return false;
+  for (let i = 0; i < GRADE_BALANCE_KEYS.length; i++) {
+    const key = GRADE_BALANCE_KEYS[i];
+    if (Math.abs(clampGrade(key, getGrade(params, key)) - neutralOf(key)) >= 1e-6) return false;
+  }
+  return true;
+}
+
+/** 某一区（`master` / `shadows` / `midtones` / `highlights`）的 3 个键是否全中性。 */
+export function isNeutralBalanceZone(params: GradeParams, zone: string): boolean {
+  for (let a = 0; a < BALANCE_ATTRS.length; a++) {
+    const key = balanceKeyOf(zone, BALANCE_ATTRS[a]);
+    if (Math.abs(clampGrade(key, getGrade(params, key)) - neutralOf(key)) >= 1e-6) return false;
+  }
+  return true;
+}
+
+/** 只把某一区的 3 个键归中性，其余键原样（返回新对象）。 */
+export function resetBalanceZone(params: GradeParams, zone: string): GradeParams {
+  let next: GradeParams = params;
+  for (let a = 0; a < BALANCE_ATTRS.length; a++) {
+    next = withGrade(next, balanceKeyOf(zone, BALANCE_ATTRS[a]), neutralOf(balanceKeyOf(zone, BALANCE_ATTRS[a])));
+  }
+  return next;
 }
 
 /** 逐字段相等（1e-6）。提交去重与快照比较都用它。 */
@@ -211,29 +512,50 @@ export function sameGrade(a: GradeParams, b: GradeParams): boolean {
     Math.abs(a.contrast - b.contrast) < 1e-6 &&
     Math.abs(a.brightness - b.brightness) < 1e-6 &&
     Math.abs(a.saturation - b.saturation) < 1e-6 &&
-    Math.abs(a.vibrance - b.vibrance) < 1e-6
+    Math.abs(a.vibrance - b.vibrance) < 1e-6 &&
+    Math.abs(a.black_point - b.black_point) < 1e-6 &&
+    Math.abs(a.white_point - b.white_point) < 1e-6 &&
+    Math.abs(a.vignette - b.vignette) < 1e-6 &&
+    Math.abs(a.vignette_mid - b.vignette_mid) < 1e-6 &&
+    Math.abs(a.highlights - b.highlights) < 1e-6 &&
+    Math.abs(a.shadows - b.shadows) < 1e-6 &&
+    Math.abs(a.balance_hue_master - b.balance_hue_master) < 1e-6 &&
+    Math.abs(a.balance_sat_master - b.balance_sat_master) < 1e-6 &&
+    Math.abs(a.balance_lum_master - b.balance_lum_master) < 1e-6 &&
+    Math.abs(a.balance_hue_shadows - b.balance_hue_shadows) < 1e-6 &&
+    Math.abs(a.balance_sat_shadows - b.balance_sat_shadows) < 1e-6 &&
+    Math.abs(a.balance_lum_shadows - b.balance_lum_shadows) < 1e-6 &&
+    Math.abs(a.balance_hue_midtones - b.balance_hue_midtones) < 1e-6 &&
+    Math.abs(a.balance_sat_midtones - b.balance_sat_midtones) < 1e-6 &&
+    Math.abs(a.balance_lum_midtones - b.balance_lum_midtones) < 1e-6 &&
+    Math.abs(a.balance_hue_highlights - b.balance_hue_highlights) < 1e-6 &&
+    Math.abs(a.balance_sat_highlights - b.balance_sat_highlights) < 1e-6 &&
+    Math.abs(a.balance_lum_highlights - b.balance_lum_highlights) < 1e-6
   );
 }
 
 /**
- * NAPI 入参：定长 6 元数组，下标 = `GRADE_KEYS` 顺序。
- * ★ 中性也照发不信：native 靠 `enabled` 短路，应用层不要在这里「省的传」——
- *   少传就不带调色，多传一次全 0 是零成本的（那一位是 A1 的开关）。
+ * NAPI 入参：定长 24 元数组，下标 = `GRADE_KEYS` 顺序（前 12 旧键 + 后 12 平衡）。
+ * ★ native 的 `read_grade()` 仍收 6…23 个数（缺的键当中性），所以这个数组变长**不会**
+ *   影响旧调用方；反过来，App 现在永远发 24 个，新键一次到位。
+ * ★ 中性也照发不省：native 靠 `enabled` 短路，应用层不要在这里「省的传」——
+ *   少传就不带调色，多传一次全中性是零成本的（那一位是 A1 的开关）。
+ * ★ 循环 `GRADE_KEYS` 而不是手写 24 行：键表是唯一来源，加键时不会再漏下标。
  */
 export function gradeToArray(params: GradeParams): number[] {
-  return [
-    clampGrade('temperature', params.temperature),
-    clampGrade('tint', params.tint),
-    clampGrade('contrast', params.contrast),
-    clampGrade('brightness', params.brightness),
-    clampGrade('saturation', params.saturation),
-    clampGrade('vibrance', params.vibrance)
-  ];
+  const out: number[] = [];
+  for (let i = 0; i < GRADE_KEYS.length; i++) {
+    const key = GRADE_KEYS[i];
+    out.push(clampGrade(key, getGrade(params, key)));
+  }
+  return out;
 }
 
-/** 全中性时返回长度 6 全 0 的数组（撤销回中性走这条，画面才会逐字节归位）。 */
+/** 全中性时返回长度 24 的数组（撤销回中性走这条，画面才会逐字节归位）。索引 9 = 50。 */
 export function neutralGradeArray(): number[] {
-  return [0, 0, 0, 0, 0, 0];
+  const out: number[] = [];
+  for (let i = 0; i < GRADE_KEYS.length; i++) out.push(neutralOf(GRADE_KEYS[i]));
+  return out;
 }
 
 /**
@@ -263,20 +585,50 @@ export function gradeJson(params: GradeParams): string {
  */
 export function parseGrade(raw: GradeParams | null | undefined): GradeParams {
   if (raw === null || raw === undefined) return NEUTRAL_GRADE;
-  // 字段不是 number（手改的 JSON、别的版本写的）时 `clampGrade` 会当成 0。
+  // 字段不是 number（手改的 JSON、别的版本写的）时 `clampGrade` 会当成该键的中性值。
   return {
     temperature: clampGrade('temperature', getGrade(raw, 'temperature')),
     tint: clampGrade('tint', getGrade(raw, 'tint')),
     contrast: clampGrade('contrast', getGrade(raw, 'contrast')),
     brightness: clampGrade('brightness', getGrade(raw, 'brightness')),
     saturation: clampGrade('saturation', getGrade(raw, 'saturation')),
-    vibrance: clampGrade('vibrance', getGrade(raw, 'vibrance'))
+    vibrance: clampGrade('vibrance', getGrade(raw, 'vibrance')),
+    black_point: clampGrade('black_point', getGrade(raw, 'black_point')),
+    white_point: clampGrade('white_point', getGrade(raw, 'white_point')),
+    vignette: clampGrade('vignette', getGrade(raw, 'vignette')),
+    vignette_mid: clampGrade('vignette_mid', getGrade(raw, 'vignette_mid')),
+    highlights: clampGrade('highlights', getGrade(raw, 'highlights')),
+    shadows: clampGrade('shadows', getGrade(raw, 'shadows')),
+    // v0.59.17：老配方没有这 12 个键，`getGrade` 读到 undefined，`clampGrade` 按中性补 0。
+    balance_hue_master: clampGrade('balance_hue_master', getGrade(raw, 'balance_hue_master')),
+    balance_sat_master: clampGrade('balance_sat_master', getGrade(raw, 'balance_sat_master')),
+    balance_lum_master: clampGrade('balance_lum_master', getGrade(raw, 'balance_lum_master')),
+    balance_hue_shadows: clampGrade('balance_hue_shadows', getGrade(raw, 'balance_hue_shadows')),
+    balance_sat_shadows: clampGrade('balance_sat_shadows', getGrade(raw, 'balance_sat_shadows')),
+    balance_lum_shadows: clampGrade('balance_lum_shadows', getGrade(raw, 'balance_lum_shadows')),
+    balance_hue_midtones: clampGrade('balance_hue_midtones', getGrade(raw, 'balance_hue_midtones')),
+    balance_sat_midtones: clampGrade('balance_sat_midtones', getGrade(raw, 'balance_sat_midtones')),
+    balance_lum_midtones: clampGrade('balance_lum_midtones', getGrade(raw, 'balance_lum_midtones')),
+    balance_hue_highlights: clampGrade('balance_hue_highlights', getGrade(raw, 'balance_hue_highlights')),
+    balance_sat_highlights: clampGrade('balance_sat_highlights', getGrade(raw, 'balance_sat_highlights')),
+    balance_lum_highlights: clampGrade('balance_lum_highlights', getGrade(raw, 'balance_lum_highlights'))
   };
 }
 
-/** 滑杆右侧的文字：`+12` / `−5` / `0`。 */
+/**
+ * 滑杆右侧的文字。
+ * - 前 6 支、暗角强度、高光、阴影：带符号 `+12` / `−5` / `0`；
+ * - 黑场 / 白场 / 暗角范围、平衡的色相 / 饱和：**无符号**整数（`0` / `12` / `50`）——
+ *   它们没有负半轴，写个 `+` 只会让人以为是增量；
+ * - 平衡的明暗：有符号（与高光 / 阴影同口径）。
+ */
 export function formatGrade(key: GradeKey, value: number): string {
   const v = clampGrade(key, value);
+  const unsigned = key === 'black_point' || key === 'white_point' || key === 'vignette_mid' ||
+    key.indexOf('balance_hue_') === 0 || key.indexOf('balance_sat_') === 0;
+  if (unsigned) {
+    return Math.abs(v) < 0.5 ? '0' : v.toFixed(0);
+  }
   if (Math.abs(v) < 0.5) return '0';
   const sign = v > 0 ? '+' : '−';
   return sign + Math.abs(v).toFixed(0);

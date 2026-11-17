@@ -162,7 +162,7 @@ export struct MaterialDetailSheet {
         Text('关闭')
           .fontFamily(FONT_FAMILY)
           .fontSize(TYPE.captionSize)
-          .fontColor(DARK.accent)
+          .fontColor(DARK.accentInk)
           .height(32)
           .padding({ left: SPACE.m, right: SPACE.m })
           .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })

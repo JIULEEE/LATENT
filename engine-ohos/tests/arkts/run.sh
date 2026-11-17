@@ -45,7 +45,10 @@ cp "${SRC}/photoGroups.ets" "${BUILD}/photoGroups.ts"
 # R11 渲染中断：epoch 超车 / 单飞合并 / 防抖阈值 / 重试上限，纯数字与字符串，无 @kit import。
 cp "${SRC}/renderLifecycle.ets" "${BUILD}/renderLifecycle.ts"
 # 几何九键（v0.37.0）：中性判定 / 夹取 / 序列化 / 旋转后裁切坐标换算 / sameGeometry。
+# A2 透视（v0.56.x）：geometryParams 现在 import model/perspectiveMath，必须先拷它并补扩展名。
+cp "${SRC}/perspectiveMath.ets" "${BUILD}/perspectiveMath.ts"
 cp "${SRC}/geometryParams.ets" "${BUILD}/geometryParams.ts"
+sed -i "s#from '\./perspectiveMath'#from './perspectiveMath.ts'#" "${BUILD}/geometryParams.ts"
 # v0.48.0 / C1-c：chip 状态键 ↔ 文案对照表（纯数据，无 import）。
 cp "${SRC}/chipKeys.ets" "${BUILD}/chipKeys.ts"
 # 导出保存位置（2026-11-09 审核）：picker 返回值 → saved/canceled/failed 三态判定。
@@ -133,6 +136,10 @@ node --experimental-strip-types --no-warnings draft.test.mjs
 
 echo "==> node ${BUILD}/geometryParams.ts"
 node --experimental-strip-types --no-warnings geometryParams.test.mjs
+
+# A2 透视（v0.56.x）：中性判据 / 8 键 JSON+delta / 内接裁切闭式解 / 片门组合 / UI 坐标链 / 源码接线
+echo "==> node ${BUILD}/perspective.test.mjs"
+node --experimental-strip-types --no-warnings perspective.test.mjs
 
 # ---- 调色层（v0.35.0 起，v0.41.0 补进本脚本）：六支 / LGG / 曲线 / HSL 八带的纯函数契约 ----
 # 之前只在手工 `node gradeParams.test.mjs` 时跑，v0.41.0 起纳入全绿门禁（40 + 35 项）。
@@ -256,3 +263,19 @@ node --experimental-strip-types --no-warnings diagRefresh.test.mjs
 cp "${SRC}/changelog.ets" "${BUILD}/changelog.ts"
 echo "==> node ${BUILD}/changelog.ts"
 node --experimental-strip-types --no-warnings changelog.test.mjs
+
+# v0.59.14 配方缩略图缓存键：只投影 12 个可见字段（不含时间戳/源尺寸），源码接线 + 官方配方复算。
+echo "==> node previewCacheKey.test.mjs"
+node --experimental-strip-types --no-warnings previewCacheKey.test.mjs
+
+# 四套皮肤（负片默认）：纯数据，只有 `import type`，无 @kit import、无装饰器。
+# tokens.ets 里有 @ObservedV2 / @Trace（不可擦除语法），不能拷给 Node；负片快照改从 default.ets 取。
+cp "${SRC}/../theme/default.ets" "${BUILD}/default.ts"
+cp "${SRC}/../theme/palettes.ets" "${BUILD}/palettes.ts"
+echo "==> node ${BUILD}/palettes.ts"
+node --experimental-strip-types --no-warnings palette.test.mjs
+
+# ---- 默认态直出（v0.58.x）：App 侧判据纯函数 + 引擎键 `io.source_direct` 的源码接线 ----
+# 测试文件自己把 model/*.ets 拷成 .build/*.ts 并补扩展名，不依赖上面的拷贝顺序。
+echo "==> node sourceDirect.test.mjs"
+node --experimental-strip-types --no-warnings sourceDirect.test.mjs
