@@ -23,6 +23,40 @@ const MAX_RATIO = 8.5;
 
 export type RawVerdictKind = 'ok' | 'preview' | 'bogus';
 
+/**
+ * G9：RAW 解码白平衡（LibRaw `user_mul`）。
+ * `temp = 0` 表示**不接管**，沿用相机厂商白平衡（旧行为）；>0 才是创意白平衡。
+ * tint −100..100，0 = 中性，正数偏绿、负数偏品红（与 native `wb_user_mul()` 一致）。
+ */
+export interface RawWb {
+  temp: number;
+  tint: number;
+}
+
+export const RAW_WB_TEMP_MIN = 2000;
+export const RAW_WB_TEMP_MAX = 12000;
+export const RAW_WB_TEMP_STEP = 50;
+export const RAW_WB_TINT_MIN = -100;
+export const RAW_WB_TINT_MAX = 100;
+export const RAW_WB_TINT_STEP = 1;
+
+/** UI 值 → 可下发给 native 的值：夹范围、按步进取整；0（相机白平衡）原样保留。 */
+export function normalizeRawWb(wb?: RawWb): RawWb {
+  if (wb === undefined) return { temp: 0, tint: 0 };
+  const rawTemp = Number.isFinite(wb.temp) ? wb.temp : 0;
+  const temp = rawTemp <= 0 ? 0
+    : Math.min(RAW_WB_TEMP_MAX, Math.max(RAW_WB_TEMP_MIN,
+      Math.round(rawTemp / RAW_WB_TEMP_STEP) * RAW_WB_TEMP_STEP));
+  const rawTint = Number.isFinite(wb.tint) ? wb.tint : 0;
+  const tint = Math.min(RAW_WB_TINT_MAX, Math.max(RAW_WB_TINT_MIN, Math.round(rawTint)));
+  return { temp: temp, tint: tint };
+}
+
+/** 是否真的会改写解码（false = native 保持 use_camera_wb=1）。 */
+export function rawWbActive(wb?: RawWb): boolean {
+  return wb !== undefined && wb.temp > 0;
+}
+
 export interface RawVerdict {
   kind: RawVerdictKind;
   /** 给用户看的一句话；ok 时为空串。 */

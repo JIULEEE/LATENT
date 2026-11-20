@@ -61,15 +61,15 @@ import {
   CHIP_LOCAL_ACTIVE, CHIP_LOCAL_ANGLE, CHIP_LOCAL_CENTER_X, CHIP_LOCAL_CENTER_Y,
   CHIP_LOCAL_EV, CHIP_LOCAL_FEATHER, CHIP_LOCAL_LENGTH, CHIP_LOCAL_LINEAR, CHIP_LOCAL_RADIAL,
   CHIP_LOCAL_TEMP, CHIP_LOCAL_SAT,
-  CHIP_EDR, CHIP_CAMERA_FILTER
+  CHIP_EDR, CHIP_CAMERA_FILTER,
+  // G9：RAW 解码白平衡（仅 RAW 源图）。
+  CHIP_RAW_WB_TEMP, CHIP_RAW_WB_TINT
 } from '../model/chipKeys';
 // v0.44.5 / FR-126：前期两级 chip 的类别表（上排类别、下排参数）。
 import {
   SHOOT_CATEGORIES,
   SHOOT_CATEGORY_LABELS,
-  shootCategoryOfChip,
-  shootChipsOf,
-  shootFirstChipOf
+  shootChipsOf
 } from '../model/shootCategories';
 import { SliderSpec } from '../model/paramSpec';
 import {
@@ -155,7 +155,11 @@ import {
   reserveGalleryAsset,
   saveDiTagging
 } from '../services/exportService';
-import { PreparedImage, prepareImage, prepareImageAsync, prepareTiff } from '../services/imageService';
+import { PreparedImage, disposePrepared, openPixelBudget, prepareImage, prepareImageAsync, prepareRaw, prepareTiff } from '../services/imageService';
+import {
+  normalizeRawWb, RawWb, RAW_WB_TEMP_MIN, RAW_WB_TEMP_MAX, RAW_WB_TEMP_STEP,
+  RAW_WB_TINT_MIN, RAW_WB_TINT_MAX, RAW_WB_TINT_STEP
+} from '../model/rawGuard';
 import { stageBundledSample } from '../services/bundledSample';
 import { LogService } from '../services/logService';
 import { filmPreviewService } from '../services/filmPreviewService';
@@ -168,7 +172,7 @@ import { presetService } from '../services/presetService';
 import { formatDimension, formatMs } from '../util/format';
 import { isWideSpace, spaceLabel } from '../model/colorSpace';
 import { DARK, FONT_FAMILY, FONT_TABULAR, METRICS, MOTION, RADIUS, SPACE, TYPE } from '../theme/tokens';
-import { pageCurve, pageMotionDuration } from '../components/motion';
+import { pageCurve } from '../components/motion';
 // v0.30.1 真全屏：底部留白统一读 safeBottomInset()，顶栏自己让状态栏（本页没有 HDS 标题栏）。
 // 顶部让位必须用 topInset()（= max(状态栏, 挖孔)），不能只读 statusBarInset()。
 import { safeBottomInset, topInset } from '../components/GlassTopBar';
@@ -296,9 +300,6 @@ function pillFillOff(): string { return DARK.wash; }
 const GRADE_GROUP_CURVE = 2;
 /** 一级「平衡」组（v0.59.17 / G6）：必须追加在末尾，插到 HSL 前会让既有的 `=== 3` 分支错位。 */
 const GRADE_GROUP_BALANCE = 4;
-/** 前期 → 构图的子页。 */
-const COMPOSE_SUB_LABELS: string[] = ['裁切', '旋转 · 翻转'];
-const COMPOSE_SUB_CROP = 0;
 /**
  * v0.35.2：胶囊里 6 个页签的**图标盒**固定 24×24、字形 22vp 居中，文字 11fp / 行高 14 定高。
  * 为什么要有这层盒子：`sys.symbol` 的字形宽高各不相同（`movie` 是宽幅胶片、`circle_grid_2x2`
@@ -448,6 +449,33 @@ const DECK_PARAMS_H = PARAM_SLOT_2H + 4;   // 84：最高的一档也放得下�
 // 取 168：既能装下最高的一档（80）不裁切，又比原来的 184 更贴近用户要求的 132–136 量级。
 // v0.57.3 / FR-202：材料页单独 232（多一行品牌筛选），见 MATERIAL_DECK_TOTAL。
 const DECK_TOTAL = EDITOR.deckH;
+/**
+ * G9：RAW 白平衡两支滑杆。
+ * 量程 / 步进来自 `model/rawGuard`（native 侧同样会夹一次），这里只给 PrintSlider 的刻度。
+ * temp=0 的语义是「相机白平衡」；UI 上把滑块停在 5500K（日光参考）并显示「相机」，
+ * 这样第一次拖动不会从 2000K 跳到 12000K，也不会把 0 画在量程外。
+ */
+const RAW_WB_UI_DEFAULT_TEMP = 5500;
+const RAW_WB_TEMP_SPEC: SliderSpec = {
+  label: '色温',
+  unit: 'K',
+  min: RAW_WB_TEMP_MIN,
+  max: RAW_WB_TEMP_MAX,
+  step: RAW_WB_TEMP_STEP,
+  majorStep: 1000,
+  decimals: 0,
+  scale: 1
+};
+const RAW_WB_TINT_SPEC: SliderSpec = {
+  label: '色调',
+  unit: '',
+  min: RAW_WB_TINT_MIN,
+  max: RAW_WB_TINT_MAX,
+  step: RAW_WB_TINT_STEP,
+  majorStep: 20,
+  decimals: 0,
+  scale: 1
+};
 /** v0.57.3 / FR-202：材料页签比其它页签多一行品牌筛选（28 + 8），deck 232。 */
 const MATERIAL_DECK_TOTAL = EDITOR.materialDeckH;
 /** v0.46.0 / FR-138：曲线 B 案的内联面板高 300（网格 260 + 底部 40），向上展开、无遮罩无圆角。
@@ -488,6 +516,24 @@ const FS_SETTLE_MS = 200;
 const FS_DOUBLE_MS = 180;
 /** 右下角无障碍倍率钮（32vp 圆）。 */
 const FS_BUTTON = 32;
+/**
+ * v0.59.21（华为审核驳回 2026-11-18「编辑界面的点击图片放大没有动效」）：
+ * 全屏层的淡入淡出时长。180/200 是**手势内部**的时长（双击、回弹），不是页级转场；
+ * 页级转场按 AGENTS §1.4 取 300（>12″ 档的下限），实测口径是首帧到画面稳定，
+ * 300 给审核的 200ms 门槛留 50% 余量（他们这次量到 11 帧 / 159ms，正是系统栏收起那段）。
+ */
+const FS_FADE_MS = 300;
+/**
+ * v0.59.28（用户 2026-11-18「点击图片进入编辑没有转场动画」）：
+ * 进页淡入兜底时长。与全仓页级转场字面量一致（AGENTS §1.4 的 320）。
+ */
+const ENTER_FADE_MS = 320;
+/**
+ * v0.59.28（用户同一次反馈「点击编辑界面下面 tab 的感叹号没有转场动画」）：
+ * 页内浮层（材料详情 / 背印 / 配方库）开合的淡入淡出时长。
+ * AGENTS §1.4 的档位下限是 200，这里取 250 留余量；纯透明度、不位移。
+ */
+const LAYER_FADE_MS = 250;
 /** 手势结束后这段时间内的 click 一律忽略（多指手势后系统可能补发一次 click）。 */
 const FS_GESTURE_QUIET_MS = 350;
 
@@ -982,8 +1028,6 @@ struct S2Editor {
   @Local gradeGroup: number = 0;
   /** v0.42.0 / D：当前正在编辑的参数下标（第二级 chip），同屏只渲染它那一条滑杆。 */
   @Local gradeKnob: number = 0;
-  /** v0.42.0 / B：前期 → 构图的子页 0 裁切 / 1 旋转·翻转。 */
-  @Local composeSub: number = COMPOSE_SUB_CROP;
   /** v0.42.0 / B：待应用裁切框（显示帧归一化），拖动中只改它，应用前绝不渲染。 */
   @Local pendingCrop: CropRect = { x: 0, y: 0, w: 1, h: 1 };
   /**
@@ -1001,6 +1045,13 @@ struct S2Editor {
   @Local colH: number = 0;
   /** 当前参数 chip 的**稳定英文 key**（不是中文文案）；显示用 `deckLabel()`。 */
   @Local deckChip: string = CHIP_EXPOSURE;
+  /** G9：RAW 白平衡正在重解码（滑动只改显示值，防抖后才跑）。 */
+  @Local private wbBusy: boolean = false;
+  /** G9：重解码防抖定时器 + 版本号（过期结果必须丢弃并 dispose）。 */
+  private wbTimer: number = -1;
+  private wbSeq: number = 0;
+  /** 串行链：同一时刻只允许一次 RAW 重解码（共用一个 preview 临时文件）。 */
+  private wbChain: Promise<void> = Promise.resolve();
   /** v0.44.5 / FR-126：前期页上排「类别」下标（SHOOT_CATEGORIES）；下排 chip 跟着它换。 */
   @Local shootCat: number = 0;
   /** v0.46.3：二级 chip 行共用一个 Scroller；切一级/分组时回到最左，避免上一组的滚动偏移把
@@ -1098,6 +1149,8 @@ struct S2Editor {
   private tourTimer: number = -1;
 
   /** 全屏手势态：zoom 是总倍率，offset 是平移（vp，相对居中位置）。 */
+  @Local enterFade: number = 1;
+  private enterFadeTimer: number = -1;
   @Local zoom: number = FS_MIN_SCALE;
   @Local offsetX: number = 0;
   @Local offsetY: number = 0;
@@ -1183,6 +1236,25 @@ struct S2Editor {
     this.openProject();
     // 教程从首页「用示例照片开始」进来时，等转场与首帧落定再挂浮层。
     this.scheduleTour();
+    // v0.59.28：进页淡入兜底。`router` 路径上页面级转场可能整段不播
+    // （AGENTS §1.4 首启链事故：两页都挂着 250ms，实测仍 2 帧 / 6ms），所以页面自己从 0 淡入，
+    // 不依赖 router 语义；`pageTransition()` 保留 —— 两条都生效时只是淡得更快，不会跳变。
+    // 必须先归 0：页面实例若被复用，不能停在 1 直接跳出来。
+    this.enterFade = 0;
+    try {
+      this.getUIContext().animateTo({ duration: ENTER_FADE_MS, curve: pageCurve() }, () => {
+        this.enterFade = 1;
+      });
+    } catch (error) {
+      this.enterFade = 1;
+    }
+    // 看门狗：万一当前上下文没有动画（首帧未就绪 / 系统关动画），也必须回到 1，
+    // 否则整页停在透明态等于白屏。
+    if (this.enterFadeTimer >= 0) clearTimeout(this.enterFadeTimer);
+    this.enterFadeTimer = setTimeout(() => {
+      this.enterFadeTimer = -1;
+      if (this.enterFade < 1) this.enterFade = 1;
+    }, ENTER_FADE_MS + 200);
   }
 
   /** 教程排期：只在本页有步骤、且本页还没讲完时，700ms 后出现。 */
@@ -1286,7 +1358,12 @@ struct S2Editor {
       // 这样打开旧项目也不会把 16bit 悄悄降成 8bit。
       const tifPath = `${store.rootDir}/${id}/source.tif`;
       if ((project.recipe.sourceBits ?? 8) >= 16 && fs.accessSync(tifPath)) {
-        prepared = await prepareTiff(context, tifPath, logPath);
+        // G9：RAW 项目要按配方里的白平衡重解；temp=0 / 老项目仍是相机白平衡。
+        // `sourceRaw` 缺失的老项目走 prepareTiff 的按内容回退，回退结果会带 rawSource=true。
+        prepared = project.recipe.sourceRaw === true
+          ? await prepareRaw(context, tifPath, logPath, openPixelBudget(),
+            normalizeRawWb(project.recipe.rawWb))
+          : await prepareTiff(context, tifPath, logPath);
       } else {
         const buffer = this.readPhoto(`${store.rootDir}/${id}/source.jpg`);
         prepared = await prepareImageAsync(buffer, PHOTO_LONG_EDGE);
@@ -1423,6 +1500,36 @@ struct S2Editor {
       this.exportMenu = false;
       return true;
     }
+    // v0.59.32：页内浮层开着时，返回键先关浮层，而不是直接退出编辑器。
+    // 顺序 = 视觉上最上层优先：说明弹框（bindSheet，挂在根节点、可压在背印之上）→
+    // 直方图 sheet（bindSheet）→ 配方库 → 材料详情 → 背印（build() 里挂载顺序即 z 序）。
+    // 说明 / 直方图沿用各自 onDisappear 的裸赋值；三个自绘浮层必须走 fadeLayer()，否则关闭侧没有动画。
+    if (this.helpOpen) {
+      this.helpOpen = false;
+      return true;
+    }
+    if (this.histoOpen) {
+      this.histoOpen = false;
+      return true;
+    }
+    if (this.presetOpen) {
+      this.fadeLayer(() => {
+        this.presetOpen = false;
+      });
+      return true;
+    }
+    if (this.materialOpen) {
+      this.fadeLayer(() => {
+        this.materialOpen = false;
+      });
+      return true;
+    }
+    if (this.imprintOpen) {
+      this.fadeLayer(() => {
+        this.imprintOpen = false;
+      });
+      return true;
+    }
     this.leaveEditor();
     return true;
   }
@@ -1469,6 +1576,12 @@ struct S2Editor {
     this.vm.persistRecipeNow();
     // 预览任务在后台没有意义，还会和回来后的首帧抢引擎。
     this.disarmFilmPreview();
+    // G9：后台不再发起 RAW 重解码；已排期的作废（回来时用户可再拉一次）。
+    if (this.wbTimer >= 0) {
+      clearTimeout(this.wbTimer);
+      this.wbTimer = -1;
+    }
+    this.wbSeq++;
     if (this.hintTimer >= 0) {
       clearTimeout(this.hintTimer);
       this.hintTimer = -1;
@@ -1482,6 +1595,10 @@ struct S2Editor {
   /** 页面销毁兜底：导出定时器必须停，否则 interval 会一直 mutate 已销毁组件。 */
   aboutToDisappear(): void {
     this.pauseTour();
+    if (this.enterFadeTimer >= 0) {
+      clearTimeout(this.enterFadeTimer);
+      this.enterFadeTimer = -1;
+    }
     this.fullPixmap = null;
     // ★ v0.29.0：路径表只在这里（页面真的销毁）才清 —— 切页签一律保留，
     //   否则切回来每个卡片都得重新渲一遍（用户 2026-11-05 的原始诉求）。
@@ -1490,6 +1607,12 @@ struct S2Editor {
     this.paperPaths = new Map<string, string>();
     // 预览的第二会话必须一起关，否则页面销毁后 native 还留着一个 token。
     this.disarmFilmPreview(true);
+    // G9：页面销毁时作废在飞 / 排期的 RAW 重解码（结果会被 dispose，不会碰已销毁的 VM）。
+    if (this.wbTimer >= 0) {
+      clearTimeout(this.wbTimer);
+      this.wbTimer = -1;
+    }
+    this.wbSeq++;
     // v0.54.0 审计 B7：正常返回时 finishLeave 已经关过会话。再关一次会 jobSeq++ 并释放帧，
     // 若下一个编辑器实例已经 beginOpen（A → 首页 → 快速进 B），就把 B 的任务作废了。
     if (!this.leaving) this.vm.closeSession().catch(() => {});
@@ -1508,7 +1631,14 @@ struct S2Editor {
     this.ensureStageSize();
     this.readImageSize();
     this.resetZoom(false);
-    this.fullscreen = true;
+    // ★ 审核驳回第 2 条（2026-11-18）：这里原来是裸的 `this.fullscreen = true`。
+    //   全屏层虽然写了 `.transition(OPACITY.animation(...))`，但**没有动画上下文就不会播**，
+    //   实测只有系统栏收起那段（11 帧 / 159ms），放大本身是瞬显的。
+    //   状态翻转必须包在 animateTo 里，转场才会按 FS_FADE_MS 走。
+    console.info(`[MOTION] fullscreen enter start t=${Date.now()}`);
+    animateTo({ duration: FS_FADE_MS, curve: pageCurve() }, () => {
+      this.fullscreen = true;
+    });
     // 真隐藏两条系统栏：这是全工程唯一「内容就是照片」的界面（同 GlintPlayer 只在自绘播放页藏栏）。
     logBars('enter → hide bars');
     applySystemBarsOf(getContext(this) as common.UIAbilityContext, true);
@@ -1535,7 +1665,11 @@ struct S2Editor {
     this.panActive = false;
     // 退出时复位：下次进来（或换图）不会带着上一次的缩放和偏移。
     this.resetZoom(false);
-    this.fullscreen = false;
+    // 与进场同一个时长：删除节点同样要有动画上下文（见 enterFullscreen 注释）。
+    console.info(`[MOTION] fullscreen exit start t=${Date.now()}`);
+    animateTo({ duration: FS_FADE_MS, curve: pageCurve() }, () => {
+      this.fullscreen = false;
+    });
     // 退出恢复成**用户设置的那一态**：设置里开着「沉浸全屏」就继续藏，不能无条件把栏显出来。
     logBars('exit → restore bars');
     restoreSystemBarsOf(getContext(this) as common.UIAbilityContext);
@@ -1900,9 +2034,9 @@ struct S2Editor {
       this.deckChip = CHIP_EXPOSURE;
     } else if (index === 2) {
       // v0.44.5：前期默认停在第一类「曝光 · 曝光补偿」；类别与下排 chip 一起复位。
+      // v0.59.35：默认落点跳过无胶片下被锁的 chip（光学组的耦合 / 耦合量 / 画幅）。
       this.shootCat = 0;
-      this.deckChip = chipKeyOf(shootFirstChipOf(this.shootCat));
-      this.composeSub = COMPOSE_SUB_CROP;
+      this.deckChip = chipKeyOf(this.shootFirstUsableChipOf(this.shootCat));
       this.resetPendingCrop();
       this.resetPendingKeystone();
     } else {
@@ -1939,7 +2073,6 @@ struct S2Editor {
     this.materialSub = index;
     this.syncMaterialPreview();
   }
-
 
   // -------------------------------------------------------------------------
   // M4-1：对比（长按画布 / 按住按钮看原图）与直方图
@@ -2067,6 +2200,15 @@ struct S2Editor {
     if (this.imgW !== oldW || this.imgH !== oldH) this.resetZoom(false);
   }
 
+  /**
+   * G9：RAW 状态变化（打开项目 / 换图）时，光学组的 chip 集合会多/少两项。
+   * 当前 chip 若已不存在（例如从 RAW 项目回到普通图），交给 normalizeDeckChip 回退。
+   */
+  @Monitor('vm.rawSource')
+  onRawSourceChanged(): void {
+    if (this.activeTab === 2) this.normalizeDeckChip();
+  }
+
   /** v0.47：切到「无」时，若正停在颗粒/光晕类别，退回曝光，避免锁定参数仍留在屏上。 */
   @Monitor('vm.selectedFilmId')
   onFilmChanged(): void {
@@ -2075,6 +2217,8 @@ struct S2Editor {
       this.resetChipScroll();
       this.pickChip('曝光补偿');
     }
+    // v0.59.35：切到「无」时若停在光学组的耦合 / 耦合量 / 画幅上，挪到第一颗可用 chip。
+    if (this.activeTab === 2) this.normalizeDeckChip();
   }
 
   /** 帧或直方图变了就重画两条（小结/大图各自独立）。 */
@@ -2279,7 +2423,9 @@ struct S2Editor {
     .responseRegion({ x: -2, y: -2, width: 44, height: 44 })
     .onClick(() => {
       if (!this.tapAllowed('preset')) return;
-      this.presetOpen = true;
+      this.fadeLayer(() => {
+        this.presetOpen = true;
+      });
     })
   }
 
@@ -3064,26 +3210,8 @@ struct S2Editor {
     this.commitCompose();
   }
 
-  private closeCompose(): void {
-    if (!this.tapAllowed('compose:back')) return;
-    this.resetPendingCrop();
-    this.resetPendingKeystone();
-    this.shootCat = shootCategoryOfChip('颗粒');
-    this.deckChip = CHIP_GRAIN;
-  }
-
   private angleText(): string {
     return `${this.vm.geometry.rotationDeg.toFixed(1)}°`;
-  }
-
-  private ratioBoxW(aspect: number): number {
-    if (aspect <= 0) return 30;
-    return aspect >= 1 ? 30 : Math.max(12, Math.round(30 * aspect));
-  }
-
-  private ratioBoxH(aspect: number): number {
-    if (aspect <= 0) return 22;
-    return aspect >= 1 ? Math.max(12, Math.round(30 / aspect)) : 30;
   }
 
   private cropHint(): string {
@@ -3129,146 +3257,6 @@ struct S2Editor {
     .onClick(() => {
       onTap();
     })
-  }
-
-  /** v0.45.0 / FR-129：旧的「裁切 / 旋转·翻转」子切换已取消（保留方法仅为兼容旧调用点）。 */
-  @Builder
-  composeSubRow() {
-    Row({ space: 6 }) {
-      ForEach(COMPOSE_SUB_LABELS, (label: string, index: number) => {
-        Text(label)
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.microSize)
-          .fontColor(this.composeSub === index ? DARK.onAccent : DARK.textSecondary)
-          .height(22)
-          .padding({ left: 12, right: 12 })
-          .borderRadius(RADIUS.pill)
-          .backgroundColor(this.composeSub === index ? DARK.accent : DARK.wash)
-          .border({ width: 1, color: this.composeSub === index ? DARK.accentInk : DARK.lineSubtle })
-          .textAlign(TextAlign.Center)
-          .responseRegion({ x: 0, y: -11, width: '100%', height: 44 })
-          .onClick(() => {
-            if (!this.tapAllowed(`compose:sub:${index}`)) return;
-            if (this.composeSub === index) return;
-            this.composeSub = index;
-            this.resetPendingCrop();
-          })
-      }, (label: string) => label)
-      Blank()
-      Text('‹ 全部')
-        .fontFamily(FONT_FAMILY)
-        .fontSize(TYPE.microSize)
-        .fontColor(DARK.textTertiary)
-        .height(22)
-        .padding({ left: 8, right: 8 })
-        .responseRegion({ x: 0, y: -11, width: '100%', height: 44 })
-        .onClick(() => {
-          this.closeCompose();
-        })
-    }
-    .width('100%')
-    .height(24)
-    .alignItems(VerticalAlign.Center)
-  }
-
-  /** 比例卡：画成对应比例的空心框（照 Android `RatioMark`）。 */
-  @Builder
-  cropPanel() {
-    Column() {
-      Row({ space: 8 }) {
-        ForEach(this.ratioCards(), (card: CropRatioCard, index: number) => {
-          Column({ space: 3 }) {
-            Stack({ alignContent: Alignment.Center }) {
-              Column()
-                .width(this.ratioBoxW(this.cropDisplayAspect(card)))
-                .height(this.ratioBoxH(this.cropDisplayAspect(card)))
-                .borderRadius(2)
-                .border({
-                  width: 1.2,
-                  color: this.cropRatioIndex === index ? DARK.accentInk : DARK.textSecondary
-                })
-            }
-            .width(40)
-            .height(26)
-            Text(card.label)
-              .fontFamily(FONT_FAMILY)
-              .fontSize(8)
-              .fontColor(this.cropRatioIndex === index ? DARK.accentInk : DARK.textTertiary)
-              .height(10)
-              .maxLines(1)
-          }
-          .width(46)
-          .height(40)
-          .justifyContent(FlexAlign.Center)
-          .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
-          .onClick(() => {
-            if (!this.tapAllowed(`crop:ratio:${index}`)) return;
-            this.pickCropRatio(index);
-          })
-        }, (card: CropRatioCard) => card.label)
-      }
-      .width('100%')
-      .height(40)
-      .justifyContent(FlexAlign.Center)
-
-      Row({ space: 10 }) {
-        Text('取消')
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.microSize)
-          .fontColor(DARK.textSecondary)
-          .height(26)
-          .padding({ left: 16, right: 16 })
-          .borderRadius(RADIUS.pill)
-          .border({ width: 1, color: DARK.lineStrong })
-          .textAlign(TextAlign.Center)
-          .responseRegion({ x: 0, y: -9, width: '100%', height: 44 })
-          .onClick(() => {
-            this.cancelCrop();
-          })
-        Text('应用裁切')
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.microSize)
-          .fontColor(DARK.onAccent)
-          .height(26)
-          .padding({ left: 16, right: 16 })
-          .borderRadius(RADIUS.pill)
-          .backgroundColor(DARK.accent)
-          .textAlign(TextAlign.Center)
-          .responseRegion({ x: 0, y: -9, width: '100%', height: 44 })
-          .onClick(() => {
-            this.applyCrop();
-          })
-        Blank()
-        Text('重置')
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.microSize)
-          .fontColor(DARK.textTertiary)
-          .height(26)
-          .padding({ left: 8, right: 8 })
-          .responseRegion({ x: 0, y: -9, width: 44, height: 44 })
-          .onClick(() => {
-            this.resetComposePage();
-          })
-      }
-      .width('100%')
-      .height(26)
-      .alignItems(VerticalAlign.Center)
-
-      Text(this.cropHint())
-        .fontFamily(FONT_FAMILY)
-        .fontSize(8)
-        .fontColor(DARK.textTertiary)
-        .width('100%')
-        .height(12)
-        .textAlign(TextAlign.Center)
-        .maxLines(1)
-    }
-    // v0.44.7：不再写 height('100%')。v0.44.5 抬高了 chip 行之后，构图子页可用高度
-    // 只有 ~116vp，撑满 + Center 会把「取消 / 应用裁切 / 重置」整行推出 deck 的 clip 区
-    // （真机 dump：按钮只有 4px 可见，点不到）。改成按内容高度自适应，交给
-    // composeDeck 的 Center 居中，40 + 26 + 12 = 78vp，一定放得下。
-    .width('100%')
-    .justifyContent(FlexAlign.Center)
   }
 
   /** 旋转 = 点一下 90°；精细角度另起一行（不合并成一个控件）。 */
@@ -3335,22 +3323,6 @@ struct S2Editor {
       .alignItems(VerticalAlign.Center)
     }
     .width('100%')
-    .justifyContent(FlexAlign.Center)
-  }
-
-  /** 前期 → 构图：子页切换 + 内容（占满整个参数区，隐藏通用 chip 行）。 */
-  @Builder
-  composeDeck() {
-    Column() {
-      this.composeSubRow()
-      if (this.composeSub === COMPOSE_SUB_CROP) {
-        this.cropPanel()
-      } else {
-        this.rotatePanel()
-      }
-    }
-    .width('100%')
-    .height('100%')
     .justifyContent(FlexAlign.Center)
   }
 
@@ -3618,7 +3590,7 @@ struct S2Editor {
     return this.activeTab === 3 && this.gradeGroup === 3;
   }
 
-  /** HSL 三属性紧凑段控（26vp 高、11fp 单字、选中白底黑字、热区 44×44）。 */
+  /** HSL 三属性紧凑段控（20vp 高，与冻结标题行 20vp 同高；deck 内部行总和保持 196，见 design/18 §1）。 */
   @Builder
   hslAttrSegments() {
     Row({ space: 6 }) {
@@ -3627,21 +3599,21 @@ struct S2Editor {
           .fontFamily(FONT_FAMILY)
           .fontSize(11)
           .fontColor(this.hslAttr === index ? pillTextOn() : pillTextOff())
-          .height(26)
+          .height(20)
           .constraintSize({ minWidth: 30 })
           .padding({ left: 7, right: 7 })
-          .borderRadius(13)
+          .borderRadius(10)
           .backgroundColor(this.hslAttr === index ? pillFillOn() : pillFillOff())
           .border({ width: 1, color: this.hslAttr === index ? pillLineOn() : pillLineOff() })
           .textAlign(TextAlign.Center)
           .maxLines(1)
-          .responseRegion({ x: -7, y: -9, width: 44, height: 44 })
+          .responseRegion({ x: -7, y: -12, width: 44, height: 44 })
           .onClick(() => {
             this.hslAttr = index;
           })
       }, (label: string) => `hs:${label}`)
     }
-    .height(26)
+    .height(20)
     .alignItems(VerticalAlign.Center)
   }
 
@@ -3650,7 +3622,7 @@ struct S2Editor {
     return this.activeTab === 3 && this.gradeGroup === GRADE_GROUP_BALANCE;
   }
 
-  /** 平衡三属性段控：**逐项复刻** `hslAttrSegments` 的 26vp / 11fp / 44×44 热区，不新造样式。 */
+  /** 平衡三属性段控：**逐项复刻** `hslAttrSegments` 的 20vp / 11fp / 44×44 热区，不新造样式。 */
   @Builder
   balanceAttrSegments() {
     Row({ space: 6 }) {
@@ -3659,21 +3631,21 @@ struct S2Editor {
           .fontFamily(FONT_FAMILY)
           .fontSize(11)
           .fontColor(this.balanceAttr === index ? pillTextOn() : pillTextOff())
-          .height(26)
+          .height(20)
           .constraintSize({ minWidth: 30 })
           .padding({ left: 7, right: 7 })
-          .borderRadius(13)
+          .borderRadius(10)
           .backgroundColor(this.balanceAttr === index ? pillFillOn() : pillFillOff())
           .border({ width: 1, color: this.balanceAttr === index ? pillLineOn() : pillLineOff() })
           .textAlign(TextAlign.Center)
           .maxLines(1)
-          .responseRegion({ x: -7, y: -9, width: 44, height: 44 })
+          .responseRegion({ x: -7, y: -12, width: 44, height: 44 })
           .onClick(() => {
             this.balanceAttr = index;
           })
       }, (label: string) => `bal:${label}`)
     }
-    .height(26)
+    .height(20)
     .alignItems(VerticalAlign.Center)
   }
 
@@ -3710,8 +3682,8 @@ struct S2Editor {
       }
     }
     .width('100%')
-    // 段控本身 26vp：标题行必须同高，否则被 Row 的 20vp 裁掉下半截（v0.47 修复）。
-    .height(this.hslTitleSegments() || this.balanceTitleSegments() ? 26 : 20)
+    // 段控 20vp，与冻结标题行 20vp 同高；deck 内部行总和保持 196（design/18 §1）。
+    .height(EDITOR.titleH)
     .alignItems(VerticalAlign.Center)
   }
 
@@ -4103,8 +4075,9 @@ struct S2Editor {
     .width('100%')
     .height('100%')
     .backgroundColor(DARK.stage)
-    // 全屏层也是「全屏页面级」切换：不能单帧冒出/消失。纯淡入淡出 + 分档时长（≥200ms）。
-    .transition(TransitionEffect.OPACITY.animation({ duration: pageMotionDuration(), curve: pageCurve() }))
+    // 全屏层也是「全屏页面级」切换：不能单帧冒出/消失。纯淡入淡出 + 字面量时长（≥200ms）。
+    // v0.59.21：`pageMotionDuration()`（手机上 220）→ 字面量 300，见 FS_FADE_MS 注释。
+    .transition(TransitionEffect.OPACITY.animation({ duration: FS_FADE_MS, curve: pageCurve() }))
     .accessibilityText('全屏查看，双指缩放，双击放大，单击退出')
     .onAreaChange((_old: Area, now: Area) => {
       const w = Number(now.width);
@@ -4154,12 +4127,12 @@ struct S2Editor {
   // 页面级转场：纯淡入淡出（审核禁位移切换），时长/曲线只在 components/motion.ets 一处。
   pageTransition() {
     // v0.46.2：转场实测日志（AGENTS §1.4 验收口径）。
-    PageTransitionEnter({ duration: 250, curve: pageCurve() }).opacity(0)
+    PageTransitionEnter({ duration: 320, curve: pageCurve() }).opacity(0)
       .onEnter((type: RouteType, progress: number) => {
         if (progress <= 0) console.info(`[MOTION] enter S2Editor start t=${Date.now()}`);
         if (progress >= 1) console.info(`[MOTION] enter S2Editor end t=${Date.now()}`);
       });
-    PageTransitionExit({ duration: 250, curve: pageCurve() }).opacity(0);
+    PageTransitionExit({ duration: 320, curve: pageCurve() }).opacity(0);
   }
 
   build() {
@@ -4314,6 +4287,8 @@ struct S2Editor {
     .width('100%')
     .height('100%')
     .backgroundColor(DARK.bgBase)
+    // v0.59.28：整页淡入（见 aboutToAppear 的兜底说明）。默认 1，仅进入时由 0 动画到 1。
+    .opacity(this.enterFade)
     // 参数说明弹框：全页只挂一次，PrintSlider 的「!」与 switchRow 的「!」共用（v0.30.5）。
     .bindSheet(this.helpOpen, this.helpSheet(), {
       height: SheetSize.FIT_CONTENT,
@@ -4340,8 +4315,8 @@ struct S2Editor {
       return printChipsOf(this.printCat).slice();
     }
     // v0.44.5 / FR-126：下排只列「当前类别」下的参数 chip；类别表见 model/shootCategories。
-    // ★ 11 支 SHOOT_SPECS 全部常驻（不再随开关隐藏），验收要求 = SHOOT_SPECS.length。
-    return shootChipsOf(this.shootCat).slice();
+    // G9：光学组在 RAW 源上追加「白平衡 / 色调」两项（动态，不改静态表）。
+    return this.shootChipsDynamic();
   }
 
   // -------------------------------------------------------------------------
@@ -4744,6 +4719,11 @@ struct S2Editor {
       }
       return;
     }
+    // v0.59.35：无胶片下耦合 / 耦合量 / 画幅在引擎里整段旁路，和颗粒/光晕一样锁掉。
+    if (this.activeTab === 2 && this.shootChipLocked(chipKeyOf(label))) {
+      promptAction.showToast({ message: '需要选择胶片' });
+      return;
+    }
     this.deckChip = chipKeyOf(label);
     // v0.46.0：换参数即收回曲线内联面板（FR-138）。
     this.curveInline = false;
@@ -4897,12 +4877,29 @@ struct S2Editor {
     .hitTestBehavior(HitTestMode.None)
   }
 
+  /**
+   * v0.59.28：页内浮层（材料详情 / 背印 / 配方库）开合的**唯一出口**。
+   * `.transition(...)` 只有在状态翻转被动画上下文包住时才播（0.59.21 全屏图同一条结论）；
+   * 开、关两侧都走这里，否则总有一侧是瞬变。纯透明度，不位移（AGENTS §1.4）。
+   */
+  private fadeLayer(apply: () => void): void {
+    try {
+      this.getUIContext().animateTo({ duration: LAYER_FADE_MS, curve: pageCurve() }, () => {
+        apply();
+      });
+    } catch (error) {
+      apply();
+    }
+  }
+
   private openMaterial(kind: string, id: string, preview: string): void {
     this.materialKind = kind;
     this.materialId = id;
     this.materialPreview = preview;
     this.materialBadgeAt = Date.now();
-    this.materialOpen = true;
+    this.fadeLayer(() => {
+      this.materialOpen = true;
+    });
   }
 
   /**
@@ -5002,6 +4999,15 @@ struct S2Editor {
   private normalizeDeckChip(): void {
     // v0.42.0：材料 / 调色页的 chip 在 deckParams() 内部管理，不用这个通用 chip 行。
     if (this.activeTab === 0 || this.activeTab === 3) {
+      return;
+    }
+    // v0.59.35：旧配方 / 旧会话可能停在无胶片下无效的耦合 / 耦合量 / 画幅上，
+    // 挪到当前类别第一颗可用 chip；整类都不可用（没有二级参数）就退回类别名。
+    if (this.activeTab === 2 && this.shootChipLocked(this.deckChip)) {
+      const usable = this.shootFirstUsableChipOf(this.shootCat);
+      this.deckChip = usable.length > 0
+        ? chipKeyOf(usable)
+        : chipKeyOf(SHOOT_CATEGORY_LABELS[this.shootCat]);
       return;
     }
     const labels: string[] = this.deckLabels();
@@ -5552,7 +5558,7 @@ struct S2Editor {
           this.imprintPills()
         } else if (shootChipsOf(this.shootCat).length >= 2) {
           this.pillRow(3, (index: number) => {
-            this.pickChip(shootChipsOf(this.shootCat)[index]);
+            this.pickChip(this.shootChipsDynamic()[index]);
           })
         }
       } else {
@@ -5649,7 +5655,10 @@ struct S2Editor {
       Text(label)
         .fontFamily(FONT_FAMILY)
         .fontSize(11)
-        .fontColor(this.pillOn(kind, index, label) ? DARK.pillText : DARK.textTertiary)
+        // 审核驳回第 3 条（2026-11-18）：名字在圆钮**外面**、压在页面底上。
+        // 之前选中态用 pillText（浅色档是近白，暗色档是近黑），
+        // 与 bgBase 几乎同色 → 实测对比度 1.0。选中强调由实心圆钮 + 图标承担，名字只区分主/次。
+        .fontColor(this.pillOn(kind, index, label) ? DARK.textPrimary : DARK.textTertiary)
         .height(14)
         .maxLines(1)
     }
@@ -5676,7 +5685,7 @@ struct S2Editor {
     if (kind === 1) return this.gradeSecondLabels();
     if (kind === 3) {
       if (this.activeTab === 1) return printChipsOf(this.printCat);
-      if (this.activeTab === 2) return shootChipsOf(this.shootCat);
+      if (this.activeTab === 2) return this.shootChipsDynamic();
     }
     return [];
   }
@@ -6514,6 +6523,34 @@ struct S2Editor {
     return label === '颗粒' || label === '光晕';
   }
 
+  /**
+   * v0.59.35：无胶片下耦合 / 耦合量 / 画幅在引擎里整段旁路
+   * （pipeline.cpp film_couplers / grain_demand / film_format_mm），
+   * 和颗粒/光晕一样灰显并提示，避免拖了没反应。
+   */
+  private shootChipLocked(key: string): boolean {
+    if (!this.vm.noFilm) return false;
+    return key === CHIP_COUPLERS || key === CHIP_COUPLERS_AMOUNT || key === CHIP_FORMAT;
+  }
+
+  /** 进入前期类别时的默认落点：跳过无胶片下被锁的 chip；全被锁返回空串（回退类别名）。 */
+  private shootFirstUsableChipOf(index: number): string {
+    const chips = shootChipsOf(index);
+    for (let i = 0; i < chips.length; i++) {
+      if (!this.shootChipLocked(chipKeyOf(chips[i]))) return chips[i];
+    }
+    return '';
+  }
+
+  /**
+   * 二级参数药丸是否锁定。★必须在 `pillChip()` 内部现场调用：
+   * `@Builder` 按值传参不会随 `vm.noFilm` / `activeTab` 刷新。
+   * 只在前期页签的「参数」行（kind 3）生效，印相同 key 的 chip 不受影响。
+   */
+  private shootPillLocked(kind: number, label: string): boolean {
+    return kind === 3 && this.activeTab === 2 && this.shootChipLocked(chipKeyOf(label));
+  }
+
   private pickShootCat(index: number): void {
     if (index < 0 || index >= SHOOT_CATEGORIES.length) return;
     if (this.shootCatLocked(index)) {
@@ -6526,7 +6563,7 @@ struct S2Editor {
     this.resetChipScroll();
     if (SHOOT_CATEGORIES[index].label === '裁切') this.refreshCropSummary();
     if (SHOOT_CATEGORIES[index].label === '透视') this.resetPendingKeystone();
-    const first = shootFirstChipOf(index);
+    const first = this.shootFirstUsableChipOf(index);
     // 背印 / 旋转 / 裁切 没有二级参数 chip：直接用类别名作为当前编辑对象。
     this.pickChip(first.length > 0 ? first : SHOOT_CATEGORIES[index].label);
   }
@@ -6781,10 +6818,16 @@ struct S2Editor {
       .border({ width: 1, color: this.pillOn(kind, index, label) ? pillLineOn() : pillLineOff() })
       .textAlign(TextAlign.Center)
       .maxLines(1)
-      .opacity(disabled ? 0.4 : 1)
+      // 置灰但保留热区（44vp 高）：点击只解释原因，不改变任何参数。
+      // v0.59.35：无胶片下耦合/耦合量/画幅与颗粒/光晕一致（0.35 灰），点击只提示。
+      .opacity(this.shootPillLocked(kind, label) ? 0.35 : (disabled ? 0.4 : 1))
       .enabled(!disabled)
       .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
       .onClick(() => {
+        if (this.shootPillLocked(kind, label)) {
+          promptAction.showToast({ message: '需要选择胶片' });
+          return;
+        }
         if (!disabled) onTap();
       })
   }
@@ -6871,6 +6914,100 @@ struct S2Editor {
     .justifyContent(FlexAlign.Center)
   }
 
+  /**
+   * G9：前期 › 光学 的二级 chip 动态多两项。非 RAW 源（8bit / 真正 16bit TIFF）不显示，
+   * 也不改 `model/shootCategories.ets` 的静态表——那张表被别的页签与说明页共用。
+   */
+  private shootChipsDynamic(): string[] {
+    const base: string[] = shootChipsOf(this.shootCat).slice();
+    if (this.vm.rawSource && SHOOT_CATEGORY_LABELS[this.shootCat] === '光学') {
+      base.push('白平衡');
+      base.push('色调');
+    }
+    return base;
+  }
+
+  /** 色温滑杆的显示值：temp=0（相机）停在日光参考位，读数单独显示「相机」。 */
+  private rawWbTempUi(): number {
+    return this.vm.rawWbTemp > 0 ? this.vm.rawWbTemp : RAW_WB_UI_DEFAULT_TEMP;
+  }
+
+  private rawWbTempText(): string {
+    if (this.wbBusy) return '解码…';
+    return this.vm.rawWbTemp > 0 ? `${this.vm.rawWbTemp} K` : '相机';
+  }
+
+  private rawWbTintText(): string {
+    if (this.wbBusy) return '解码…';
+    const tint = this.vm.rawWbTint;
+    return tint > 0 ? `+${tint}` : `${tint}`;
+  }
+
+  /** 拖动只改 VM 显示值；松手后 400 ms 内只保留最后一次，串行排队重解码。 */
+  private onRawWbDraft(temp: number, tint: number): void {
+    this.vm.setRawWbDraft(temp, tint);
+  }
+
+  private commitRawWb(): void {
+    if (!this.vm.rawSource) return;
+    if (this.wbTimer >= 0) clearTimeout(this.wbTimer);
+    const seq = ++this.wbSeq;
+    this.wbTimer = setTimeout(() => {
+      this.wbTimer = -1;
+      // 串行链：前一次还没解完时，这一次排队等它；执行时若已有更新的 seq 就直接作废。
+      this.wbChain = this.wbChain.then(() => this.runRawWb(seq)).catch(() => {
+        // runRawWb 自己处理错误；链本身不能断。
+      });
+    }, 400);
+  }
+
+  /**
+   * 重解码一次 RAW 并替换会话输入。
+   *
+   * 并发/防抖约定：
+   * - `wbSeq` 是版本号，解码前后各比一次；旧任务的结果 `disposePrepared()` 后丢弃；
+   * - `wbChain` 串行化，避免两次 LibRaw 同时写同一个 preview 临时文件；
+   * - 解码在 taskpool（`prepareRawNative`），UI 线程只 await；离开页面立即作废。
+   */
+  private async runRawWb(seq: number): Promise<void> {
+    if (seq !== this.wbSeq || this.leaving || !this.vm.rawSource) return;
+    const id = this.openedProjectId;
+    const context = getContext(this) as common.UIAbilityContext;
+    const logPath = `${context.filesDir}/latent.log`;
+    const store = projectStore(context, logPath);
+    const rawPath = `${store.rootDir}/${id}/source.tif`;
+    const wb: RawWb = this.vm.rawWb();
+    if (id.length === 0 || !fs.accessSync(rawPath)) {
+      LogService.append(logPath, 'raw-wb',
+        `skip id=${id} reason=${id.length === 0 ? 'no-project' : 'source-missing'}`);
+      return;
+    }
+    this.wbBusy = true;
+    let prepared: PreparedImage | null = null;
+    try {
+      prepared = await prepareRaw(context, rawPath, logPath, openPixelBudget(), wb);
+      // 解码期间用户又拖了 / 离开页面：这个结果已经不是最后一次，还掉缓冲。
+      if (seq !== this.wbSeq || this.leaving) {
+        await disposePrepared(prepared);
+        LogService.append(logPath, 'raw-wb', `discard seq=${seq}/${this.wbSeq} wb=${wb.temp}K/${wb.tint}`);
+        return;
+      }
+      const decodedWb = normalizeRawWb(wb);
+      LogService.append(logPath, 'raw-wb',
+        `apply id=${id} seq=${seq} wb=${decodedWb.temp > 0 ? `${decodedWb.temp}K/${decodedWb.tint}` : `camera/${decodedWb.tint}`} ` +
+          `out=${prepared.width}x${prepared.height}`);
+      await this.vm.replacePreparedForRawWb(prepared);
+      prepared = null;   // 所有权已交给 VM
+    } catch (error) {
+      if (prepared !== null) await disposePrepared(prepared);
+      LogService.append(logPath, 'raw-wb',
+        `FAILED seq=${seq} error=${error instanceof Error ? error.message : `${error}`}`);
+      if (!this.leaving) promptAction.showToast({ message: '白平衡解码失败，已保留上一版' });
+    } finally {
+      if (seq === this.wbSeq) this.wbBusy = false;
+    }
+  }
+
   @Builder
   shootDeck() {
     // ★ 2026-11-04 用户要求：**一个 chip 只管一件事**。
@@ -6931,6 +7068,11 @@ struct S2Editor {
       } else if (this.deckChip === CHIP_CAMERA_FILTER) {
         // v0.52.x：镜头彩色滤镜（Wratten），只走 SHOOT 层，不需要重建几何。
         this.cameraFilterRow()
+      } else if (this.deckChip === CHIP_RAW_WB_TEMP) {
+        // G9：RAW 解码白平衡。temp=0 = 相机；拖动/长按归零都走重解码（不是引擎参数）。
+        this.rawWbTempSlider()
+      } else if (this.deckChip === CHIP_RAW_WB_TINT) {
+        this.rawWbTintSlider()
       } else if (this.deckChip === CHIP_LOCAL_ACTIVE) {
         this.switchRow('局部调整', '只调整蒙版内的亮度与颜色 · 需重建', this.vm.localOn(), (on: boolean) => {
           this.vm.setLocalActive(on);
@@ -7120,6 +7262,45 @@ struct S2Editor {
       },
       onCommit: () => {
         this.vm.commitLocal();
+      }
+    })
+  }
+
+  /** G9：RAW 色温（2000–12000K / step 50；temp=0 时读数显示「相机」）。 */
+  @Builder
+  rawWbTempSlider() {
+    PrintSlider({
+      compact: true,
+      rowMode: true,
+      spec: RAW_WB_TEMP_SPEC,
+      value: this.rawWbTempUi(),
+      // 长按/双击「归零」回到相机白平衡，而不是 2000K。
+      neutralUi: 0,
+      valueText: this.rawWbTempText(),
+      onDraft: (value: number) => {
+        this.onRawWbDraft(value, this.vm.rawWbTint);
+      },
+      onCommit: () => {
+        this.commitRawWb();
+      }
+    })
+  }
+
+  /** G9：RAW 色调（−100…100 / step 1；正偏绿、负偏品红）。 */
+  @Builder
+  rawWbTintSlider() {
+    PrintSlider({
+      compact: true,
+      rowMode: true,
+      spec: RAW_WB_TINT_SPEC,
+      value: this.vm.rawWbTint,
+      neutralUi: 0,
+      valueText: this.rawWbTintText(),
+      onDraft: (value: number) => {
+        this.onRawWbDraft(this.vm.rawWbTemp, value);
+      },
+      onCommit: () => {
+        this.commitRawWb();
       }
     })
   }
@@ -7346,7 +7527,9 @@ struct S2Editor {
           .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
           .onClick(() => {
             if (!this.tapAllowed('imprint:inset')) return;
-            this.imprintOpen = true;
+            this.fadeLayer(() => {
+              this.imprintOpen = true;
+            });
           })
       }
       .width('100%')
@@ -7418,12 +7601,14 @@ struct S2Editor {
       Text(this.imprintFormatName(fmt))
         .fontFamily(FONT_FAMILY)
         .fontSize(12)
+        // token-exempt：选中底色 pillFill 在父卡片 Column 上（见本 builder 末尾），不在本条链。
         .fontColor(this.imprintFormatOn(fmt) ? DARK.pillText : DARK.textPrimary)
         .maxLines(1)
       Text(`${this.imprintFormatName(fmt)} · 1:${this.ratioText(fmt.ratio)}`)
         .fontFamily(FONT_FAMILY)
         .fontFeature(FONT_TABULAR)
         .fontSize(9)
+        // token-exempt：同上，底色在父卡片 Column 上。
         .fontColor(this.imprintFormatOn(fmt) ? DARK.pillText : DARK.textTertiary)
         .maxLines(1)
     }
@@ -7468,7 +7653,9 @@ struct S2Editor {
   private commitImprint(key: FrameKey, value: number | string): void {
     this.vm.setFrameDraft(key, value);
     this.vm.commitFrame();
-    this.imprintOpen = false;
+    this.fadeLayer(() => {
+      this.imprintOpen = false;
+    });
   }
 
   /** v0.48.0：浮层内改背印项不关面板（连续调位置 / 边距）。 */
@@ -7509,7 +7696,9 @@ struct S2Editor {
         .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
         .onClick(() => {
           if (!this.tapAllowed('imprint:open')) return;
-          this.imprintOpen = true;
+          this.fadeLayer(() => {
+            this.imprintOpen = true;
+          });
         })
     }
     .width('100%')
@@ -7602,7 +7791,9 @@ struct S2Editor {
         .height('100%')
         .backgroundColor(DARK.overlay)
         .onClick(() => {
-          this.imprintOpen = false;
+          this.fadeLayer(() => {
+            this.imprintOpen = false;
+          });
         })
 
       Column() {
@@ -7621,7 +7812,9 @@ struct S2Editor {
             .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
             .onClick(() => {
               if (!this.tapAllowed('imprint:done')) return;
-              this.imprintOpen = false;
+              this.fadeLayer(() => {
+                this.imprintOpen = false;
+              });
             })
         }
         .width('100%')
@@ -7719,6 +7912,8 @@ struct S2Editor {
     }
     .width('100%')
     .height('100%')
+    // v0.59.28：纯透明度开合；状态翻转由 `fadeLayer()` 包 animateTo，否则这条不会播。
+    .transition(TransitionEffect.OPACITY.animation({ duration: LAYER_FADE_MS, curve: pageCurve() }))
   }
 
   /**
@@ -7734,7 +7929,9 @@ struct S2Editor {
         .height('100%')
         .backgroundColor(DARK.overlay)
         .onClick(() => {
-          this.presetOpen = false;
+          this.fadeLayer(() => {
+            this.presetOpen = false;
+          });
         })
 
       Column() {
@@ -7747,7 +7944,9 @@ struct S2Editor {
             await this.vm.applyPreset(recipe);
           },
           onClose: () => {
-            this.presetOpen = false;
+            this.fadeLayer(() => {
+              this.presetOpen = false;
+            });
           }
         })
       }
@@ -7758,6 +7957,8 @@ struct S2Editor {
     }
     .width('100%')
     .height('100%')
+    // v0.59.28：同 imprintLayer（纯透明度，250ms）。
+    .transition(TransitionEffect.OPACITY.animation({ duration: LAYER_FADE_MS, curve: pageCurve() }))
   }
 
   /**
@@ -7776,7 +7977,9 @@ struct S2Editor {
         .height('100%')
         .backgroundColor(DARK.overlay)
         .onClick(() => {
-          this.materialOpen = false;
+          this.fadeLayer(() => {
+            this.materialOpen = false;
+          });
         })
 
       Column() {
@@ -7785,7 +7988,9 @@ struct S2Editor {
           materialId: this.materialId,
           previewPath: this.materialPreview,
           onClose: () => {
-            this.materialOpen = false;
+            this.fadeLayer(() => {
+              this.materialOpen = false;
+            });
           }
         })
       }
@@ -7798,6 +8003,8 @@ struct S2Editor {
     }
     .width('100%')
     .height('100%')
+    // v0.59.28：用户反馈点卡片右上角「!」时浮层瞬现；纯透明度 250ms 开合。
+    .transition(TransitionEffect.OPACITY.animation({ duration: LAYER_FADE_MS, curve: pageCurve() }))
   }
 
   @Builder

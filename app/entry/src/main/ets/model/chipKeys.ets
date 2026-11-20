@@ -64,6 +64,9 @@ export const CHIP_PERSPECTIVE = 'perspective';
 export const CHIP_EDR = 'edr';
 // 镜头彩色滤镜（Wratten）：deckChip 状态键，取值域见 model/cameraFilters。
 export const CHIP_CAMERA_FILTER = 'camera_filter';
+/** G9：RAW 解码白平衡（只在 RAW 源图上出现，见 EditorVM.rawSource）。 */
+export const CHIP_RAW_WB_TEMP = 'raw_wb_temp';
+export const CHIP_RAW_WB_TINT = 'raw_wb_tint';
 
 // ---- 局部调整（LOCAL）----
 export const CHIP_LOCAL_ACTIVE = 'local_active';
@@ -141,6 +144,9 @@ const CHIP_ENTRIES: ChipEntry[] = [
   new ChipEntry(CHIP_PERSPECTIVE, '透视'),
   new ChipEntry(CHIP_EDR, '高动态范围'),
   new ChipEntry(CHIP_CAMERA_FILTER, '滤镜'),
+  // G9：RAW 白平衡（temp=0 时读作「相机」）。
+  new ChipEntry(CHIP_RAW_WB_TEMP, '白平衡'),
+  new ChipEntry(CHIP_RAW_WB_TINT, '色调'),
   // 局部调整
   new ChipEntry(CHIP_LOCAL_ACTIVE, '局部调整'),
   new ChipEntry(CHIP_LOCAL_LINEAR, '线性渐变'),

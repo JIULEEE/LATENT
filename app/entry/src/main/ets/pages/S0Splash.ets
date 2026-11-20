@@ -42,11 +42,12 @@ struct S0Splash {
     const target = loadOnboardingSeen(context) ? 'pages/MainPage' : 'pages/OnboardingPage';
     setTimeout(() => {
       // v0.46.2：replaceUrl 在 API 20 上不触发 pageTransition（实测 onEnter/onExit 均不回调，
-      // 首跳仍是单帧），改成 pushUrl 让 250ms 淡入真正生效，转场结束后再清掉启动页。
+      // 首跳仍是单帧），改成 pushUrl 让 320ms 淡入真正生效，转场结束后再清掉启动页。
+      // v0.59.21：clear 的延时 300 → 400，必须长于 320ms 的出场转场。
       router.pushUrl({ url: target }).then(() => {
         setTimeout(() => {
           router.clear();
-        }, 300);
+        }, 400);
       }).catch(() => {
         // 跳转失败只能停在启动页，下一次点击/重启再试。
       });
@@ -55,8 +56,8 @@ struct S0Splash {
 
   // AGENTS §1.4：启动链首跳也必须挂转场，否则 replaceUrl 会单帧瞬切（历史 48ms 驳回）。
   pageTransition() {
-    PageTransitionEnter({ duration: 250, curve: pageCurve() }).opacity(0);
-    PageTransitionExit({ duration: 250, curve: pageCurve() }).opacity(0)
+    PageTransitionEnter({ duration: 320, curve: pageCurve() }).opacity(0);
+    PageTransitionExit({ duration: 320, curve: pageCurve() }).opacity(0)
       .onExit((type: RouteType, progress: number) => {
         if (progress <= 0) console.info(`[MOTION] exit S0Splash start t=${Date.now()}`);
         if (progress >= 1) console.info(`[MOTION] exit S0Splash end t=${Date.now()}`);

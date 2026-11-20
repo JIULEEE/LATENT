@@ -291,6 +291,26 @@ inline bool write_dng16(const uint16_t* rgba16, uint32_t w, uint32_t h, int32_t 
         }
         blocks.push_back(std::move(b));
     }
+    // 50730 BaselineExposure = +4 EV（SRATIONAL）
+    // WhiteLevel=65535 表示**饱和点**，但本文件的数据按 kLinearWhite=16.0 缩放：
+    // 线性 1.0 写成 65535/16 = 4096。DNG 规范里没有其它 tag 说明这个 16x 量程，
+    // 读图器只能把 4096 当成 1/16 饱和 → 整体暗 log2(16)=4 档（中灰 18% 只剩 1.1%）。
+    // BaselineExposure 是「其它处理之前」施加在原始数据上的 EV 增益，这里必须写 +4
+    // 才能让 Lightroom 等恢复正确亮度。见 qa_tmp/report-dng.md §6 第 3 条。
+    // 值由 kLinearWhite 推出，不能用魔法数 4；改缩放时下面的 static_assert 会拦住。
+    static_assert(kLinearWhite == 16.0,
+                  "BaselineExposure assumes kLinearWhite == 16.0; update the +4 EV tag "
+                  "when changing the scale");
+    {
+        detail::ValueBlock b;
+        b.tag = 50730;
+        b.type = 10;  // SRATIONAL
+        b.count = 1;
+        const int32_t ev_num = int32_t(std::lround(std::log2(kLinearWhite)));  // 16.0 → 4
+        detail::put32(b.data, uint32_t(ev_num));
+        detail::put32(b.data, 1);  // den = 1 → 精确 4/1
+        blocks.push_back(std::move(b));
+    }
     // 50778 CalibrationIlluminant1 = 21 (D65)
     add16(50778, 21);
 

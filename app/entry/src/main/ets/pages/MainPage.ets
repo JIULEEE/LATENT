@@ -186,12 +186,12 @@ struct MainPage {
   // AGENTS §1.4：S0Splash → MainPage 首跳也要渐变，不能单帧瞬切。
   pageTransition() {
     // v0.46.2：临时/长期保留的转场实测日志（AGENTS §1.4 验收口径）。
-    PageTransitionEnter({ duration: 250, curve: pageCurve() }).opacity(0)
+    PageTransitionEnter({ duration: 320, curve: pageCurve() }).opacity(0)
       .onEnter((type: RouteType, progress: number) => {
         if (progress <= 0) console.info(`[MOTION] enter MainPage start t=${Date.now()}`);
         if (progress >= 1) console.info(`[MOTION] enter MainPage end t=${Date.now()}`);
       });
-    PageTransitionExit({ duration: 250, curve: pageCurve() }).opacity(0)
+    PageTransitionExit({ duration: 320, curve: pageCurve() }).opacity(0)
       .onExit((type: RouteType, progress: number) => {
         if (progress <= 0) console.info(`[MOTION] exit MainPage start t=${Date.now()}`);
         if (progress >= 1) console.info(`[MOTION] exit MainPage end t=${Date.now()}`);

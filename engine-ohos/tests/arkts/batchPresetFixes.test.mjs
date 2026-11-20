@@ -446,11 +446,11 @@ ok('13 只有官方配方走 cover；我的配方从样张起步', () => {
   assert.ok(c.includes("this.markPresetStage(key, this.hasBundledCover(key) ? 'cover' : 'sample');"));
   assert.ok(!c.includes("this.markPresetStage(key, 'cover');"));
 });
-ok('13 随包封面与官方配方一一对应（23 张）', () => {
+ok('13 随包封面与官方配方一一对应（33 张）', () => {
   const official = JSON.parse(readFileSync(
     join(ROOT, 'app/entry/src/main/resources/rawfile/presets/official.json'), 'utf8'));
   const list = Array.isArray(official) ? official : official.presets;
-  assert.equal(list.length, 23);
+  assert.equal(list.length, 33);
   for (const p of list) {
     const size = readFileSync(
       join(ROOT, `app/entry/src/main/resources/rawfile/presets/covers/${p.id}.jpg`)).length;

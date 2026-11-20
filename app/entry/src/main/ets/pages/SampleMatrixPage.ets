@@ -342,8 +342,8 @@ struct SampleMatrixPage {
 
   // 页面级转场：纯淡入淡出（审核禁位移切换），时长/曲线只在 components/motion.ets 一处。
   pageTransition() {
-    PageTransitionEnter({ duration: 250, curve: pageCurve() }).opacity(0);
-    PageTransitionExit({ duration: 250, curve: pageCurve() }).opacity(0);
+    PageTransitionEnter({ duration: 320, curve: pageCurve() }).opacity(0);
+    PageTransitionExit({ duration: 320, curve: pageCurve() }).opacity(0);
   }
 
   /** 右上角「重跑」：搬到玻璃条的 `content.menu`（标题栏上动作只能挂 menu）。 */

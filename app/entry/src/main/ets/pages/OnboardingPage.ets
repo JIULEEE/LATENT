@@ -118,12 +118,13 @@ struct OnboardingPage {
     }
     console.info(`[MOTION] onboarding finish tap t=${Date.now()}`);
     // v0.47.8：replaceUrl 在 API 20 上不触发 pageTransition（与 S0Splash v0.46.2 同一实测结论），
-    // 首启「使用指南 → 首页」因此是单帧瞬切（审核：2 帧 / 6ms）。改 pushUrl 让 250ms 淡入生效，
+    // 首启「使用指南 → 首页」因此是单帧瞬切（审核：2 帧 / 6ms）。改 pushUrl 让 320ms 淡入生效，
     // 转场结束后再 clear() 把引导页从栈里清掉（否则返回键会回到已看过的指南）。
+    // v0.59.21：clear 的延时 300 → 400，必须长于 320ms 的出场转场，否则会截断尾段。
     router.pushUrl({ url: 'pages/MainPage' }).then(() => {
       setTimeout(() => {
         router.clear();
-      }, 300);
+      }, 400);
     }).catch(() => {
       // 跳转失败就停在引导页，用户再点一次；不把状态回滚
     });
@@ -427,7 +428,8 @@ struct OnboardingPage {
           .height(6)
           .borderRadius(3)
           .backgroundColor(i === this.index ? DARK.accent : DARK.lineStrong)
-          .animation({ duration: 160, curve: Curve.EaseOut })
+          // v0.59.21：160 → 200。设计 §2「动效一律 ≥200ms」；低于 200 的长条伸缩在真机上读成闪一下。
+          .animation({ duration: 200, curve: Curve.EaseOut })
           .responseRegion({ x: 0, y: -19, width: 44, height: 44 })
           .onClick(() => {
             this.jump(i);
@@ -440,12 +442,12 @@ struct OnboardingPage {
 
   pageTransition() {
     // v0.47.8：转场实测日志（AGENTS §1.4 验收口径：onEnter/onExit 时间戳）。
-    PageTransitionEnter({ duration: 250, curve: pageCurve() }).opacity(0)
+    PageTransitionEnter({ duration: 320, curve: pageCurve() }).opacity(0)
       .onEnter((type: RouteType, progress: number) => {
         if (progress <= 0) console.info(`[MOTION] enter OnboardingPage start t=${Date.now()}`);
         if (progress >= 1) console.info(`[MOTION] enter OnboardingPage end t=${Date.now()}`);
       });
-    PageTransitionExit({ duration: 250, curve: pageCurve() }).opacity(0)
+    PageTransitionExit({ duration: 320, curve: pageCurve() }).opacity(0)
       .onExit((type: RouteType, progress: number) => {
         if (progress <= 0) console.info(`[MOTION] exit OnboardingPage start t=${Date.now()}`);
         if (progress >= 1) console.info(`[MOTION] exit OnboardingPage end t=${Date.now()}`);

@@ -75,6 +75,13 @@ struct Options {
     HalfSize half_size = HalfSize::kAuto;
     // 预览/编辑都要正立，所以默认让 LibRaw 按 EXIF Orientation 转（dcraw_make_mem_image 自带）。
     bool apply_orientation = true;
+    // --- G9：RAW 解码白平衡（v0.60.0）----------------------------------------
+    // 0 = 不接管，保持旧的 `use_camera_wb=1`（相机厂商白平衡）。非 0 时改成
+    // `use_camera_wb=0/use_auto_wb=0` + `user_mul[]`，由调用方给创意白平衡。
+    // 范围在 native 侧再夹一次（2000..12000K），不信任 UI 传值。
+    uint32_t wb_temp = 0;
+    // 色调 −100..100：0 = 中性。正数把绿通道增益抬高（画面偏绿），负数压低（偏品红）。
+    float wb_tint = 0.0f;
 };
 
 struct Image {
@@ -106,6 +113,30 @@ bool half_size_for(uint64_t raw_pixels, const Options& opts);
 
 // white_level=4095 → 12；0（某些 DNG 不写）→ 16（保守：宁可报高也不假报低）。
 uint32_t bits_for_white_level(uint32_t white_level);
+
+/**
+ * G9：色温 + 色调 → LibRaw `user_mul[4]`（R/G/B/G2）。
+ *
+ * 返回 false = `temp_k == 0`，调用方必须保持 `use_camera_wb=1`（向后兼容：0 表示
+ * 「不接管」，不是 0K）。返回 true 时 out 已填好，可直接写进
+ * `libraw_output_params_t::user_mul`，并把 use_camera_wb / use_auto_wb 置 0。
+ *
+ * 推导（注释里也写了一遍，单测直接断言这些性质）：
+ * 1. 普朗克黑体轨迹上按 Kim et al. (2002) 求 CCT → CIE 1931 xy；
+ * 2. xyY 取 Y=1 → XYZ，再乘 sRGB(D65) 矩阵得到该光源的线性 sRGB 色度；
+ * 3. 白平衡增益 = 光源 RGB 的倒数（把中性灰的 R=G=B 拉回相等），再**归一到 G=1**；
+ * 4. tint 只动绿：正 tint 把 G 增益抬高（2^(tint/100 × 0.5)，即 ±100 约 ±0.5 EV），
+ *    R/B 不动。LibRaw 只比较 user_mul 之间的相对比例，所以绝对值不影响结果。
+ * 5. 每个增益夹在 [0.05, 20]；极端 CCT 下矩阵项可能为负/接近 0，不夹会放大噪点。
+ */
+bool wb_user_mul(uint32_t temp_k, float tint, float out[4]);
+
+/**
+ * G9 补充：色温仍是 0（相机白平衡）但用户只调了色调时，在厂商 `cam_mul` 上只乘
+ * 绿色增益（正 tint 抬高 G）。`cam_mul` 无效（<=0 / 未解析）时返回 false，调用方
+ * 保持 `use_camera_wb=1`。这条让「只拖色调」也有可见效果，而不是被静默吞掉。
+ */
+bool wb_camera_tint_mul(const float cam_mul[4], float tint, float out[4]);
 
 // 2x2 Bayer 的通道布局 → cfa 枚举。**必须由 LibRaw 的 fcol() 运行时给出**：
 // filters 的位模式随 crop/margin 变化（sample-raw.dng 的 filters 是 0xb4b4b4b4 而不是

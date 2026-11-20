@@ -6,7 +6,8 @@
    - code.dng 必须与 TIFF **逐值相等**（证明容器模式没有偷偷改数）；
    - linear.dng 必须等于 round(cineon_decode(tiff_code/65535) * 65535/16)（证明只差
      一次色彩反变换，没有别的量化/裁剪）；
-③ 校验条带表自洽（偏移递增、最后一根短条带、文件大小 == 末条带末尾）。
+③ 校验条带表自洽（偏移递增、最后一根短条带、文件大小 == 末条带末尾）；
+④ 用 +4 EV 重放，确认中灰（Cineon 码 467）恢复到 ~18%，而不是 1.1%。
 用法： python check_dng.py <dir-with-dng-and-tiff>
 """
 import math
@@ -138,6 +139,9 @@ def main():
     check(neutral is not None and neutral[0] == 5 and neutral[1] == 3 and
           neutral[2] == [(1, 1), (1, 1), (1, 1)],
           f"tag 50728 AsShotNeutral = {neutral[2] if neutral else None!r}")
+    # 50730 BaselineExposure = +4 EV：WhiteLevel=65535 是饱和点，而数据按 16.0 缩放，
+    # 没有这条 tag 时读图器把线性 1.0 当 4096（= 1/16 白）→ 整体暗 4 档。
+    expect(tags, 50730, 10, 1, [(4, 1)], "BaselineExposure (+4 EV)")
     expect(tags, 262, 3, 1, [34892], "PhotometricInterpretation (LinearRaw)")
     expect(tags, 258, 3, 3, [16, 16, 16], "BitsPerSample")
     expect(tags, 277, 3, 1, [3], "SamplesPerPixel")
@@ -188,6 +192,16 @@ def main():
     check(bad == 0, "linear DNG == round(cineon_decode(TIFF)/16*65535), pixel-exact",
           f"{bad} mismatching samples, worst |diff|={worst}")
     check(worst == 0, f"pixel relation worst |diff| = {worst}")
+
+    # 中灰回归：Cineon 码 467 对应线性 ~0.17878。未加 BaselineExposure 时
+    # 65535/16 量程把它写成 1.1% 白；读图器施加 +4 EV 后应恢复 ~17.88%。
+    mid_linear = cineon_decode(467 / 1023.0)
+    mid_stored = mid_linear * 65535.0 / 16.0
+    mid_restored = round(mid_stored) * 16.0 / 65535.0
+    check(abs(mid_restored - 0.1788) <= 0.005,
+          f"mid-grey restored with +4 EV = {mid_restored:.5f} (stored {round(mid_stored)}/65535 "
+          f"= {mid_stored / 65535.0:.5f})",
+          f"want 0.1788 +/- 0.005, got {mid_restored:.5f}")
 
     print(f"RESULT {'PASS' if FAIL == 0 else 'FAIL'} pass={PASS} fail={FAIL}")
     return 0 if FAIL == 0 else 1

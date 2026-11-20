@@ -284,10 +284,19 @@ def main():
             prepared = prepare_for_frame(preset, src_png, parsed)
             inp = os.path.join(args.tmp, pid + "_in.png")
             prepared.save(inp)
-            base = {"input_color_space": "sRGB", "output_color_space": "sRGB",
-                    "film_stock": body["filmId"], "print_stock": body["paperId"],
-                    "preview_long_edge": PREVIEW_PARAM_LONG_EDGE,
-                    "scan_film": profile_is_positive(host.resources, body["filmId"])}
+            if body["filmId"] == "none":
+                # 「无胶片」不是真实的 profile：引擎仍要求 film_stock 是一支真实卷，
+                # 再用 film_bypass=true 旁路负片成像链（App 侧也是发 portra_400 +
+                # film_bypass，见 presetPreviewService.ets）。scan_film 必须关。
+                base = {"input_color_space": "sRGB", "output_color_space": "sRGB",
+                        "film_stock": "kodak_portra_400", "print_stock": body["paperId"],
+                        "preview_long_edge": PREVIEW_PARAM_LONG_EDGE,
+                        "scan_film": False, "film_bypass": True}
+            else:
+                base = {"input_color_space": "sRGB", "output_color_space": "sRGB",
+                        "film_stock": body["filmId"], "print_stock": body["paperId"],
+                        "preview_long_edge": PREVIEW_PARAM_LONG_EDGE,
+                        "scan_film": profile_is_positive(host.resources, body["filmId"])}
             try:
                 opened, _ = host.call("open", {"path": inp, "params": base})
                 sess = opened["session"]

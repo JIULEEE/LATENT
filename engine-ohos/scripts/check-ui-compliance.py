@@ -171,8 +171,10 @@ RULE20_SCOPES = (
 )
 # 文字自己带主题底（不含 Color.Transparent）时，不归 overlay 规则管：
 # 例如 overlay 面板里的 TextInput / 取消按钮各自 backgroundColor(DARK.bgBase)。
+# v0.59.22：允许三元/函数参数里出主题底（`backgroundColor(on ? DARK.pillFill : DARK.wash)`），
+# 只认同一行的 backgroundColor 调用，避免把链上别处的 DARK.*（描边/字色）误判成底色。
 OWN_THEMED_BG_RE = re.compile(
-    r'backgroundColor\s*\(\s*DARK\.(?:bgBase|bgSurface|bgRaised|accent|pillFill)\b')
+    r'backgroundColor\s*\([^\n]*DARK\.(?:bgBase|bgSurface|bgRaised|accent|pillFill)\b')
 MODULE_DARK_RE = re.compile(
     r'^(?:export\s+)?const\s+[A-Za-z_]\w*\s*(?::[^=]+)?=\s*DARK\.[A-Za-z_]\w*\s*;?\s*(?://.*)?$')
 # rule 21：18vp 徽标环。alpha 必须从源码读，不许在脚本里抄一份（否则改源码门禁不跟）。
@@ -870,6 +872,49 @@ def check_accent_ink(fname, lines, results):
                             % (m.group(1), 'onAccent' if m.group(1) == 'accent' else 'pillText')))
 
 
+def check_pilltext_on_fill(fname, lines, results):
+    """rule 22：`DARK.pillText` 只能压在 `DARK.pillFill` 上。
+
+    来源：2026-11-18 华为审核驳回（深色模式文字对比度 **1.0**）——`S2Editor#catCircle` 的
+    名字在圆钮**外面**、压 `bgBase`，却用了「药丸里的字色」`pillText`，四皮肤实测
+    1.00 / 1.09 / 1.17 / 1.16。药丸外的文字一律用 `textPrimary` / `textTertiary`。
+
+    判据与 check_overlay_text 同一套：只看**同一条元素链**是否自带 `pillFill` 底；
+    `fontColor([...])`（数组 = SymbolGlyph）跳过——图标坐在圆钮里，本来就在 pillFill 上。
+    """
+    for li, end_li, args in _fontcolor_calls(lines):
+        code = _strip_code_comment(args).strip()
+        if code.startswith('(') and code.endswith(')'):
+            code = code[1:-1].strip()     # scan_call 含最外层括号
+        if code.startswith('['):          # SymbolGlyph 的数组形式
+            continue
+        if 'DARK.pillText' not in code:
+            continue
+        if _exempt_span(lines, li, end_li):
+            continue
+        if _has_own_themed_bg(lines, li):
+            continue
+        results.append(('WARN', '药丸字', fname, li + 1,
+                        'DARK.pillText 只用于 pillFill 底；药丸外的文字用 textPrimary/textTertiary'))
+
+
+def check_fullscreen_motion(fname, lines, results):
+    """rule 23：`this.fullscreen` 的翻转必须在 `animateTo(...)` 里。
+
+    来源：2026-11-18 华为审核驳回（「编辑界面的点击图片放大没有动效」）——
+    全屏层写了 `.transition(...)`，但状态翻转没有动画上下文就不会播，节点瞬插。
+    判据：赋值行往上 8 行内必须出现 `animateTo(`。
+    """
+    for li, line in enumerate(lines):
+        if is_comment(line) or not re.search(r'this\.fullscreen\s*=\s*(?:true|false)\b', line):
+            continue
+        window = lines[max(0, li - 8):li + 1]
+        if any('animateTo(' in w and not is_comment(w) for w in window):
+            continue
+        results.append(('FAIL', '全屏动效', fname, li + 1,
+                        'this.fullscreen 的翻转没有包在 animateTo 里：.transition 不会播'))
+
+
 def check_overlay_text(fname, lines, results):
     """rule 19：`DARK.overlay`（四套皮肤里都是深色遮罩）上禁止主题反色文字。
 
@@ -1211,9 +1256,11 @@ def analyze(root):
         check_glass_outlet(fname, lines, results)
         check_hotspots(fname, lines, consts, results)
         check_longpress(fname, lines, results)
+        check_fullscreen_motion(fname, lines, results)
         if fname.startswith(PAGE_COMPONENT_SERVICES):
             check_accent_ink(fname, lines, results)
             check_overlay_text(fname, lines, results)
+            check_pilltext_on_fill(fname, lines, results)
             check_module_dark_consts(fname, lines, results)
         if fname.startswith(RULE20_SCOPES):
             check_hardcoded_dark_bg(fname, lines, results)
@@ -1377,6 +1424,91 @@ def selftest_theme_files(alpha):
 
 
 SELFTEST_CASES = [
+    ('pilltext_off_fill', '''@Entry
+@ComponentV2
+struct A {
+  @Local on: boolean = true;
+  pageTransition() {
+    PageTransitionEnter({ duration: 320 })
+  }
+  build() {
+    Column() {
+      Text('曝光')
+        .fontSize(11)
+        .fontColor(this.on ? DARK.pillText : DARK.textTertiary)
+    }
+  }
+}
+''', {'pilltext_warn': 1}),
+    ('pilltext_on_fill_ok', '''@Entry
+@ComponentV2
+struct B {
+  @Local on: boolean = true;
+  pageTransition() {
+    PageTransitionEnter({ duration: 320 })
+  }
+  build() {
+    Column() {
+      Text('曝光')
+        .fontSize(11)
+        .fontColor(this.on ? DARK.pillText : DARK.textTertiary)
+        .backgroundColor(DARK.pillFill)
+    }
+  }
+}
+''', {'pilltext_warn': 0}),
+    ('pilltext_glyph_ok', '''@Entry
+@ComponentV2
+struct C {
+  @Local on: boolean = true;
+  pageTransition() {
+    PageTransitionEnter({ duration: 320 })
+  }
+  build() {
+    Column() {
+      SymbolGlyph($r('sys.symbol.camera'))
+        .fontSize(18)
+        .fontColor([this.on ? DARK.pillText : DARK.textSecondary])
+    }
+  }
+}
+''', {'pilltext_warn': 0}),
+    ('fullscreen_no_animate', '''@Entry
+@ComponentV2
+struct D {
+  @Local fullscreen: boolean = false;
+  pageTransition() {
+    PageTransitionEnter({ duration: 320 })
+  }
+  build() {
+    Column() {
+      Text('x')
+    }
+  }
+  private enter(): void {
+    this.fullscreen = true;
+  }
+}
+''', {'fullscreen_fail': 1}),
+    ('fullscreen_animate_ok', '''@Entry
+@ComponentV2
+struct E {
+  @Local fullscreen: boolean = false;
+  pageTransition() {
+    PageTransitionEnter({ duration: 320 })
+  }
+  build() {
+    Column() {
+      Text('x')
+    }
+  }
+  private enter(): void {
+    animateTo({ duration: 300 }, () => {
+      this.fullscreen = true;
+    });
+  }
+}
+''', {'fullscreen_fail': 0}),
     ('icon_narrow_fail', '''\
 @Entry
 @ComponentV2
@@ -1865,6 +1997,8 @@ def selftest():
                 'hardcoded_bg_fail': sum(1 for r in fails if r[1] == 'rule20'),
                 'badge_ring_fail': sum(1 for r in fails if r[1] == '徽标环'),
                 'glass_outlet_fail': sum(1 for r in fails if r[1] == '玻璃出口'),
+                'pilltext_warn': sum(1 for r in warns if r[1] == '药丸字'),
+                'fullscreen_fail': sum(1 for r in fails if r[1] == '全屏动效'),
             }
             ok = all(got.get(k, 0) == v for k, v in expect.items())
             passed += 1 if ok else 0

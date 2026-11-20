@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -217,6 +218,9 @@ bool is_lossy_dng(LibRaw& raw, const DngHeader& header) {
 // 再做一次基色转换；这里给 app 的是 1=sRGB——DNG 的相机矩阵本来就往 sRGB 落，
 // 配 gamm=(1,1) 得到「线性 sRGB」，正好是 colourConvert.h 的 Gamut::Linear（单位阵），
 // 于是 RAW 与 JPEG/TIFF 在同一张画布上显色一致。
+// （G9：cam_mul 要等 open_file 之后才有，定义在下面的第二个匿名命名空间。）
+bool camera_mul_valid(const float cam_mul[4]);
+
 void configure_compatible(libraw_output_params_t& params) {
     params.user_qual = 3;  // AHD（X-Trans 由 LibRaw 内部换成它自己的路径）
     params.half_size = 0;  // 由 half_size_for() 按像素预算决定
@@ -250,9 +254,50 @@ void configure_compatible(libraw_output_params_t& params) {
     params.camera_profile = nullptr;
 }
 
+// G9：把 Options 里的创意白平衡写进 LibRaw 参数。
+//
+// 只有 `wb_temp > 0` 才接管；0 必须保持 configure_compatible() 的 `use_camera_wb=1`
+// 和全零 user_mul —— 这是旧项目 / 非 RAW 路径逐字节不变的前提，单测会钉住它。
+void apply_white_balance(libraw_output_params_t& params, const Options& opts) {
+    float mul[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (!wb_user_mul(opts.wb_temp, opts.wb_tint, mul)) return;
+    params.use_camera_wb = 0;
+    params.use_auto_wb = 0;
+    for (int i = 0; i < 4; ++i) params.user_mul[i] = mul[i];
+}
+
 // open_file 之后的公共尾巴：unpack → dcraw_process → 16bit → float。
 // decode() 与 decode_bayer() 都走这里，保证「合成缓冲」和「真样张」经过的是同一段代码。
 Status finish(LibRaw& raw, const Options& opts, Image& out) {
+    // G9：白平衡的「相对增益」在 configure 阶段已写好；这里拿到 cam_mul 后做锚定。
+    //
+    // 为什么必须锚定：wb_user_mul() 返回的是以 5500K 为 1.0 的**相对**增益，而 LibRaw 的
+    // pre_mul 乘的是相机 CFA 原始通道（各通道灵敏度天生差 2× 以上）。不乘 cam_mul 会让
+    // 中性灰整张偏色；乘上之后 5500K ≈ 相机白平衡，2000K 更蓝、12000K 更暖，幅度符合
+    // Lightroom 的温标直觉。
+    if (opts.wb_temp > 0 && camera_mul_valid(raw.imgdata.color.cam_mul)) {
+        float rel[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (wb_user_mul(opts.wb_temp, opts.wb_tint, rel)) {
+            raw.imgdata.params.use_camera_wb = 0;
+            raw.imgdata.params.use_auto_wb = 0;
+            for (int i = 0; i < 4; ++i) {
+                const float base = (i == 3 && raw.imgdata.color.cam_mul[3] <= 1e-5f)
+                                       ? raw.imgdata.color.cam_mul[1]
+                                       : raw.imgdata.color.cam_mul[i];
+                raw.imgdata.params.user_mul[i] = base * rel[i];
+            }
+        }
+    }
+    // G9：只调色调（temp=0）时，在厂商 cam_mul 上乘绿色增益。cam_mul 是 open_file
+    // 之后才有的，所以只能在 finish 里做；temp>0 的完整白平衡已在 configure 阶段写好。
+    if (opts.wb_temp == 0 && std::fabs(opts.wb_tint) >= 0.5f) {
+        float tint_mul[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (wb_camera_tint_mul(raw.imgdata.color.cam_mul, opts.wb_tint, tint_mul)) {
+            raw.imgdata.params.use_camera_wb = 0;
+            raw.imgdata.params.use_auto_wb = 0;
+            for (int i = 0; i < 4; ++i) raw.imgdata.params.user_mul[i] = tint_mul[i];
+        }
+    }
     const auto& sizes = raw.imgdata.sizes;
     const uint64_t raw_pixels = uint64_t(sizes.raw_width) * uint64_t(sizes.raw_height);
     const bool half = !is_xtrans(raw) && half_size_for(raw_pixels, opts);
@@ -320,6 +365,110 @@ uint32_t bits_for_white_level(uint32_t white_level) {
     if (bits < 8) bits = 8;
     if (bits > 16) bits = 16;
     return bits;
+}
+
+namespace {
+// 黑体色温 → CIE 1931 xy（Kim et al. 2002 的三段拟合，1640–25000K 内误差 <0.002）。
+// 三段的分界点是论文给出的，函数在边界上连续；2000/12000 都落在覆盖范围内。
+void cct_to_xy(double kelvin, double& x, double& y) {
+    const double t = kelvin;
+    const double t2 = t * t;
+    const double t3 = t2 * t;
+    if (t < 4000.0) {
+        x = -0.2661239e9 / t3 - 0.2343589e6 / t2 + 0.8776956e3 / t + 0.179910;
+    } else {
+        x = -3.0258469e9 / t3 + 2.1070379e6 / t2 + 0.2226347e3 / t + 0.240390;
+    }
+    if (t < 2222.0) {
+        y = -1.1063814 * x * x * x - 1.34811020 * x * x + 2.18555832 * x - 0.20219683;
+    } else if (t < 4000.0) {
+        y = -0.9549476 * x * x * x - 1.37418593 * x * x + 2.09137015 * x - 0.16748867;
+    } else {
+        y = 3.0817580 * x * x * x - 5.87338670 * x * x + 3.75112997 * x - 0.37001483;
+    }
+}
+
+double clamp_gain(double v) { return std::min(20.0, std::max(0.05, v)); }
+
+bool camera_mul_valid(const float cam_mul[4]) {
+    if (cam_mul == nullptr) return false;
+    // 只验 R/G/B：3 色相机的 cam_mul[3] 常是 0（LibRaw 自己也会把 G2 补成 G1）。
+    for (int i = 0; i < 3; ++i) {
+        if (!(cam_mul[i] > 1e-5f)) return false;
+    }
+    return true;
+}
+
+// 色温 → 「把该光源照成中性」所需的 sRGB 增益 (G/R, 1, G/B)。
+void illuminant_gain(double kelvin, double& mr, double& mb) {
+    double x = 0.0, y = 0.0;
+    cct_to_xy(kelvin, x, y);
+    if (!(y > 1e-6)) {
+        mr = 1.0;
+        mb = 1.0;
+        return;
+    }
+    const double X = x / y;
+    const double Y = 1.0;
+    const double Z = (1.0 - x - y) / y;
+    const double lr = 3.2406 * X - 1.5372 * Y - 0.4986 * Z;
+    const double lg = -0.9689 * X + 1.8758 * Y + 0.0415 * Z;
+    const double lb = 0.0557 * X - 0.2040 * Y + 1.0570 * Z;
+    // 光源色度可能落在 sRGB 三角形外（负值）。夹一个下限而不是 0：0 的倒数会 +inf。
+    const double r = std::max(1e-4, lr);
+    const double g = std::max(1e-4, lg);
+    const double b = std::max(1e-4, lb);
+    mr = clamp_gain(g / r);
+    mb = clamp_gain(g / b);
+}
+}  // namespace
+
+bool wb_user_mul(uint32_t temp_k, float tint, float out[4]) {
+    if (out == nullptr) return false;
+    // 0 = 「不接管」，不是 0K。调用方保持 use_camera_wb=1，旧行为逐字节不变。
+    if (temp_k == 0) return false;
+
+    const double k = std::min(12000.0, std::max(2000.0, double(temp_k)));
+    double mr = 1.0, mb = 1.0;
+    double rr = 1.0, rb = 1.0;
+    illuminant_gain(k, mr, mb);
+    // ★ 关键：以 5500K（日光参考）为**零点**，返回相对增益而不是绝对倒数。
+    //
+    // 为什么不直接用 1/光源RGB：LibRaw 的 pre_mul 乘的是**相机 CFA 原始通道**，
+    // 不是 sRGB 图像。相机的 R/G/B 灵敏度与 sRGB 基色差得很远（例如样张相机的
+    // cam_mul 本身就带 2× 以上的通道差），直接拿理想 sRGB 倒数当 user_mul 会把
+    // 整张图染成蓝/红。以 5500K 为 1.0 后，UI 的 5500K = 「相机白平衡附近」，
+    // 数值只表达 ±若干档的冷暖偏移，幅度可控；`finish()` 再乘上文件里的 cam_mul。
+    illuminant_gain(5500.0, rr, rb);
+    const double rel_r = clamp_gain(mr / rr);
+    const double rel_b = clamp_gain(mb / rb);
+
+    // tint 只动绿：正 = 抬高 G（画面更绿），负 = 压低 G（偏品红）。±100 约 ±0.5 EV。
+    const double t = std::min(100.0, std::max(-100.0, double(tint))) / 100.0;
+    const double mg = clamp_gain(std::pow(2.0, t * 0.5));
+
+    out[0] = static_cast<float>(rel_r);
+    out[1] = static_cast<float>(mg);
+    out[2] = static_cast<float>(rel_b);
+    // 两个绿通道（G1/G2）必须一致，否则去马赛克会出现绿色网格。
+    out[3] = static_cast<float>(mg);
+    return true;
+}
+
+bool wb_camera_tint_mul(const float cam_mul[4], float tint, float out[4]) {
+    if (out == nullptr) return false;
+    // cam_mul 的 4 个通道与 user_mul 同序：R / G1 / B / G2。任何一个非正都视为
+    // 「文件没写相机白平衡」——此时没有可乘的基准，交回 use_camera_wb 的默认路径。
+    if (!camera_mul_valid(cam_mul)) return false;
+    const double t = std::min(100.0, std::max(-100.0, double(tint))) / 100.0;
+    const float green = static_cast<float>(std::pow(2.0, t * 0.5));
+    // cam_mul[3] 在 3 色相机上常为 0：G2 沿用 G1（与 LibRaw scale_colors 的补法一致）。
+    const float g2 = cam_mul[3] > 1e-5f ? cam_mul[3] : cam_mul[1];
+    out[0] = cam_mul[0];
+    out[1] = cam_mul[1] * green;
+    out[2] = cam_mul[2];
+    out[3] = g2 * green;
+    return true;
 }
 
 bool half_size_for(uint64_t raw_pixels, const Options& opts) {
@@ -422,6 +571,7 @@ Status decode(const std::string& path, const Options& opts, Image& out) {
         // stderr，真机上就进了 hilog 的噪音里；错误码我们自己取。
         LibRaw raw(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
         configure_compatible(raw.imgdata.params);
+        apply_white_balance(raw.imgdata.params, opts);
         const double t0 = now_ms();
         const int st = raw.open_file(path.c_str());
         out.open_ms = now_ms() - t0;
@@ -455,6 +605,7 @@ Status decode_bayer(const uint16_t* cfa, uint32_t raw_width, uint32_t raw_height
     try {
         LibRaw raw(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
         configure_compatible(raw.imgdata.params);
+        apply_white_balance(raw.imgdata.params, opts);
         const size_t bytes = size_t(raw_width) * size_t(raw_height) * 2;
         const int st = raw.open_bayer(reinterpret_cast<const unsigned char*>(cfa),
                                       static_cast<unsigned>(bytes), static_cast<ushort>(raw_width),

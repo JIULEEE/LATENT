@@ -19,6 +19,7 @@ import {
   TextStyleMode
 } from '@kit.UIDesignKit';
 import { DARK, FONT_FAMILY, METRICS, RADIUS, SPACE, TYPE } from '../theme/tokens';
+import { PILL } from '../theme/layout';
 import { glassBlur, glassFillColor } from '../theme/glass';
 import {
   findMarketFilm,
@@ -29,7 +30,7 @@ import {
   MarketPaper
 } from '../model/marketData';
 import { canonicalIds, availableIds, loadHidden, loadOrder, MarketKind, saveOrder } from '../services/marketConfig';
-import { hapticBoundary, hapticSelect } from '../services/haptics';
+import { hapticBoundary, hapticSelect, hapticTick } from '../services/haptics';
 import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar, safeBottomInset } from '../components/GlassTopBar';
 import { EdgeFadeBottom } from '../components/EdgeFade';
 import { GlassBottomTail, TAB_BAR_HEIGHT, TAB_BAR_LIFT, TAIL_BREATH, tabBarReserve } from '../components/GlassBottomTail';
@@ -45,6 +46,7 @@ import { presetService } from '../services/presetService';
 import { officialPresets } from '../services/officialPresetService';
 import { OfficialPreset } from '../model/officialPresets';
 import { findFilm, findPaper } from '../model/materials';
+import { PRESET_CATEGORIES, presetCategoryOf } from '../model/presetCategory';
 import { FRAME_FORMATS } from '../model/frameParams';
 import { PresetPreviewResult, presetPreviewService } from '../services/presetPreviewService';
 import { shareImage } from '../services/shareService';
@@ -144,6 +146,8 @@ interface PresetCard {
   meta: string;
   desc: string;
   official: boolean;
+  /** 题材分类（v0.59.31）：官方按 id 显式映射，我的/导入按名称关键词兜底。 */
+  category: string;
   body: PresetBody;
 }
 
@@ -166,6 +170,10 @@ const PRESET_SAMPLE_RAWFILE = 'sample/default_scene.jpg';
 const PRESET_COVER_RAWFILE_DIR = 'presets/covers';
 /** 配方网格列间距（vp）= SPACE.s，与页面其他横向间距同档。 */
 const PRESET_CARD_GAP = SPACE.s;
+/** 分类条高度（vp）：28 药丸 + 上下各 6 呼吸位；横向可滚，不换行。 */
+const FILTER_STRIP_H = 40;
+/** 配方页的两个分组标题：分类条与列表分组共用一份，避免两处各写一套中文。 */
+const PRESET_SECTION_TITLES: string[] = ['官方配方', '我的配方'];
 
 /** 一个分组：组名 + 组内材料（顺序 = 用户顺序里它们出现的先后）。 */
 interface MarketSection {
@@ -181,15 +189,27 @@ export struct S7Market {
 
   // v0.46.1 审核合规（A3）：S7Market 此前没挂 pageTransition，路由压栈时默认瞬切。
   pageTransition() {
-    PageTransitionEnter({ duration: 250, curve: pageCurve() }).opacity(0)
+    PageTransitionEnter({ duration: 320, curve: pageCurve() }).opacity(0)
       .onEnter((type: RouteType, progress: number) => {
         if (progress <= 0) console.info(`[MOTION] enter S7Market start t=${Date.now()}`);
         if (progress >= 1) console.info(`[MOTION] enter S7Market end t=${Date.now()}`);
       });
-    PageTransitionExit({ duration: 250, curve: pageCurve() }).opacity(0);
+    PageTransitionExit({ duration: 320, curve: pageCurve() }).opacity(0);
   }
   /** 类别下拉展开态（v0.32.1）：点标题栏的「胶片 ▾」切，选一项或点外面收起。 */
   @Local kindMenu: boolean = false;
+  /**
+   * v0.59.22 市场分类筛选（用户 2026-11-18：「直接在上面展示类型和品牌，用户自己切换」）：
+   * `filterGroup` = 类型名（`row.group`，配方页是分组标题），`filterBrand` = 品牌名（`row.brand`）。
+   * 两个空 = 全部。点类型与点品牌互斥（点了一个会把另一个清空）。
+   */
+  @Local filterGroup: string = '';
+  @Local filterBrand: string = '';
+  /**
+   * v0.59.31 配方页题材筛选：与 `filterGroup`（来源：官方配方 / 我的配方）**正交**，
+   * 两者可叠加（例如「官方配方 + 人像」）。空串 = 不按题材过滤；不持久化，只做临时视图。
+   */
+  @Local presetGenre: string = '';
   @Local configMode: boolean = false;
   /** 详情覆盖层：非空即显示。 */
   @Local detailId: string = '';
@@ -506,6 +526,11 @@ export struct S7Market {
     if (index === this.kind) return;
     this.remember();
     this.kind = index;
+    // 分类筛选是「这一页的视图」，换页签必须复位（否则胶片的品牌会继续过滤相纸，
+    // 或配方页的「人像」在切走再切回后仍然生效、用户看不见来源）。
+    this.filterGroup = '';
+    this.filterBrand = '';
+    this.presetGenre = '';
     this.detailId = '';
     this.presetDetailKey = '';
     // 配方页签不适用「排序与显隐」：切进来必须退出配置模式。
@@ -686,7 +711,8 @@ export struct S7Market {
     const paperName = paper !== null ? paper.name : preset.body.paperId;
     return {
       key: preset.id, name: preset.name, meta: `${filmName} × ${paperName}`,
-      desc: preset.desc, official: true, body: preset.body
+      desc: preset.desc, official: true,
+      category: presetCategoryOf(preset.id, preset.name), body: preset.body
     };
   }
 
@@ -702,7 +728,8 @@ export struct S7Market {
     if (body === null) return null;
     return {
       key: meta.id, name: meta.name, meta: `${filmName} × ${paperName}`,
-      desc: '', official: false, body: body
+      desc: '', official: false,
+      category: presetCategoryOf(meta.id, meta.name), body: body
     };
   }
 
@@ -715,16 +742,49 @@ export struct S7Market {
     const mineCards: PresetCard[] = [];
     for (let i = 0; i < this.presetCards.length; i++) {
       const card = this.presetCards[i];
+      // v0.59.31：来源（filterGroup）与题材（presetGenre）是正交的两个条件，先各自过滤再分组。
+      if (this.presetGenre.length > 0 && card.category !== this.presetGenre) continue;
       if (card.official) {
         officialCards.push(card);
       } else {
         mineCards.push(card);
       }
     }
-    return [
-      { title: '官方配方', official: true, cards: officialCards },
-      { title: '我的配方', official: false, cards: mineCards }
-    ];
+    // v0.59.22：配方页的分类条列「官方配方 / 我的配方」两个来源；空 = 两个都显示。
+    const onlyOfficial = this.filterGroup === PRESET_SECTION_TITLES[0];
+    const onlyMine = this.filterGroup === PRESET_SECTION_TITLES[1];
+    const all: PresetSection[] = [];
+    if (!onlyMine) {
+      all.push({ title: PRESET_SECTION_TITLES[0], official: true, cards: officialCards });
+    }
+    if (!onlyOfficial) {
+      all.push({ title: PRESET_SECTION_TITLES[1], official: false, cards: mineCards });
+    }
+    // 题材筛选时「没有命中的组」直接不渲染（避免出现一个只有标题的空分组）；
+    // 未选题材时保留原有的空「我的配方」提示。
+    if (this.presetGenre.length === 0) return all;
+    const out: PresetSection[] = [];
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].cards.length > 0) out.push(all[i]);
+    }
+    return out;
+  }
+
+  /**
+   * v0.59.31：分类条上的题材胶囊，只列当前卡片里**实际出现**的分类，
+   * 顺序固定按 `PRESET_CATEGORIES`（人像 → 风景 → … → 其他），不随数据先后跳。
+   */
+  private presetCategoryOptions(): string[] {
+    const present: string[] = [];
+    for (let i = 0; i < this.presetCards.length; i++) {
+      const category = this.presetCards[i].category;
+      if (category.length > 0 && present.indexOf(category) < 0) present.push(category);
+    }
+    const out: string[] = [];
+    for (let i = 0; i < PRESET_CATEGORIES.length; i++) {
+      if (present.indexOf(PRESET_CATEGORIES[i]) >= 0) out.push(PRESET_CATEGORIES[i]);
+    }
+    return out;
   }
 
   /** 两列一组；奇数张补空占位，避免最后一张被拉伸成整行。 */
@@ -736,6 +796,27 @@ export struct S7Market {
       rows.push(pair);
     }
     return rows;
+  }
+
+  /**
+   * v0.59.31：筛选后同一分组仍会复用 `ForEach` key，若 key 只含标题/序号，
+   * 旧卡片节点不会按新内容重建（@Builder 按值参数不重绘）。把组内卡片 key
+   * 并入 key，题材切换才真正换图换文案。
+   */
+  private presetSectionKey(sec: PresetSection): string {
+    let key = sec.title;
+    for (let i = 0; i < sec.cards.length; i++) {
+      key += `_${sec.cards[i].key}`;
+    }
+    return key;
+  }
+
+  private presetRowKey(title: string, pair: PresetCard[], index: number): string {
+    let key = `${title}_${index}`;
+    for (let i = 0; i < pair.length; i++) {
+      key += `_${pair[i].key}`;
+    }
+    return key;
   }
 
   private presetCardByKey(key: string): PresetCard | null {
@@ -1152,9 +1233,89 @@ export struct S7Market {
     return out;
   }
 
+  /** 分类条筛选后的行：类型与品牌各自精确匹配，空则不过滤。 */
+  private filteredRows(): MarketRow[] {
+    const rows = this.rows();
+    if (this.filterGroup.length === 0 && this.filterBrand.length === 0) return rows;
+    const out: MarketRow[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (this.filterGroup.length > 0 && row.group !== this.filterGroup) continue;
+      if (this.filterBrand.length > 0 && row.brand !== this.filterBrand) continue;
+      out.push(row);
+    }
+    return out;
+  }
+
+  /** 分类条上的「类型」：顺序 = 用户顺序里第一次出现的先后（与分组顺序同源）。 */
+  private groupOptions(): string[] {
+    const out: string[] = [];
+    const rows = this.rows();
+    for (let i = 0; i < rows.length; i++) {
+      const g = rows[i].group;
+      if (g.length > 0 && out.indexOf(g) < 0) out.push(g);
+    }
+    return out;
+  }
+
+  /** 分类条上的「品牌」：同上；边框没有品牌，返回空数组（不画那一段）。 */
+  private brandOptions(): string[] {
+    const out: string[] = [];
+    const rows = this.rows();
+    for (let i = 0; i < rows.length; i++) {
+      const b = rows[i].brand;
+      if (b.length > 0 && out.indexOf(b) < 0) out.push(b);
+    }
+    return out;
+  }
+
+  private clearFilter(): void {
+    if (this.filterGroup.length === 0 && this.filterBrand.length === 0
+      && this.presetGenre.length === 0) return;
+    this.filterGroup = '';
+    this.filterBrand = '';
+    this.presetGenre = '';
+    hapticTick();
+  }
+
+  private selectGroup(group: string): void {
+    const same = this.filterGroup === group && this.filterBrand.length === 0;
+    this.filterBrand = '';
+    this.filterGroup = same ? '' : group;
+    hapticTick();
+  }
+
+  /** v0.59.31：题材单选，与来源（`filterGroup`）叠加而不是互斥；再点一次取消。 */
+  private selectGenre(genre: string): void {
+    this.presetGenre = this.presetGenre === genre ? '' : genre;
+    hapticTick();
+  }
+
+  private selectBrand(brand: string): void {
+    const same = this.filterBrand === brand;
+    this.filterGroup = '';
+    this.filterBrand = same ? '' : brand;
+    hapticTick();
+  }
+
+  /**
+   * 胶囊是否选中。必须在 `@Builder` 内调用（读 `@Local` 才会登记依赖）：
+   * `@Builder` 的**按值参数**变化不触发重绘，把布尔值传进去会导致选中态永远不刷新。
+   * `kind`：`all` = 未筛选；`g` = 类型（材料组名 / 配方分组标题）；`b` = 品牌；`c` = 配方题材。
+   */
+  private chipOn(kind: string, label: string): boolean {
+    if (kind === 'all') {
+      return this.filterGroup.length === 0 && this.filterBrand.length === 0
+        && this.presetGenre.length === 0;
+    }
+    if (kind === 'g') return this.filterGroup === label;
+    if (kind === 'c') return this.presetGenre === label;
+    return this.filterBrand === label;
+  }
+
   /** 按 group 分组，组间顺序 = 各组第一项在用户顺序里的先后。 */
   private sections(): MarketSection[] {
-    const rows = this.rows();
+    const rows = this.filteredRows();
     const out: MarketSection[] = [];
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -1468,6 +1629,15 @@ export struct S7Market {
       .width('100%')
       .alignItems(VerticalAlign.Center)
       .padding({ top: SPACE.xs, bottom: SPACE.s })
+      // v0.59.22：分类条放在提示行下面、列表内容之上；配置模式（排序与显隐）不出现，
+      // 否则筛选会把要拖的那几行藏起来。
+      if (!this.configMode) {
+        Column() {
+          this.categoryStrip()
+        }
+        .width('100%')
+        .padding({ left: SPACE.pageH, right: SPACE.pageH, bottom: SPACE.s })
+      }
     }
     .width('100%')
   }
@@ -1522,6 +1692,96 @@ export struct S7Market {
     if (this.isPreset()) return { value: [pick] };
     const menu: HdsNavigationMenuContentOptions = { value: [pick, config] };
     return menu;
+  }
+
+  /**
+   * 分类胶囊（v0.59.22）：直接列出「全部 / 类型 / 品牌」，点哪个就只看哪个。
+   * 一个视觉一个出口 —— 尺寸/圆角/字号全取 `theme/layout.ets#PILL`；
+   * 选中 = `pillFill` 实心 + `pillText`，未选中 = 细描边 + 浅底 + `textSecondary`。
+   * 视觉 28vp，热区上下各外扩 8 → 44（AGENTS §1.2）。
+   *
+   * v0.59.23：`on` 不能按值传参 —— `@Builder` 的按值参数变化不触发重绘，胶囊会一直停在
+   * 首次渲染的样式（用户反馈「切换没有选中效果」）。选中态改为在 builder 内读状态
+   * （`this.chipOn()`），与 `kindMenuItem`、`S2Editor#pillOn` 同一写法。
+   */
+  @Builder
+  filterChip(label: string, kind: string, onTap: () => void) {
+    Text(label)
+      .fontFamily(FONT_FAMILY)
+      .fontSize(PILL.fontSize)
+      .fontColor(this.chipOn(kind, label) ? DARK.pillText : DARK.textSecondary)
+      .height(PILL.height)
+      .padding({ left: PILL.padH, right: PILL.padH })
+      .borderRadius(PILL.radius)
+      .backgroundColor(this.chipOn(kind, label) ? DARK.pillFill : DARK.wash)
+      .border({ width: 1, color: this.chipOn(kind, label) ? Color.Transparent : DARK.lineStrong })
+      .maxLines(1)
+      .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
+      .accessibilityText(this.chipOn(kind, label) ? `${label}，已选中` : label)
+      .onClick(onTap)
+  }
+
+  /**
+   * 分类条：全部 + 类型 + 品牌。类型与品牌之间一根 1vp 竖线分隔。
+   * 边框没有品牌（`brandOptions()` 为空）→ 只有类型；配方页是
+   * 「全部 / 官方配方 / 我的配方 │ 题材…」——来源与题材正交，可叠加筛选。
+   */
+  @Builder
+  categoryStrip() {
+    Scroll() {
+      Row({ space: PILL.gap }) {
+        this.filterChip('全部', 'all', () => {
+          this.clearFilter();
+        })
+        if (this.isPreset()) {
+          ForEach(PRESET_SECTION_TITLES, (title: string) => {
+            this.filterChip(title, 'g', () => {
+              this.selectGroup(title);
+            })
+          }, (title: string) => `ps:${title}`)
+          // v0.59.31：来源与题材之间一根竖线；题材是独立的单选维度（可与来源叠加）。
+          if (this.presetCategoryOptions().length > 0) {
+            Column()
+              .width(1)
+              .height(14)
+              .backgroundColor(DARK.lineStrong)
+              .margin({ left: SPACE.xs, right: SPACE.xs })
+            ForEach(this.presetCategoryOptions(), (category: string) => {
+              this.filterChip(category, 'c', () => {
+                this.selectGenre(category);
+              })
+            }, (category: string) => `pc:${category}`)
+          }
+        } else {
+          ForEach(this.groupOptions(), (group: string) => {
+            this.filterChip(group, 'g', () => {
+              this.selectGroup(group);
+            })
+          }, (group: string) => `g:${group}`)
+          if (this.brandOptions().length > 0) {
+            Column()
+              .width(1)
+              .height(14)
+              .backgroundColor(DARK.lineStrong)
+              .margin({ left: SPACE.xs, right: SPACE.xs })
+            ForEach(this.brandOptions(), (brand: string) => {
+              this.filterChip(brand, 'b', () => {
+                this.selectBrand(brand);
+              })
+            }, (brand: string) => `b:${brand}`)
+          }
+        }
+      }
+      .height(FILTER_STRIP_H)
+      .alignItems(VerticalAlign.Center)
+      .padding({ right: SPACE.s })
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+    .width('100%')
+    .height(FILTER_STRIP_H)
+    .align(Alignment.Start)
   }
 
   @Builder
@@ -1663,7 +1923,9 @@ export struct S7Market {
             this.marketRow(row)
           }
         }, (row: MarketRow) => `${row.id}_${row.on ? 1 : 0}`)
-      }, (sec: MarketSection) => sec.title)
+      // key 里带行数：分类筛掉一部分后 `sectionHeader` 的计数是按值传参（不会自己刷新），
+      // 行数变化必须让这一项重建，否则分组头会一直显示筛选前的条数。
+      }, (sec: MarketSection) => `${sec.title}_${sec.rows.length}`)
       // 最后一项不占手势：列表底 padding 换成等高的品牌尾巴，
       // 最后一行仍停在胶囊上方 8vp，胶囊下沿到屏底则露出一行字（不再是死黑）。
       ListItem() {
@@ -2138,6 +2400,12 @@ export struct S7Market {
       .width('100%')
       .alignItems(VerticalAlign.Center)
       .padding({ left: SPACE.pageH, right: SPACE.pageH, top: SPACE.xs, bottom: SPACE.s })
+      // v0.59.22：配方页的分类条（官方配方 / 我的配方），与材料页同一套胶囊与筛选语义。
+      Column() {
+        this.categoryStrip()
+      }
+      .width('100%')
+      .padding({ left: SPACE.pageH, right: SPACE.pageH, bottom: SPACE.s })
     }
     .width('100%')
   }
@@ -2328,8 +2596,19 @@ export struct S7Market {
             .alignItems(VerticalAlign.Top)
             .padding({ left: SPACE.pageH, right: SPACE.pageH, bottom: PRESET_CARD_GAP })
           }
-        }, (pair: PresetCard[], index: number) => `${sec.title}_${index}`)
-      }, (sec: PresetSection) => sec.title)
+        }, (pair: PresetCard[], index: number) => this.presetRowKey(sec.title, pair, index))
+      }, (sec: PresetSection) => this.presetSectionKey(sec))
+      // 题材筛出 0 条时不能只剩一条空列表：给一句可执行的提示（点「全部」回全量）。
+      if (this.presetSections().length === 0) {
+        ListItem() {
+          Text('该题材下暂无配方，点「全部」查看其他')
+            .fontFamily(FONT_FAMILY)
+            .fontSize(TYPE.captionSize)
+            .fontColor(DARK.textSecondary)
+            .width('100%')
+            .padding({ left: SPACE.pageH, right: SPACE.pageH, top: SPACE.l, bottom: SPACE.l })
+        }
+      }
       ListItem() {
         GlassBottomTail()
       }

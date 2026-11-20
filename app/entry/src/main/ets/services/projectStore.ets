@@ -32,6 +32,7 @@ import type { SourceExif } from './exifReader';
 import { parseExifDateTime } from '../model/photoGroups';
 import { DRAFT_VERSION, DraftMeta } from '../model/draftPolicy';
 import { keepSourceFields } from '../model/recipeSource';
+import type { RawWb } from '../model/rawGuard';
 
 /** 项目数上限（FR-23）。 */
 export const PROJECT_LIMIT = 50;
@@ -119,6 +120,16 @@ export interface Recipe {
   sourceExif?: SourceExif;
   /** 原图在图库/文件系统的 uri，仅记录不复制；老项目为 undefined。 */
   sourceUri?: string;
+  /**
+   * G9（v0.60.0）：true = `source.tif` 里其实是相机 RAW 字节，重新打开 / 改白平衡时
+   * 必须走 `prepareRaw` 而不是 16bit TIFF 解码器。老项目没有这个键 → undefined，
+   * 打开时由 `prepareTiff` 的「按内容回退」发现并补写。
+   */
+  sourceRaw?: boolean;
+  /**
+   * G9：RAW 解码白平衡。temp=0 / 缺省 = 沿用相机白平衡（旧项目与老版本行为一致）。
+   */
+  rawWb?: RawWb;
   /**
    * v0.55.0 leftover / 项 3：「16bit 旧片门裁切」一次性迁移已做过（值 = `GATE_CROP_MIGRATION`）。
    * 有值就不再识别（无论当时清没清），之后用户或新代码再写出同值裁切也不会被动。老项目为 undefined。
@@ -288,6 +299,9 @@ export class ProjectStore {
         // 老项目/无 EXIF 的源图不写这两个键（JSON.stringify 会跳过 undefined）。
         sourceExif: recipe.sourceExif,
         sourceUri: recipe.sourceUri,
+        // G9：RAW 标记与白平衡跟着项目走。非 RAW 不写这两个键（行为与旧版本一致）。
+        sourceRaw: recipe.sourceRaw === true ? true : undefined,
+        rawWb: recipe.sourceRaw === true ? recipe.rawWb : undefined,
         // v0.54.0：内容指纹，首页用来把「重复导入」从 ×N 里剔掉。
         sourceBytes: this.sizeOf(sourcePath),
         sourceHash: await this.hashOf(sourcePath),
@@ -355,6 +369,9 @@ export class ProjectStore {
       // v0.54.0 内容指纹同理：重写配方不能让它丢失，否则重复导入又会被算进 ×N。
       sourceBytes: kept.sourceBytes,
       sourceHash: kept.sourceHash,
+      // G9：批量套配方 / 编辑器保存时不能把 RAW 标记与白平衡冲掉（同 sourceBits 规则）。
+      sourceRaw: kept.sourceRaw,
+      rawWb: kept.rawWb,
       gateCropMigrated: kept.gateCropMigrated,
       createdAt: createdAt,
       updatedAt: Date.now()
@@ -393,30 +410,6 @@ export class ProjectStore {
     }
     LogService.append(this.logPath, 'project', `preview id=${id} bytes=${this.sizeOf(path)}`);
     return path;
-  }
-
-  /**
-   * v0.49.1 F5/R1：配方改完后重生成 `thumb.jpg`。
-   *
-   * `thumb.jpg` 是导入时按源图缩的 480px 版本；批量套配方只改 recipe.json，
-   * 缩略图时间戳停在导入那一刻（真机 22:13 vs recipe 22:46），首页看起来「没生效」。
-   * 这里从 source.jpg 重写一张（同尺寸、同质量），让首页 LazyForEach 重读时拿到新时间戳。
-   */
-  async refreshThumb(id: string): Promise<boolean> {
-    const dir = this.dir(id);
-    const source = `${dir}/source.jpg`;
-    const thumb = `${dir}/thumb.jpg`;
-    if (!this.exists(source)) return false;
-    try {
-      await this.writeThumb(source, thumb);
-      LogService.append(this.logPath, 'project',
-        `thumb refresh id=${id} bytes=${this.sizeOf(thumb)}`);
-      return true;
-    } catch (error) {
-      LogService.append(this.logPath, 'project',
-        `thumb refresh FAILED id=${id} error=${error instanceof Error ? error.message : `${error}`}`);
-      return false;
-    }
   }
 
   /** 删项目：整个目录递归删（source/thumb/recipe/preview 一起没）。 */

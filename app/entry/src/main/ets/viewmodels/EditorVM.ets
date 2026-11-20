@@ -73,6 +73,7 @@ import {
   readSource
 } from '../services/imageService';
 import { ProjectStore, Recipe } from '../services/projectStore';
+import { normalizeRawWb, RawWb } from '../model/rawGuard';
 import { LogService } from '../services/logService';
 import { FrameStore } from '../model/frameStore';
 import { evenUp } from '../model/cropMath';
@@ -781,6 +782,14 @@ export class EditorVM {
    * native 里那份 0..1 线性 float 缓冲（不是 RGBA8）。徽标与「关于」页读它。
    */
   @Trace imageBits: number = 8;
+  /**
+   * G9：当前负片是否由 LibRaw 解出。只有 true 时前期 › 光学 才出现「白平衡 / 色调」。
+   * 老 RAW 项目在打开时由 `prepareTiff` 的按内容回退补齐（prepared.rawSource）。
+   */
+  @Trace rawSource: boolean = false;
+  /** G9：RAW 解码白平衡（temp=0 = 沿用相机白平衡）。改它要重解码，不是引擎参数。 */
+  @Trace rawWbTemp: number = 0;
+  @Trace rawWbTint: number = 0;
   /** 像素图不是响应式数据：换帧时自增它来驱动画布重绘。 */
   @Trace frameVersion: number = 0;
 
@@ -1526,6 +1535,12 @@ export class EditorVM {
     // 套用外部预设时 recipe 可能不带 sourceExif，不能把当前项目的源图信息冲掉。
     if (recipe.sourceExif !== undefined) this.sourceExif = recipe.sourceExif;
     if (recipe.sourceUri !== undefined) this.sourceUri = recipe.sourceUri;
+    // G9：RAW 标记 / 白平衡跟着配方回来。普通项目（无键）一律复位成「非 RAW + 相机白平衡」，
+    // 不能让上一个项目的设置串过来。
+    this.rawSource = recipe.sourceRaw === true;
+    const wb = normalizeRawWb(recipe.rawWb);
+    this.rawWbTemp = wb.temp;
+    this.rawWbTint = wb.tint;
     if (!keepHistory) {
       this.undoStack = [];
       this.redoStack = [];
@@ -1676,6 +1691,9 @@ export class EditorVM {
       // 源图 EXIF / uri：编辑参数触发的防抖保存不能把它们冲掉（v0.49.0）。
       sourceExif: this.sourceExif !== null ? this.sourceExif : undefined,
       sourceUri: this.sourceUri.length > 0 ? this.sourceUri : undefined,
+      // G9：RAW 标记 / 白平衡。非 RAW 不写键，老配方形状不变（JSON.stringify 跳过 undefined）。
+      sourceRaw: this.rawSource ? true : undefined,
+      rawWb: this.rawSource ? { temp: this.rawWbTemp, tint: this.rawWbTint } : undefined,
       gateCropMigrated: this.gateCropMigrated,
       createdAt: 0,
       updatedAt: Date.now()
@@ -1855,6 +1873,10 @@ export class EditorVM {
     this.recipeStore = null;
     this.sourceExif = null;
     this.sourceUri = '';
+    // G9：上一张图的 RAW 状态不能带进下一张（applyRecipe / boot 会按新图重写）。
+    this.rawSource = false;
+    this.rawWbTemp = 0;
+    this.rawWbTint = 0;
     this.width = 0;
     this.height = 0;
     this.pictureRect = null;
@@ -2016,6 +2038,13 @@ export class EditorVM {
       this.imageDownscaled = prepared.downscaled;
       this.imageBudgetPixels = prepared.budgetPixels;
       this.imageBits = prepared.bits;
+      // G9：老 RAW 项目没有 sourceRaw 键时，prepareTiff 的按内容回退会带回 rawSource=true；
+      // 以实际解码结果为准，下一轮保存就会把标记补齐。
+      this.rawSource = prepared.rawSource === true;
+      if (prepared.rawWb !== undefined) {
+        this.rawWbTemp = prepared.rawWb.temp;
+        this.rawWbTint = prepared.rawWb.tint;
+      }
       // 「关于」页读的是这个值：它来自实际缓冲（prepare 的 bufferBits），不是版本常量。
       AppStorage.setOrCreate<number>('bufferBits', prepared.bits);
       LogService.append(logPath, 'image',
@@ -2177,6 +2206,15 @@ export class EditorVM {
     this.imageDownscaled = prepared.downscaled;
     this.imageBudgetPixels = prepared.budgetPixels;
     this.imageBits = prepared.bits;
+    // G9：换图后 RAW 状态跟着新负片走（普通图 → 隐藏白平衡控件）。
+    this.rawSource = prepared.rawSource === true;
+    if (prepared.rawWb !== undefined) {
+      this.rawWbTemp = prepared.rawWb.temp;
+      this.rawWbTint = prepared.rawWb.tint;
+    } else if (!this.rawSource) {
+      this.rawWbTemp = 0;
+      this.rawWbTint = 0;
+    }
     AppStorage.setOrCreate<number>('bufferBits', prepared.bits);
     LogService.append(this.logPath, 'image',
       `replace ${prepared.width}x${prepared.height} bits=${prepared.bits} ` +
@@ -2192,11 +2230,72 @@ export class EditorVM {
     }
   }
 
+  /**
+   * G9：RAW 白平衡重解码完成后，用新负片换掉当前会话的输入。
+   *
+   * 与 `replaceImage()` 的区别：这是**同一张照片**换了线性缓冲（尺寸、几何、配方都不变），
+   * 所以保留撤销栈与裁切状态，只关旧会话、还旧 buff、换 prepared、再按原配方重建。
+   * 调用方（S2Editor）负责防抖、只保留最后一次，并把过期结果 `disposePrepared()` 掉。
+   */
+  async replacePreparedForRawWb(prepared: PreparedImage): Promise<void> {
+    if (prepared.rawSource !== true || prepared.nativeToken.length === 0) {
+      await disposePrepared(prepared);
+      throw new Error('RAW 白平衡重解码结果无效');
+    }
+    const old = this.prepared;
+    if (old === prepared) return;
+    // 上一版重渲染若还在跑：先让它落地，再作废（否则旧帧可能在新缓冲之后 publish）。
+    await this.waitRenderSettled();
+    this.jobSeq++;
+    this.rebuildEpoch = nextEpoch(this.rebuildEpoch);
+    this.rebuildPending = false;
+    // 先关旧会话再还旧负片：顺序与 replaceImage 相同，避免引擎还握着已释放的缓冲。
+    await this.closeCurrent();
+    if (old !== null) await disposePrepared(old);
+    this.prepared = prepared;
+    this.preparedGen++;
+    // 像素数据换了：片门裁切的缓存必须一起失效，否则 prepareBorderFrame 会拿旧缓冲重裁。
+    this.uncroppedPrepared = null;
+    this.cropFormat = '';
+    this.cropPair = false;
+    this.clearGateFrame();
+    // 尺寸没变，但 raw 缓冲换了：裁切基线仍按当前 prepared 重建。
+    this.rawSource = true;
+    if (prepared.rawWb !== undefined) {
+      this.rawWbTemp = prepared.rawWb.temp;
+      this.rawWbTint = prepared.rawWb.tint;
+    }
+    this.imageWidth = prepared.width;
+    this.imageHeight = prepared.height;
+    this.imageDownscaled = prepared.downscaled;
+    this.imageBudgetPixels = prepared.budgetPixels;
+    this.imageBits = prepared.bits;
+    AppStorage.setOrCreate<number>('bufferBits', prepared.bits);
+    LogService.append(this.logPath, 'image',
+      `raw-wb replace ${prepared.width}x${prepared.height} bits=${prepared.bits} ` +
+        `wb=${this.rawWbTemp > 0 ? `${this.rawWbTemp}K/${this.rawWbTint}` : 'camera'}`);
+    this.setOriginal(prepared);
+    await this.prepareBorderFrame();
+    await this.rebuildShoot();
+    this.scheduleRecipeSave();
+  }
+
+  /** G9：界面拖动中的 RAW 白平衡（只改显示值；重解码由页面防抖后发起）。 */
+  setRawWbDraft(temp: number, tint: number): void {
+    const wb = normalizeRawWb({ temp: temp, tint: tint });
+    this.rawWbTemp = wb.temp;
+    this.rawWbTint = wb.tint;
+  }
+
+  /** G9：当前 RAW 白平衡快照（temp=0 = 相机白平衡）。 */
+  rawWb(): RawWb {
+    return { temp: this.rawWbTemp, tint: this.rawWbTint };
+  }
+
   /** S6 的「允许 24MP 导出」：真值同时写在 AppStorage，单例直接同步过来。 */
   setAllow24mp(enabled: boolean): void {
     this.allow24mp = enabled;
   }
-
   /** S6 开关同步入口；持久化由 S6 写 preferences，这里只管可观察状态。 */
   setCardEnabled(enabled: boolean): void {
     this.cardEnabled = enabled;

@@ -348,9 +348,9 @@ ok('幂等：再排一次结果不变', () => {
 // ---------------------------------------------------------------------------
 const officialText = readFileSync(OFFICIAL_JSON, 'utf8');
 
-ok('官方 official.json 能解析出 23 条且字段合法', () => {
+ok('官方 official.json 能解析出 33 条且字段合法', () => {
   const list = O.parseOfficialPresets(officialText);
-  assert.equal(list.length, 23);
+  assert.equal(list.length, 33);
   for (const preset of list) {
     assert.ok(preset.id.length > 0, preset.name);
     assert.ok(preset.name.length > 0, preset.id);

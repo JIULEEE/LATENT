@@ -572,13 +572,13 @@ struct EditorGuidePage {
   @Builder
   actionFigure(v: GuideVisual) {
     Row({ space: 6 }) {
-      // v0.46.1 审核合规：actionFigure 渲染 GUIDE_VISUALS 里所有示意图标。
-      // 「返回」用的 chevron_left 是窄字形：字形宽 ≈ 0.5×字号，12fp 只有 6vp，
-      // 审核按叶子节点字形 bounds 量（实测 6×12vp）驳回。容器不够，**字号必须提到 16fp**
-      // 让字形自身 ≥8vp 宽（与 S6Settings 的修法一致），容器保证热区 16×16。
+      // 审核合规：actionFigure 渲染 GUIDE_VISUALS 里所有示意图标。
+      // 「返回」用的 chevron_left 是窄字形：字形宽 ≈ 0.5×字号，16fp 实测约 8.0vp，
+      // 卡在审核线上；容器不改变叶子 bounds。**字号提到 18fp** 让字形自身稳定 ≥8vp
+      // （与 AGENTS §1.1 的窄字形口径一致），容器保证热区 16×16。
       Stack() {
         SymbolGlyph(v.icon)
-          .fontSize(16)
+          .fontSize(18)
           .fontColor([DARK.accentInk])
       }
       .width(16)
@@ -780,8 +780,8 @@ struct EditorGuidePage {
 
   /** 页面级转场：纯淡入淡出（审核禁位移切换），时长/曲线只在 components/motion.ets 一处。 */
   pageTransition() {
-    PageTransitionEnter({ duration: 250, curve: pageCurve() }).opacity(0);
-    PageTransitionExit({ duration: 250, curve: pageCurve() }).opacity(0);
+    PageTransitionEnter({ duration: 320, curve: pageCurve() }).opacity(0);
+    PageTransitionExit({ duration: 320, curve: pageCurve() }).opacity(0);
   }
 
   build() {

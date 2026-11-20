@@ -52,19 +52,25 @@ export function pageMotionDuration(): number {
 }
 
 /**
- * 进场参数：**字面量** 250ms + 弹簧曲线。页面自己只写 `.opacity(0)`，**不许再给 translate/scale**。
+ * 进场参数：**字面量** 320ms + 弹簧曲线。页面自己只写 `.opacity(0)`，**不许再给 translate/scale**。
  * duration 必须是字面量 —— AGENTS §3：ArkTS 会忽略函数返回值，`duration: pageMotionDuration()`
- * 在 PageTransitionEnter/Exit 里不生效。本应用只发手机，250ms 同时满足 <8.5″（≥200）与
- * 8.5–12″（≥250）两档；>12″ 平板不在发布范围。
+ * 在 PageTransitionEnter/Exit 里不生效。
+ *
+ * v0.59.21（2026-11-18 华为审核驳回「转场动效时长过短 · 页面切换 11 帧 / 159ms」）：
+ * 250 → **320**。320 仍满足 AGENTS §1.4 三档（≥200 / ≥250 / ≥300，>12″ 也过），
+ * 同时按审核那套「画面有可见变化的帧」口径留出余量：弹簧曲线(0,1,228,30) 在标称时长的
+ * 前 ~64% 就走完大部分变化，250 × 0.64 ≈ 159ms —— 正好是驳回里那个数；320 × 0.64 ≈ 205ms。
+ * 改这个字面量必须同一轮改 design/18 §1 的转场行。
+ *
  * `pageMotionDuration()` 仍保留给页签切换（HdsTabs.animationDuration）使用。
  */
 export function pageEnter(): PageTransitionOptions {
-  return { duration: 250, curve: pageCurve() };
+  return { duration: 320, curve: pageCurve() };
 }
 
 /**
- * 出场参数：与进场同档同曲线，同样使用字面量 250ms（理由见 pageEnter）。
+ * 出场参数：与进场同档同曲线，同样使用字面量 320ms（理由见 pageEnter）。
  */
 export function pageExit(): PageTransitionOptions {
-  return { duration: 250, curve: pageCurve() };
+  return { duration: 320, curve: pageCurve() };
 }

@@ -163,10 +163,10 @@ ok('imageService 与 EntryAbility 用的是同一份库名 / 键名常量', () =
 console.log('\n6. 取消不是失败 + 早退路径清副本（第 7 条，接线）');
 ok('相册 / 文件入口：取消置位、删副本、文案走 importEmptyKind', () => {
   const body = between(HOME, 'private async pickAndCreate(', 'private async pickRawDocument(');
-  const cancel = between(body, 'if (maxPixels < 0) {', 'if (maxPixels === 0) {');
+  const cancel = between(body, 'if (gate.maxPixels < 0) {', 'if (gate.maxPixels === 0) {');
   assert.match(cancel, /cancelled = true;/);
   assert.match(cancel, /discardStaged\(context, path\);/);
-  const reject = between(body, 'if (maxPixels === 0) {', 'const imported = await this.decodeOne(');
+  const reject = between(body, 'if (gate.maxPixels === 0) {', 'const imported = await this.decodeOne(');
   assert.match(reject, /discardStaged\(context, path\);/);
   assert.match(body, /importEmptyKind\(cancelled, readFailed, notImage, failNote\.length, budgetRejected\)/);
   assert.match(body, /if \(kind === 'cancelled'\) \{[\s\S]{0,80}this\.showToast\('已取消导入'\);/);
@@ -176,10 +176,10 @@ ok('相册 / 文件入口：取消置位、删副本、文案走 importEmptyKind
 });
 ok('分享 / 打开方式入口：取消不提示「无法打开这张图片」，副本删掉', () => {
   const body = between(HOME, 'private async importExternalBatch(', 'private localizeIncoming(');
-  const cancel = between(body, 'if (maxPixels < 0) {', 'if (maxPixels === 0) {');
+  const cancel = between(body, 'if (gate.maxPixels < 0) {', 'if (gate.maxPixels === 0) {');
   assert.match(cancel, /cancelled = true;/);
   assert.match(cancel, /discardStaged\(context, local\);/);
-  const reject = between(body, 'if (maxPixels === 0) {', 'const special =');
+  const reject = between(body, 'if (gate.maxPixels === 0) {', 'const special =');
   assert.match(reject, /discardStaged\(context, local\);/);
   // 只看 `cancelled` 分支体：里面必须是「已取消导入」，且不调失败提示 showImportNotice。
   const branch = between(body, '} else if (cancelled) {', '} else {');
@@ -257,7 +257,22 @@ ok('decodeAsync：release 在 finally 里（reject 也释放）', () => {
 ok('内存预告弹窗与同组徽标不再用色值字面量', () => {
   const gate = between(HOME, 'private async budgetGate(', 'private async decodeOne(');
   assert.equal(/#[0-9A-Fa-f]{6}|rgba\(/.test(gate), false);
-  assert.match(gate, /\{ text: '继续', color: DARK\.accentInk \}/);
+  // G4 按钮分档：超引擎上限只给「按 75% / 取消」；仅超内存门槛时恢复「继续导入」。
+  assert.match(gate, /if \(plan\.exceededEngine\) \{/);
+  assert.match(gate, /\{ text: '按 75% 导入', color: DARK\.accentInk \}/);
+  assert.match(gate, /\{ text: '继续导入', color: DARK\.accentInk \}/);
+  assert.match(gate, /\{ text: '按 75% 导入', color: DARK\.textSecondary \}/);
+  assert.match(gate, /\{ text: '取消', color: DARK\.textSecondary \}/);
+  // 「继续导入」必须走全尺寸路径，不能被当作取消；三按钮分支按实际 index 判断。
+  assert.match(gate, /budget continue-full/);
+  assert.match(gate, /return budgetGateResult\(limit\);/);
+  assert.match(gate, /if \(choice\.index === 0\) \{\s*continueFull = true;/);
+  assert.match(gate, /\} else if \(choice\.index !== 1\) \{\s*cancelled = true;/);
+  assert.match(gate, /retry75Size\(dims\.width, dims\.height\)/);
+  assert.match(gate, /budgetGateResult\(limit, retryWidth, retryHeight\)/);
+  // 75% 后仍高于档位时，decode 目标取 planImport 的最终 session 尺寸（不先解大图再缩）。
+  assert.match(gate, /retryPlan\.scaledTo !== undefined/);
+  assert.match(HOME, /prepareImageAtSizeAsync\(buffer, targetWidth, targetHeight, maxPixels\)/);
   const badge = between(HOME, 'if (this.groupCount(meta.id) >= 2) {', '.markAnchor(');
   assert.equal(/#[0-9A-Fa-f]{6}|rgba\(|BlurStyle\./.test(badge), false);
   assert.match(badge, /\.backgroundColor\(DARK\.overlay\)/);

@@ -814,5 +814,305 @@
         "b": [0, 0.255, 0.520, 0.785, 1]
       }
     }
+  },
+  {
+    "id": "official_portrait_cool_white",
+    "name": "人像 · 冷白皮",
+    "desc": "不使用胶片，直接以调色提亮冷白肤色；暗部抬青、肤色留一点粉，室内与阴天最稳。",
+    "body": {
+      "schema": 1,
+      "filmId": "none",
+      "paperId": "kodak_portra_endura",
+      "print": { "print_exposure": 1.03 },
+      "shoot": {
+        "grain_active": false, "grain_amount": 0.0,
+        "halation_active": false, "halation_amount": 0.0
+      },
+      "grade": {
+        "temperature": -12, "tint": 4, "contrast": -10,
+        "brightness": 10, "saturation": -12, "vibrance": 6
+      },
+      "lgg": {
+        "liftR": 0.004, "liftG": 0.006, "liftB": 0.014,
+        "gammaR": 1.0, "gammaG": 1.01, "gammaB": 1.03,
+        "gainR": 0.99, "gainG": 1.01, "gainB": 1.04
+      },
+      "curves": {
+        "rgb": [0, 0.26, 0.52, 0.775, 1],
+        "r": [0, 0.245, 0.505, 0.76, 1],
+        "g": [0, 0.255, 0.515, 0.775, 1],
+        "b": [0, 0.27, 0.545, 0.80, 1]
+      }
+    }
+  },
+  {
+    "id": "official_portrait_cream_cool",
+    "name": "人像 · 奶油冷白",
+    "desc": "Portra 400 × Portra Endura。低反差、低饱和，高光偏冷，肤色奶油感而不发灰。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_portra_400",
+      "paperId": "kodak_portra_endura",
+      "print": { "print_exposure": 1.02 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.6,
+        "halation_active": true, "halation_amount": 0.35
+      },
+      "grade": {
+        "temperature": -6, "tint": 3, "contrast": -12,
+        "brightness": 6, "saturation": -8, "vibrance": 7
+      },
+      "lgg": {
+        "liftR": 0.005, "liftG": 0.005, "liftB": 0.010,
+        "gammaR": 1.0, "gammaG": 1.01, "gammaB": 1.02,
+        "gainR": 1.0, "gainG": 1.005, "gainB": 1.025
+      },
+      "curves": {
+        "rgb": [0, 0.26, 0.52, 0.77, 1],
+        "r": [0, 0.25, 0.51, 0.765, 1],
+        "g": [0, 0.255, 0.515, 0.77, 1],
+        "b": [0, 0.26, 0.53, 0.785, 1]
+      }
+    }
+  },
+  {
+    "id": "official_portrait_porcelain",
+    "name": "人像 · 瓷白清透",
+    "desc": "Pro 400H × Crystal Archive II。提亮中间调、压住泛红，白瓷般通透的日系肤色。",
+    "body": {
+      "schema": 1,
+      "filmId": "fujifilm_pro_400h",
+      "paperId": "fujifilm_crystal_archive_typeii",
+      "print": { "print_exposure": 1.01 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.5,
+        "halation_active": true, "halation_amount": 0.3
+      },
+      "grade": {
+        "temperature": -8, "tint": 0, "contrast": -8,
+        "brightness": 8, "saturation": -6, "vibrance": 4
+      },
+      "lgg": {
+        "liftR": 0.003, "liftG": 0.005, "liftB": 0.011,
+        "gammaR": 0.99, "gammaG": 1.0, "gammaB": 1.02,
+        "gainR": 0.995, "gainG": 1.0, "gainB": 1.02
+      },
+      "curves": {
+        "rgb": [0, 0.26, 0.53, 0.78, 1],
+        "r": [0, 0.25, 0.515, 0.77, 1],
+        "g": [0, 0.255, 0.52, 0.775, 1],
+        "b": [0, 0.27, 0.55, 0.80, 1]
+      }
+    }
+  },
+  {
+    "id": "official_portrait_blue_cool",
+    "name": "人像 · 蓝调冷白",
+    "desc": "不使用胶片。青蓝阴影配低饱和，弱光人像的冷白肤，夜景与雨天都成立。",
+    "body": {
+      "schema": 1,
+      "filmId": "none",
+      "paperId": "kodak_portra_endura",
+      "print": { "print_exposure": 1.0 },
+      "shoot": {
+        "grain_active": false, "grain_amount": 0.0,
+        "halation_active": false, "halation_amount": 0.0
+      },
+      "grade": {
+        "temperature": -16, "tint": 6, "contrast": -6,
+        "brightness": 4, "saturation": -10, "vibrance": 3
+      },
+      "lgg": {
+        "liftR": 0.0, "liftG": 0.004, "liftB": 0.018,
+        "gammaR": 1.0, "gammaG": 1.01, "gammaB": 1.04,
+        "gainR": 0.985, "gainG": 1.0, "gainB": 1.05
+      },
+      "curves": {
+        "rgb": [0, 0.25, 0.51, 0.77, 1],
+        "r": [0, 0.24, 0.50, 0.76, 1],
+        "g": [0, 0.25, 0.51, 0.77, 1],
+        "b": [0, 0.30, 0.57, 0.81, 1]
+      }
+    }
+  },
+  {
+    "id": "official_landscape_mist",
+    "name": "风景 · 晨雾青峦",
+    "desc": "Portra 160 × Portra Endura。低反差、抬青的雾感，远山层层退后，清晨与阴天都稳。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_portra_160",
+      "paperId": "kodak_portra_endura",
+      "print": { "print_exposure": 1.0 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.7,
+        "halation_active": true, "halation_amount": 0.3
+      },
+      "grade": {
+        "temperature": -6, "tint": -2, "contrast": -8,
+        "brightness": 4, "saturation": -6, "vibrance": 8
+      },
+      "lgg": {
+        "liftR": 0.006, "liftG": 0.008, "liftB": 0.012,
+        "gammaR": 1.0, "gammaG": 1.01, "gammaB": 1.02,
+        "gainR": 0.995, "gainG": 1.0, "gainB": 1.015
+      },
+      "curves": {
+        "rgb": [0, 0.27, 0.53, 0.78, 1],
+        "r": [0, 0.26, 0.52, 0.77, 1],
+        "g": [0, 0.265, 0.525, 0.775, 1],
+        "b": [0, 0.275, 0.545, 0.79, 1]
+      }
+    }
+  },
+  {
+    "id": "official_landscape_coast_dusk",
+    "name": "风景 · 海岸黄昏",
+    "desc": "Ektar 100 × Endura Premier。金色高光压住青蓝海面，日落前后二十分钟的颜色。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_ektar_100",
+      "paperId": "kodak_endura_premier",
+      "print": { "print_exposure": 1.0 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.8,
+        "halation_active": true, "halation_amount": 0.5
+      },
+      "grade": {
+        "temperature": 8, "tint": 2, "contrast": 6,
+        "brightness": 0, "saturation": 4, "vibrance": 8
+      },
+      "lgg": {
+        "liftR": 0.008, "liftG": 0.004, "liftB": 0.0,
+        "gammaR": 1.01, "gammaG": 1.0, "gammaB": 0.99,
+        "gainR": 1.03, "gainG": 1.0, "gainB": 0.98
+      },
+      "curves": {
+        "rgb": [0, 0.245, 0.51, 0.77, 1],
+        "r": [0, 0.25, 0.52, 0.78, 1],
+        "g": [0, 0.245, 0.51, 0.77, 1],
+        "b": [0, 0.235, 0.49, 0.755, 1]
+      }
+    }
+  },
+  {
+    "id": "official_landscape_forest_light",
+    "name": "风景 · 林间光影",
+    "desc": "Velvia 100 × Crystal Archive II。苔绿浓、叶隙高光暖，森林里一束光下来的反差。",
+    "body": {
+      "schema": 1,
+      "filmId": "fujifilm_velvia_100",
+      "paperId": "fujifilm_crystal_archive_typeii",
+      "print": { "print_exposure": 1.0 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.9,
+        "halation_active": true, "halation_amount": 0.45
+      },
+      "grade": {
+        "temperature": -4, "tint": -4, "contrast": 2,
+        "brightness": -2, "saturation": 6, "vibrance": 10
+      },
+      "lgg": {
+        "liftR": 0.002, "liftG": 0.008, "liftB": 0.004,
+        "gammaR": 0.99, "gammaG": 1.02, "gammaB": 1.0,
+        "gainR": 0.995, "gainG": 1.03, "gainB": 0.995
+      },
+      "curves": {
+        "rgb": [0, 0.245, 0.505, 0.765, 1],
+        "r": [0, 0.24, 0.50, 0.76, 1],
+        "g": [0, 0.255, 0.52, 0.775, 1],
+        "b": [0, 0.235, 0.49, 0.755, 1]
+      }
+    }
+  },
+  {
+    "id": "official_architecture_white_blue",
+    "name": "建筑 · 白墙蓝天",
+    "desc": "Portra 160 × Portra Endura。白墙不脏、蓝天不紫，线条干净的建筑与街角。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_portra_160",
+      "paperId": "kodak_portra_endura",
+      "print": { "print_exposure": 1.01 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.5,
+        "halation_active": true, "halation_amount": 0.2
+      },
+      "grade": {
+        "temperature": -6, "tint": 0, "contrast": 4,
+        "brightness": 4, "saturation": -4, "vibrance": 2
+      },
+      "lgg": {
+        "liftR": 0.002, "liftG": 0.004, "liftB": 0.008,
+        "gammaR": 1.0, "gammaG": 1.0, "gammaB": 1.01,
+        "gainR": 1.0, "gainG": 1.0, "gainB": 1.02
+      },
+      "curves": {
+        "rgb": [0, 0.255, 0.515, 0.77, 1],
+        "r": [0, 0.25, 0.51, 0.765, 1],
+        "g": [0, 0.255, 0.515, 0.77, 1],
+        "b": [0, 0.265, 0.53, 0.785, 1]
+      }
+    }
+  },
+  {
+    "id": "official_architecture_warm_brick",
+    "name": "建筑 · 老巷暖砖",
+    "desc": "Gold 200 × Ektacolor Edge。砖墙偏暖、阴影留一点褐，老巷与骑楼的年代感。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_gold_200",
+      "paperId": "kodak_ektacolor_edge",
+      "print": { "print_exposure": 1.0 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 1.0,
+        "halation_active": true, "halation_amount": 0.4
+      },
+      "grade": {
+        "temperature": 10, "tint": 3, "contrast": 2,
+        "brightness": -2, "saturation": -2, "vibrance": 6
+      },
+      "lgg": {
+        "liftR": 0.010, "liftG": 0.005, "liftB": 0.0,
+        "gammaR": 1.01, "gammaG": 1.0, "gammaB": 0.99,
+        "gainR": 1.02, "gainG": 1.0, "gainB": 0.99
+      },
+      "curves": {
+        "rgb": [0, 0.245, 0.505, 0.765, 1],
+        "r": [0, 0.255, 0.52, 0.78, 1],
+        "g": [0, 0.245, 0.505, 0.765, 1],
+        "b": [0, 0.235, 0.49, 0.75, 1]
+      }
+    }
+  },
+  {
+    "id": "official_stilllife_window",
+    "name": "静物 · 窗边慢光",
+    "desc": "Portra 400 × Portra Endura。柔和的窗光、低反差，咖啡杯、书页与桌面都慢下来。",
+    "body": {
+      "schema": 1,
+      "filmId": "kodak_portra_400",
+      "paperId": "kodak_portra_endura",
+      "print": { "print_exposure": 1.02 },
+      "shoot": {
+        "grain_active": true, "grain_amount": 0.6,
+        "halation_active": true, "halation_amount": 0.3
+      },
+      "grade": {
+        "temperature": 2, "tint": 1, "contrast": -8,
+        "brightness": 5, "saturation": -4, "vibrance": 5
+      },
+      "lgg": {
+        "liftR": 0.006, "liftG": 0.005, "liftB": 0.006,
+        "gammaR": 1.02, "gammaG": 1.01, "gammaB": 1.0,
+        "gainR": 1.01, "gainG": 1.005, "gainB": 1.0
+      },
+      "curves": {
+        "rgb": [0, 0.265, 0.525, 0.78, 1],
+        "r": [0, 0.265, 0.525, 0.78, 1],
+        "g": [0, 0.265, 0.525, 0.78, 1],
+        "b": [0, 0.26, 0.52, 0.775, 1]
+      }
+    }
   }
 ]

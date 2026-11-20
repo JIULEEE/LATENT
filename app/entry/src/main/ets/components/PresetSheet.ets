@@ -18,8 +18,10 @@ import { common } from '@kit.AbilityKit';
 import { picker } from '@kit.CoreFileKit';
 import { promptAction } from '@kit.ArkUI';
 import { DARK, FONT_FAMILY, RADIUS, SPACE, TYPE } from '../theme/tokens';
+import { PILL } from '../theme/layout';
 import { glassFill, glassBlur, glassBorderColor, glassBorderWidth } from '../theme/glass';
 import { findFilm, findPaper } from '../model/materials';
+import { PRESET_CATEGORIES, presetCategoryOf } from '../model/presetCategory';
 import {
   PRESET_SCHEMA, PresetBody, PresetMeta, applyPlan, normalizePresetName
 } from '../model/preset';
@@ -47,6 +49,8 @@ const OFFICIAL_COVER_DIR = 'presets/covers';
 const OFFICIAL_NAME_H = 16;
 /** 官方卡片整行高度 = 图区 + 间距 + 名字行，供横向 Scroll 定高。 */
 const OFFICIAL_ROW_H = OFFICIAL_THUMB_H + 2 + OFFICIAL_NAME_H;
+/** 题材分类条高度（vp）：28 药丸 + 上下各 6 呼吸，与市场分类条同口径。 */
+const GENRE_STRIP_H = 40;
 
 @ComponentV2
 export struct PresetSheet {
@@ -80,6 +84,11 @@ export struct PresetSheet {
   @Local confirmId: string = '';
   /** v0.48.2 B2：单击只选中预览，双击或点底部按钮才真正套用。 */
   @Local selectedId: string = '';
+  /**
+   * v0.59.31：题材筛选（与市场 › 配方页同一套 `presetCategoryOf`）。
+   * 空串 = 全部；不持久化，只做本次弹层的临时视图。
+   */
+  @Local genre: string = '';
   /** 长按抬起后 500ms 内不触发 onClick（同一手势会先后发长按与点击）。 */
   private longPressedAt: number = 0;
 
@@ -204,6 +213,44 @@ export struct PresetSheet {
       if (this.items[i].id === id) return this.items[i];
     }
     return null;
+  }
+
+  /** v0.59.31：题材筛选后的官方列表；`genre` 为空时原样返回（不过滤）。 */
+  private filteredOfficials(): OfficialPreset[] {
+    if (this.genre.length === 0) return this.officials;
+    const out: OfficialPreset[] = [];
+    for (let i = 0; i < this.officials.length; i++) {
+      const preset = this.officials[i];
+      if (presetCategoryOf(preset.id, preset.name) === this.genre) out.push(preset);
+    }
+    return out;
+  }
+
+  /** v0.59.31：题材筛选后的「我的配方」；`genre` 为空时原样返回。 */
+  private filteredItems(): PresetMeta[] {
+    if (this.genre.length === 0) return this.items;
+    const out: PresetMeta[] = [];
+    for (let i = 0; i < this.items.length; i++) {
+      const meta = this.items[i];
+      if (presetCategoryOf(meta.id, meta.name) === this.genre) out.push(meta);
+    }
+    return out;
+  }
+
+  /**
+   * v0.59.31：切换题材。清 `selectedId` 是必须的 —— 否则底部「套用「X」」
+   * 仍指向一张已被筛掉、用户当前看不见的卡片。
+   */
+  private selectGenre(label: string): void {
+    const next = label === '全部' ? '' : label;
+    this.genre = this.genre === next ? '' : next;
+    this.selectedId = '';
+  }
+
+  /** 选中态必须在 `@Builder` 内现读（按值传布尔不会重绘）。 */
+  private genreOn(label: string): boolean {
+    if (label === '全部') return this.genre.length === 0;
+    return this.genre === label;
   }
 
   /** 当前配方 → 落盘正文：显式列字段（ArkTS 不允许无类型对象字面量，也不建议 spread）。 */
@@ -523,6 +570,55 @@ export struct PresetSheet {
     .alignItems(HorizontalAlign.Start)
   }
 
+  /**
+   * v0.59.31：题材胶囊。尺寸/颜色与市场分类条同一出口（`PILL` + `DARK`），
+   * 选中态在 builder 内读 `this.genre`，不把布尔按值传进来。
+   */
+  @Builder
+  genreChip(label: string, onTap: () => void) {
+    Text(label)
+      .fontFamily(FONT_FAMILY)
+      .fontSize(PILL.fontSize)
+      .fontColor(this.genreOn(label) ? DARK.pillText : DARK.textSecondary)
+      .height(PILL.height)
+      .padding({ left: PILL.padH, right: PILL.padH })
+      .borderRadius(PILL.radius)
+      .backgroundColor(this.genreOn(label) ? DARK.pillFill : DARK.wash)
+      .border({ width: 1, color: this.genreOn(label) ? Color.Transparent : DARK.lineStrong })
+      .maxLines(1)
+      .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
+      .accessibilityText(this.genreOn(label) ? `${label}，已选中` : label)
+      .onClick(onTap)
+  }
+
+  /**
+   * v0.59.31：题材分类条。`全部` + 固定 8 个题材，**不随数据隐藏**
+   * （否则筛出 0 条后无法在弹层内改回其他题材）。
+   */
+  @Builder
+  genreStrip() {
+    Scroll() {
+      Row({ space: PILL.gap }) {
+        this.genreChip('全部', () => {
+          this.selectGenre('全部');
+        })
+        ForEach(PRESET_CATEGORIES, (category: string) => {
+          this.genreChip(category, () => {
+            this.selectGenre(category);
+          })
+        }, (category: string) => `pg:${category}`)
+      }
+      .height(GENRE_STRIP_H)
+      .alignItems(VerticalAlign.Center)
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+    .width('100%')
+    .height(GENRE_STRIP_H)
+    .align(Alignment.Start)
+  }
+
   @Builder
   officialCard(preset: OfficialPreset) {
     Column() {
@@ -611,17 +707,32 @@ export struct PresetSheet {
     .accessibilityText(`官方配方 ${preset.name}`)
   }
 
+  /**
+   * 官方区提示行。拆出来是为了让题材条插在「提示行」与「官方卡片」之间
+   * （用户：「这个位置的下面也加类型切换」）。
+   * 间距对齐拆前的 `Column({ space: SPACE.xs })`：提示行下方 4vp。
+   */
   @Builder
-  officialStrip() {
-    Column({ space: SPACE.xs }) {
-      Text('官方配方 · 点一下直接套用')
-        .fontFamily(FONT_FAMILY)
-        .fontSize(TYPE.microSize)
-        .fontColor(DARK.textTertiary)
-        .width('100%')
+  officialHint() {
+    Text('官方配方 · 点一下直接套用')
+      .fontFamily(FONT_FAMILY)
+      .fontSize(TYPE.microSize)
+      .fontColor(DARK.textTertiary)
+      .width('100%')
+      .padding({ bottom: SPACE.xs })
+  }
+
+  /**
+   * 官方横向卡片。拆前它在 `Column({ space: 4 })` 里、外层再垫 8vp；
+   * 这里用外层 Column 补齐同样的上下间距，Scroll 自身仍保持 `OFFICIAL_ROW_H` 定高，
+   * 不把 padding 加进 Scroll 以免压扁 90vp 的卡片行。
+   */
+  @Builder
+  officialCards() {
+    Column() {
       Scroll() {
         Row({ space: SPACE.s }) {
-          ForEach(this.officials, (preset: OfficialPreset) => {
+          ForEach(this.filteredOfficials(), (preset: OfficialPreset) => {
             this.officialCard(preset)
           }, (preset: OfficialPreset) => preset.id)
         }
@@ -634,7 +745,7 @@ export struct PresetSheet {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    .padding({ bottom: SPACE.s })
+    .padding({ top: SPACE.xs, bottom: SPACE.s })
   }
 
   @Builder
@@ -953,8 +1064,15 @@ export struct PresetSheet {
         this.confirmPanel()
       }
 
+      // v0.59.31：最终顺序 = 官方提示行 → 题材条 → 官方卡片 → 我的配方。
       if (this.officials.length > 0) {
-        this.officialStrip()
+        this.officialHint()
+      }
+      // 题材条固定在浮层内容顶部，任何筛选结果下都保留（可随时改回「全部」）。
+      this.genreStrip()
+      // 官方命中 0 时只收起横向卡片，不收起提示行与题材条。
+      if (this.filteredOfficials().length > 0) {
+        this.officialCards()
       }
 
       if (this.items.length === 0) {
@@ -966,18 +1084,28 @@ export struct PresetSheet {
           .fontColor(DARK.textTertiary)
           .width('100%')
           .margin({ bottom: SPACE.xs })
-        Grid() {
-          ForEach(this.items, (meta: PresetMeta) => {
-            GridItem() {
-              this.card(meta)
-            }
-          }, (meta: PresetMeta) => meta.id)
+        if (this.filteredItems().length === 0) {
+          // 有配方、只是当前题材命中 0：给可执行的提示，不留纯空白。
+          Text('该题材下暂无配方，点「全部」查看其他')
+            .fontFamily(FONT_FAMILY)
+            .fontSize(TYPE.captionSize)
+            .fontColor(DARK.textSecondary)
+            .width('100%')
+            .padding({ top: SPACE.l, bottom: SPACE.l })
+        } else {
+          Grid() {
+            ForEach(this.filteredItems(), (meta: PresetMeta) => {
+              GridItem() {
+                this.card(meta)
+              }
+            }, (meta: PresetMeta) => meta.id)
+          }
+          .columnsTemplate('1fr 1fr')
+          .columnsGap(SPACE.m)
+          .rowsGap(SPACE.m)
+          .layoutWeight(1)
+          .scrollBar(BarState.Off)
         }
-        .columnsTemplate('1fr 1fr')
-        .columnsGap(SPACE.m)
-        .rowsGap(SPACE.m)
-        .layoutWeight(1)
-        .scrollBar(BarState.Off)
       }
 
       if (this.selectedMeta() !== null) {

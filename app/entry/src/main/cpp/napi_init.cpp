@@ -320,6 +320,17 @@ uint64_t json_u64(const char* json, const char* key) {
     return std::strtoull(p + 1, nullptr, 10);
 }
 
+// G9：带符号的数值字段（色调 −100..100；json_u64 会把负号吃掉）。
+// 与 json_u64 一样只认「一行 ASCII JSON」里的第一个匹配键，不做完整解析。
+double json_number(const char* json, const char* key) {
+    if (!json) return 0.0;
+    const char* p = std::strstr(json, key);
+    if (!p) return 0.0;
+    p = std::strchr(p, ':');
+    if (!p) return 0.0;
+    return std::strtod(p + 1, nullptr);
+}
+
 std::string engine_error(spk_engine* engine) {
     const char* e = spk_last_error(engine);
     return e ? std::string(e) : std::string("unknown engine error");
@@ -1265,6 +1276,12 @@ napi_value PrepareRaw(napi_env env, napi_callback_info info) {
         ropts.half_size = latent_raw::HalfSize::kAuto;
     }
     const std::string preview_path = json_string_field(opts, "previewPath");
+    // G9：RAW 解码白平衡。缺省（键不存在 / wbTemp=0）保持 use_camera_wb=1，旧结果不变。
+    // 范围由 native 的 wb_user_mul() 再夹一次；日志里记原始请求值，便于排查 UI 传错。
+    const uint64_t wb_temp_request = json_u64(opts.c_str(), "\"wbTemp\"");
+    const double wb_tint_request = json_number(opts.c_str(), "\"wbTint\"");
+    ropts.wb_temp = static_cast<uint32_t>(wb_temp_request);
+    ropts.wb_tint = static_cast<float>(wb_tint_request);
     // RAW 一定是线性 sRGB（LibRaw output_color=1 + gamm=(1,1)），传别的基色只可能是调用方
     // 搞错了，忽略并记一行日志，不去做一个没有意义的矩阵乘法。
     std::string gamut_name = json_string_field(opts, "inputGamut");
@@ -1273,9 +1290,11 @@ napi_value PrepareRaw(napi_env env, napi_callback_info info) {
     std::FILE* log = std::fopen(log_path.c_str(), "a");
     const double start = now_ms();
     g_last_log_path = log_path;
-    log_line(log, start, "prepareRaw", "start path=%s gamut=%s max_pixels=%llu half_size=%s",
+    log_line(log, start, "prepareRaw",
+             "start path=%s gamut=%s max_pixels=%llu half_size=%s wb_temp=%llu wb_tint=%.1f",
              path.c_str(), gamut_name.c_str(), static_cast<unsigned long long>(ropts.max_pixels),
-             half_mode.c_str());
+             half_mode.c_str(), static_cast<unsigned long long>(wb_temp_request),
+             wb_tint_request);
     if (gamut_name != "linear") {
         log_line(log, start, "prepareRaw", "ignoring inputGamut=%s (RAW output is linear sRGB)",
                  gamut_name.c_str());
@@ -1346,10 +1365,13 @@ napi_value PrepareRaw(napi_env env, napi_callback_info info) {
         "{\"ok\":true,\"token\":\"%s\",\"width\":%u,\"height\":%u,\"fileBits\":%u,"
         "\"bufferBits\":%u,\"dynamicRange\":\"linear\",\"gamut\":\"linear\",\"levels\":%u,"
         "\"scaled\":%u,\"halfSize\":%u,\"halfSizeMode\":\"%s\",\"previewPath\":\"%s\",\"previewBytes\":%u,"
+        "\"wbTemp\":%llu,\"wbTint\":%.1f,"
         "\"trace\":{\"codes\":[%s],\"floats\":[%s]},\"reason\":\"\"}",
         token.c_str(), w, h, unsigned(image.source_bits), buffer_bits, fid.distinct_levels,
         scaled, image.scale > 1 ? 1u : 0u, half_mode.c_str(), json_escape(preview_path).c_str(),
-        preview_ok ? unsigned(size_t(w) * h * 4) : 0u, trace_codes.c_str(), trace_floats.c_str()));
+        preview_ok ? unsigned(size_t(w) * h * 4) : 0u,
+        static_cast<unsigned long long>(wb_temp_request), wb_tint_request,
+        trace_codes.c_str(), trace_floats.c_str()));
 }
 
 napi_value OpenSessionLinear(napi_env env, napi_callback_info info) {

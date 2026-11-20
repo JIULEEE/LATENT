@@ -67,6 +67,16 @@ struct Stats {
     bool in_unit = true;
 };
 
+double rmse_rgb(const latent_raw::Image& a, const latent_raw::Image& b) {
+    if (a.rgb.size() != b.rgb.size() || a.rgb.empty()) return -1.0;
+    double acc = 0.0;
+    for (size_t i = 0; i < a.rgb.size(); ++i) {
+        const double d = double(a.rgb[i]) - double(b.rgb[i]);
+        acc += d * d;
+    }
+    return std::sqrt(acc / double(a.rgb.size()));
+}
+
 Stats stats_of(const latent_raw::Image& img) {
     Stats s;
     if (img.rgb.empty()) return s;
@@ -375,6 +385,88 @@ void test_real_fixtures(const std::string& fixtures) {
     check(s.r > s.g && s.g > s.b, "decode: 相机白平衡下 R>G>B（色序没搞反）",
           fmt("R=%.4f G=%.4f B=%.4f", s.r, s.g, s.b));
 
+    // G9：缺省路径必须逐字节等于旧行为。`Options{}` 与显式「temp=0/tint=0」都要走
+    // use_camera_wb=1；两次独立解码的 float 缓冲逐字节相同，才能证明新增分支没有碰它。
+    {
+        latent_raw::Options explicit_zero;
+        explicit_zero.wb_temp = 0;
+        explicit_zero.wb_tint = 0.0f;
+        latent_raw::Image zero;
+        const auto zst = latent_raw::decode(dng, explicit_zero, zero);
+        check(zst.ok, "wb: 显式 temp=0 仍能解码", zst.reason);
+        const bool same = zst.ok && zero.rgb.size() == img.rgb.size() &&
+            std::memcmp(zero.rgb.data(), img.rgb.data(), img.rgb.size() * sizeof(float)) == 0;
+        check(same, "wb: 缺省与 temp=0/tint=0 逐字节一致（旧行为不变）");
+        std::printf("       default bytes=%zu\n", img.rgb.size() * sizeof(float));
+    }
+
+    // G9：两组创意白平衡。不猜场景色温，只断言「参数生效 + 方向正确 + 可复现」。
+    {
+        latent_raw::Options wo;
+        wo.wb_temp = 2856;
+        wo.wb_tint = 0.0f;
+        latent_raw::Options co;
+        co.wb_temp = 8000;
+        co.wb_tint = 0.0f;
+        latent_raw::Image wimg, cimg;
+        const auto wst = latent_raw::decode(dng, wo, wimg);
+        const auto cst = latent_raw::decode(dng, co, cimg);
+        check(wst.ok && cst.ok, "wb: 2856K / 8000K 两次解码都成功",
+              wst.reason + " | " + cst.reason);
+        if (wst.ok && cst.ok) {
+            const Stats ws = stats_of(wimg);
+            const Stats cs = stats_of(cimg);
+            const double rmse = rmse_rgb(wimg, cimg);
+            std::printf("       wb 2856K: mean=%.6f R=%.6f G=%.6f B=%.6f\n"
+                        "       wb 8000K: mean=%.6f R=%.6f G=%.6f B=%.6f\n"
+                        "       wb RMSE(2856 vs 8000)=%.6f\n",
+                        ws.mean, ws.r, ws.g, ws.b, cs.mean, cs.r, cs.g, cs.b, rmse);
+            check(ws.r < cs.r, "wb: 2856K 的 R 均值低于 8000K（低 K 更冷）",
+                  fmt("R %.6f vs %.6f", ws.r, cs.r));
+            check(ws.b > cs.b, "wb: 2856K 的 B 均值高于 8000K（低 K 更蓝）",
+                  fmt("B %.6f vs %.6f", ws.b, cs.b));
+            check(rmse > 0.001, "wb: 两组参数的输出确实不同（RMSE > 0.001）",
+                  fmt("rmse=%.6f", rmse));
+
+            // 5500K 是相对增益零点：应回到相机白平衡（与缺省逐字节一致）。
+            latent_raw::Options no;
+            no.wb_temp = 5500;
+            latent_raw::Image nimg;
+            const auto nst = latent_raw::decode(dng, no, nimg);
+            const bool same_default = nst.ok && nimg.rgb.size() == img.rgb.size() &&
+                std::memcmp(nimg.rgb.data(), img.rgb.data(),
+                            img.rgb.size() * sizeof(float)) == 0;
+            check(same_default, "wb: 5500K（零点）与缺省相机白平衡逐字节一致");
+
+            // 可复现：同参数再解一次，逐字节相同。
+            latent_raw::Image again;
+            const auto ast = latent_raw::decode(dng, wo, again);
+            const bool same = ast.ok && again.rgb.size() == wimg.rgb.size() &&
+                std::memcmp(again.rgb.data(), wimg.rgb.data(),
+                            wimg.rgb.size() * sizeof(float)) == 0;
+            check(same, "wb: 2856K 重复解码逐字节一致（可复现）");
+        }
+
+        // 只调色调：在相机白平衡上只乘绿色增益，必须与缺省不同。
+        latent_raw::Options to;
+        to.wb_temp = 0;
+        to.wb_tint = 100.0f;
+        latent_raw::Image timg;
+        const auto tst = latent_raw::decode(dng, to, timg);
+        check(tst.ok, "wb: tint-only（temp=0, tint=100）解码成功", tst.reason);
+        if (tst.ok) {
+            const Stats ts = stats_of(timg);
+            std::printf("       wb camera+tint100: mean=%.6f R=%.6f G=%.6f B=%.6f\n",
+                        ts.mean, ts.r, ts.g, ts.b);
+            check(timg.rgb.size() == img.rgb.size() &&
+                      std::memcmp(timg.rgb.data(), img.rgb.data(),
+                                  img.rgb.size() * sizeof(float)) != 0,
+                  "wb: tint-only 与相机白平衡输出不同");
+            check(ts.g > s.g, "wb: tint +100 抬高 G 均值",
+                  fmt("G %.6f vs %.6f", ts.g, s.g));
+        }
+    }
+
     // 半尺寸开关必须只影响尺寸，不影响「能不能解」。
     latent_raw::Options small;
     small.max_pixels = 2;  // 任何 RAW 都被判成超预算
@@ -483,6 +575,80 @@ void test_boundaries() {
     check(latent_raw::cfa_from_filters(1, 2, 0) == 3, "cfa: GBRG");
     check(latent_raw::cfa_from_filters(0, 1, 1) == -1, "cfa: 非 2x2 图案(1,1) → -1");
     check(latent_raw::cfa_from_filters(3, 3, 3) == -1, "cfa: 全绿 → -1");
+}
+
+// G9：白平衡纯函数。这些性质是「UI 的 2000–12000K / −100..100」与 native 的契约：
+// 归一到 G=1、暖光抬 R 压 B、tint 只动 G、0 表示「不接管」。
+void test_white_balance_math() {
+    float m[4] = {0, 0, 0, 0};
+    check(!latent_raw::wb_user_mul(0, 100, m), "wb: temp=0 返回 false（旧 use_camera_wb 路径）");
+    check(latent_raw::wb_user_mul(5000, 0, m), "wb: 5000K 可计算");
+    check(std::fabs(m[1] - 1.0f) < 1e-6f && std::fabs(m[3] - 1.0f) < 1e-6f,
+          "wb: tint=0 时 G 归一到 1（G1=G2）", fmt("G1=%.6f G2=%.6f", double(m[1]), double(m[3])));
+    check(m[0] > 0 && m[1] > 0 && m[2] > 0, "wb: 三个增益均为正",
+          fmt("R=%.4f G=%.4f B=%.4f", double(m[0]), double(m[1]), double(m[2])));
+
+    float warm[4], cool[4];
+    latent_raw::wb_user_mul(2856, 0, warm);   // 白炽灯（UI 低色温 = 画面变冷）
+    latent_raw::wb_user_mul(8000, 0, cool);   // 阴天/蓝（UI 高色温 = 画面变暖）
+    std::printf("       wb 2856K: R=%.4f G=%.4f B=%.4f\n       wb 8000K: R=%.4f G=%.4f B=%.4f\n",
+                double(warm[0]), double(warm[1]), double(warm[2]),
+                double(cool[0]), double(cool[1]), double(cool[2]));
+    // 约定与 Lightroom 温标一致：低 K = 更蓝（压 R 抬 B），高 K = 更暖（抬 R 压 B）。
+    check(warm[0] < cool[0], "wb: 2856K 的 R 相对增益 < 8000K",
+          fmt("%.4f vs %.4f", double(warm[0]), double(cool[0])));
+    check(warm[2] > cool[2], "wb: 2856K 的 B 相对增益 > 8000K",
+          fmt("%.4f vs %.4f", double(warm[2]), double(cool[2])));
+    // 5500K 是相对增益的零点（不改变相机白平衡）。
+    float daylight[4];
+    latent_raw::wb_user_mul(5500, 0, daylight);
+    check(std::fabs(daylight[0] - 1.0f) < 1e-4f && std::fabs(daylight[2] - 1.0f) < 1e-4f,
+          "wb: 5500K 是零点（R/B 相对增益 = 1）",
+          fmt("R=%.6f B=%.6f", double(daylight[0]), double(daylight[2])));
+
+    float green[4], magenta[4], neutral[4];
+    latent_raw::wb_user_mul(5000, 0, neutral);
+    latent_raw::wb_user_mul(5000, 100, green);
+    latent_raw::wb_user_mul(5000, -100, magenta);
+    check(green[1] > 1.0f && magenta[1] < 1.0f,
+          "wb: tint 正抬高 G、负压低 G",
+          fmt("+100=%.4f -100=%.4f", double(green[1]), double(magenta[1])));
+    check(std::fabs(green[0] - neutral[0]) < 1e-6f &&
+              std::fabs(green[2] - neutral[2]) < 1e-6f,
+          "wb: tint 不动 R/B");
+    check(std::fabs(green[1] / magenta[1] - 2.0f) < 1e-4f,
+          "wb: tint ±100 的 G 增益相差 2 倍（各 ±0.5 EV）",
+          fmt("ratio=%.6f", double(green[1] / magenta[1])));
+
+    // 范围/异常输入：0 以外的极端值必须夹在 [0.05,20]。
+    for (int t : {1, 1000, 2000, 12000, 100000}) {
+        float e[4] = {0, 0, 0, 0};
+        const bool okv = latent_raw::wb_user_mul(uint32_t(t), 0, e);
+        check(okv && e[0] >= 0.05f && e[0] <= 20.0f && e[2] >= 0.05f && e[2] <= 20.0f,
+              "wb: 温度 " + std::to_string(t) + " 的增益在 [0.05,20]",
+              fmt("R=%.4f B=%.4f", double(e[0]), double(e[2])));
+    }
+
+    // tint-only：在厂商 cam_mul 上只乘绿色增益。
+    const float cam[4] = {2.0f, 1.0f, 1.5f, 1.0f};
+    float ct[4] = {0, 0, 0, 0};
+    check(latent_raw::wb_camera_tint_mul(cam, 100, ct),
+          "wb: 相机 tint 可计算（cam_mul 有效）", "");
+    check(std::fabs(ct[0] - cam[0]) < 1e-6f && std::fabs(ct[2] - cam[2]) < 1e-6f,
+          "wb: 相机 tint 不动 R/B");
+    check(std::fabs(ct[1] - std::sqrt(2.0f)) < 1e-4f && std::fabs(ct[3] - std::sqrt(2.0f)) < 1e-4f,
+          "wb: 相机 tint +100 → G1/G2 ×√2",
+          fmt("G1=%.4f G2=%.4f", double(ct[1]), double(ct[3])));
+    const float bad[4] = {0, 0, 0, 0};
+    check(!latent_raw::wb_camera_tint_mul(bad, 50, ct),
+          "wb: cam_mul 为 0 时拒绝（保持 use_camera_wb）");
+    // 3 色相机的 cam_mul[3] 常为 0：G2 必须补成 G1，而不是判无效。
+    const float three[4] = {2.0f, 1.0f, 1.5f, 0.0f};
+    float c3[4] = {0, 0, 0, 0};
+    check(latent_raw::wb_camera_tint_mul(three, 0, c3) &&
+              std::fabs(c3[3] - c3[1]) < 1e-6f,
+          "wb: cam_mul[3]=0 → G2 沿用 G1",
+          fmt("G1=%.4f G2=%.4f", double(c3[1]), double(c3[3])));
 }
 
 }  // namespace
@@ -628,6 +794,8 @@ int main(int argc, char** argv) {
                 latent_raw::libraw_version(), scratch.c_str(), fixtures.c_str());
 
     test_boundaries();
+    std::printf("\n");
+    test_white_balance_math();
     std::printf("\n");
     test_probe_failures(scratch);
     std::printf("\n");

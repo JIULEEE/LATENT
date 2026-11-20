@@ -34,6 +34,13 @@ export const IMPORT_LIMIT_MEMORY = 12_000_000;
 export const IMPORT_LIMIT_STANDARD = 24_000_000;
 export const IMPORT_LIMIT_ORIGINAL = ENGINE_MAX_PIXELS;
 
+/**
+ * G4 的「按 75% 导入」：按长边 × 0.75 等比缩（面积 = 56.25%），两边取偶。
+ * 75% 是用户可感知的「略降一档」而不是半尺寸；解码时通过 Image Kit 的
+ * `desiredSize`（sourceSize）直接产出小图，避免先解全尺寸再缩的内存峰值。
+ */
+export const IMPORT_RETRY_SCALE = 0.75;
+
 export type ImportLimit = 'memory' | 'standard' | 'original';
 
 /** 把任意持久化值收敛成三档之一；未知值按标准档（历史默认是 24 MP）。 */
@@ -148,6 +155,55 @@ function evenUp(n: number): number {
 /** ArkTS 禁止内联对象字面量当类型，也要求字面量有显式接口，统一从这里构造。 */
 function sizeOf(width: number, height: number): BudgetSize {
   return { width: width, height: height };
+}
+
+/**
+ * 「按 75% 导入」的目标尺寸（长边 × 0.75，两边取偶、最小 2）。
+ * 与 `fitPixelBudgetSize` 一样只缩不放：调用方只在预算超限时使用。
+ */
+export function retry75Size(width: number, height: number): BudgetSize {
+  return sizeOf(evenUp(Math.max(0, width) * IMPORT_RETRY_SCALE),
+    evenUp(Math.max(0, height) * IMPORT_RETRY_SCALE));
+}
+
+/** 向下取偶：只缩不放，最小 2；奇数边会让引擎分块/对齐走慢路径。 */
+function evenFloor(n: number): number {
+  const v = Math.floor(n);
+  return v <= 2 ? 2 : (v % 2 === 0 ? v : v - 1);
+}
+
+/**
+ * 把尺寸夹到引擎单帧硬上限内（宽 / 高 / 像素三条同时满足），保持原宽高比，只缩不放。
+ *
+ * 为什么需要它：`fitPixelBudgetSize` 的两边都向上 `evenUp`，按 45.4 MP 预算缩
+ * 12000×9000 → 9000×6750 时会得到 7780×5836 = 45,404,080，比
+ * `ENGINE_MAX_PIXELS`（45,400,000）多 4,080 像素，尺寸看着合规、实际仍被引擎拦下。
+ * 这里把长边按 2 px 步长往下退、短边按原比例同步取偶，直到三条上限全过为止。
+ * 已在上限内时原样返回（no-op，不取偶、不放大）。
+ */
+export function clampToEngineSize(width: number, height: number): BudgetSize {
+  const w0 = Math.floor(width);
+  const h0 = Math.floor(height);
+  if (!Number.isFinite(w0) || !Number.isFinite(h0) || w0 <= 0 || h0 <= 0) {
+    // 尺寸无效不是真实图片：给最小合法偶数，调用方仍会按像素上限拦（与 evenUp 的下限一致）。
+    return sizeOf(2, 2);
+  }
+  let w = w0;
+  let h = h0;
+  while (w > ENGINE_MAX_WIDTH || h > ENGINE_MAX_HEIGHT || w * h > ENGINE_MAX_PIXELS) {
+    if (w >= h) {
+      // 长边是宽：宽减 2，高按原始比例同步取偶。
+      if (w <= 2) return sizeOf(2, 2);
+      w -= 2;
+      h = evenFloor((w * h0) / w0);
+    } else {
+      // 长边是高：高减 2，宽按原始比例同步取偶。
+      if (h <= 2) return sizeOf(2, 2);
+      h -= 2;
+      w = evenFloor((h * w0) / h0);
+    }
+  }
+  return sizeOf(w, h);
 }
 
 /**

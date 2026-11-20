@@ -16,6 +16,7 @@
  */
 import type { Recipe } from '../services/projectStore';
 import type { SourceExif } from '../services/exifReader';
+import type { RawWb } from './rawGuard';
 
 export interface SourceFields {
   sourceBits?: number;
@@ -23,6 +24,9 @@ export interface SourceFields {
   sourceUri?: string;
   sourceBytes?: number;
   sourceHash?: string;
+  /** G9：RAW 标记与解码白平衡。同规则：调用方给了用给的，没给沿用盘上的。 */
+  sourceRaw?: boolean;
+  rawWb?: RawWb;
   /** v0.55.0 leftover / 项 3：旧片门裁切迁移标记。同规则：给了用给的，没给沿用盘上的（迁移只做一次）。 */
   gateCropMigrated?: number;
 }
@@ -40,6 +44,10 @@ export function keepSourceFields(next: Recipe, existing: Recipe | null): SourceF
       : (existing !== null ? existing.sourceBytes : undefined),
     sourceHash: next.sourceHash !== undefined ? next.sourceHash
       : (existing !== null ? existing.sourceHash : undefined),
+    sourceRaw: next.sourceRaw !== undefined ? next.sourceRaw
+      : (existing !== null ? existing.sourceRaw : undefined),
+    rawWb: next.rawWb !== undefined ? next.rawWb
+      : (existing !== null ? existing.rawWb : undefined),
     gateCropMigrated: next.gateCropMigrated !== undefined ? next.gateCropMigrated
       : (existing !== null ? existing.gateCropMigrated : undefined)
   };

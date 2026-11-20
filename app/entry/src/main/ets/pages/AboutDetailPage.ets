@@ -211,8 +211,8 @@ struct AboutDetailPage {
   }
 
   pageTransition() {
-    PageTransitionEnter({ duration: 250, curve: pageCurve() }).opacity(0);
-    PageTransitionExit({ duration: 250, curve: pageCurve() }).opacity(0);
+    PageTransitionEnter({ duration: 320, curve: pageCurve() }).opacity(0);
+    PageTransitionExit({ duration: 320, curve: pageCurve() }).opacity(0);
   }
 
   build() {

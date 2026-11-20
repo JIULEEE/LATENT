@@ -5,6 +5,8 @@
  *
  * 规格要点：
  * - 细刻度每 `step` 一格（1vp 宽 #242427），主刻度每 `majorStep` 一根 8vp 高；
+ *   v0.59.19：长量程（温度 201 格 / 色相 361 格）按轨道实测宽度「每根 ≥4vp」抽稀，
+ *   否则 361 根 ×1vp 会向右溢出轨道压住 `+` 与读数（真机 156vp 轨道被画成 361vp）；
  * - 当前值是琥珀竖线 + 上方读数（tabular-nums，数值与单位分开）；
  * - 两端各有 44×44 的 −/+ 热区（WCAG 2.2 AA Dragging Movements）；
  * - 双击刻度尺回到中性值；
@@ -69,16 +71,37 @@ export struct PrintSlider {
   @Event onCommit: () => void = () => {};
 
   @Local ticks: TickMark[] = [];
+  /**
+   * v0.59.19：实际画出来的刻度（`ticks` 的抽稀子集）。
+   * 为什么单独一份：`ticks` 只随 spec 变，抽稀比例还随轨道实测宽度变；分两份后
+   * 旋转 / 切参数只需重算 `visibleTicks`，不用重建整张刻度表。
+   */
+  @Local visibleTicks: TickMark[] = [];
   @Local trackW: number = 0;
   /** v0.46.1 / FR-141：点读数弹出的数字输入面板（bindSheet FIT_CONTENT）。 */
   @Local inputSheetOpen: boolean = false;
   @Local inputText: string = '';
+  /**
+   * v0.59.21（华为审核驳回 2026-11-18「长按读数超过 800ms 无响应」）：
+   * toast 是系统浮窗、2 秒后消失，审核的自动化检查在控件树里看不到任何变化，
+   * 于是判「手势无响应」。这里让读数**本身**变文案（`已归零`）停留 1.5s：
+   * 控件树里是一次真实的文本变化，肉眼也看得见，且不改宽高、不位移。
+   */
+  @Local zeroNudge: boolean = false;
+  private zeroNudgeTimer: number = -1;
   private dragFrom: number = 0;
   /** 上一次触发触感的档位（-1 = 还没触发过；松手不重置，连拖两次不会重复响同一档）。 */
   private lastHapticBucket: number = -1;
 
   aboutToAppear(): void {
     this.rebuildTicks();
+  }
+
+  aboutToDisappear(): void {
+    if (this.zeroNudgeTimer >= 0) {
+      clearTimeout(this.zeroNudgeTimer);
+      this.zeroNudgeTimer = -1;
+    }
   }
 
   /**
@@ -105,6 +128,53 @@ export struct PrintSlider {
       });
     }
     this.ticks = ticks;
+    this.rebuildVisibleTicks();
+  }
+
+  /**
+   * v0.59.19 刻度抽稀（缺陷 A）：`Row(width('100%'))` 里的刻度若按 spec.step 全画，
+   * 温度 201 根 / 色相 361 根会以 SpaceBetween 铺满**行剩余宽**而不是轨道宽 —— 真机
+   * 轨道实测只有 156vp，361 根 1vp 刻度连成一条浅灰横带并向右溢出 ≈144vp，
+   * 压住 `+`、读数与 `归零`。
+   *
+   * 规则：
+   * - 每根刻度至少占 4vp：`maxTicks = max(8, floor(trackW / 4))`。下限 8 保证极窄轨道
+   *   仍能看出尺子两端（否则只剩中性值一根）。
+   * - 超量时用 `stride = ceil(total / maxTicks)` 等距抽稀，保留「主刻度」与「中性值」
+   *   不抽掉 —— 它们是读数参照物，抽掉比密一点更难读。
+   * - `trackW` 为 0（首帧尚未 onAreaChange）时先保留全部，宽度到达后会由
+   *   `@Monitor('trackW')` 重算。
+   *
+   * 主批次对照组：抽稀只影响刻度，`360°` 读数宽度（56）与 `归零` bounds 不应变化。
+   */
+  private rebuildVisibleTicks(): void {
+    const all = this.ticks;
+    if (all.length === 0) {
+      this.visibleTicks = [];
+      return;
+    }
+    if (this.trackW <= 0) {
+      this.visibleTicks = all;
+      return;
+    }
+    const maxTicks = Math.max(8, Math.floor(this.trackW / 4));
+    if (all.length <= maxTicks) {
+      this.visibleTicks = all;
+      return;
+    }
+    const stride = Math.ceil(all.length / maxTicks);
+    const visible: TickMark[] = [];
+    for (let i = 0; i < all.length; i++) {
+      const tick = all[i];
+      if (tick.index % stride === 0 || tick.major || tick.zero) visible.push(tick);
+    }
+    this.visibleTicks = visible;
+  }
+
+  /** 轨道宽度变化（首帧测量、旋转、换参数导致布局重排）时重算抽稀比例。 */
+  @Monitor('trackW')
+  onTrackChanged(): void {
+    this.rebuildVisibleTicks();
   }
 
   /** 0…1 的位置，用来放琥珀竖线。 */
@@ -243,6 +313,7 @@ export struct PrintSlider {
    * 现在无论改没改都 **触感 + toast**；已中性时文案不同，用户能确认手势被识别。
    */
   private zeroWithFeedback(): void {
+    this.showZeroNudge();
     if (Math.abs(this.value - this.neutralUi) < 1e-9) {
       hapticTick();
       promptAction.showToast({ message: `${this.paramLabel()}已是中性值` });
@@ -250,6 +321,16 @@ export struct PrintSlider {
     }
     this.zero();
     promptAction.showToast({ message: `已归零 · ${this.paramLabel()}` });
+  }
+
+  /** 读数上的可见回执（1.5s）：不依赖 toast，控件树里也能看到这次长按被识别了。 */
+  private showZeroNudge(): void {
+    this.zeroNudge = true;
+    if (this.zeroNudgeTimer >= 0) clearTimeout(this.zeroNudgeTimer);
+    this.zeroNudgeTimer = setTimeout(() => {
+      this.zeroNudgeTimer = -1;
+      this.zeroNudge = false;
+    }, 1500);
   }
 
   private bump(direction: number): void {
@@ -266,12 +347,15 @@ export struct PrintSlider {
         .fontSize(TYPE.sectionSize)
         .fontColor(DARK.textSecondary)
     }
-    .width(34)
+    // v0.59.19：`+` 盒 34 → 26，字形右移约 4vp（行模式下轨道同时 +8vp）。`−` 保持 34。
+    // 为什么只收 `+`：左端 `−` 的外侧就是屏幕边，收了只会更贴边；右端 `+` 与读数之间
+    // 原本就没有呼吸位，收 8vp 正好补回来，且不挪读数 / `归零`（主批次对照组）。
+    .width(sign > 0 ? 26 : 34)
     .height(34)
     .justifyContent(FlexAlign.Center)
     .borderRadius(4)
-    // 视觉 34，热区撑到 44×44（WCAG 2.5.5）：外挑 5vp，不影响同一行里的布局。
-    .responseRegion({ x: -5, y: -5, width: 44, height: 44 })
+    // 视觉尺寸可变，热区恒为 44×44（WCAG 2.5.5）：`−` 外挑 5vp，`+` 盒窄 8vp 后外挑 9vp。
+    .responseRegion({ x: sign > 0 ? -9 : -5, y: -5, width: 44, height: 44 })
     .onClick(() => {
       this.bump(sign);
     })
@@ -281,18 +365,21 @@ export struct PrintSlider {
   @Builder
   readout() {
     Row({ space: 2 }) {
-      Text(this.readoutText())
+      // v0.59.21：长按后 1.5s 内读数换成「已归零」——审核口径要的是**控件自己有变化**。
+      Text(this.zeroNudge ? '已归零' : this.readoutText())
         .fontFamily(FONT_TABULAR)
         .fontFeature(FONT_TABULAR)
         .fontSize(TYPE.captionSize)
         .fontWeight(600)
-        .fontColor(this.isDirty() ? DARK.accentInk : DARK.textSecondary)
+        .fontColor(this.zeroNudge || this.isDirty() ? DARK.accentInk : DARK.textSecondary)
         .width(READOUT_W)
         .height(18)
-        // v0.59.17：读数只加「数字下 1vp 细线」，像可填写的下划线；不加底色、不加四边框。
-        // 水平内边距取最小 SPACE，让细线比数字略宽；宽高与热区都不动，整行没有位移。
+        // v0.59.18：读数下划线改用「文字下划线装饰线」，线与字形严格等宽、只落在文字下。
+        // 旧写法 .border({ width: { bottom: … } }) 的线横跨整个布局宽度（固定 56vp），
+        // 短读数（0°、1.00）的线远长于文字，非行模式还会外溢压到下方内容。
+        // 宽高与热区都不动，整行没有位移。
         // 中性字 textSecondary (#9BA3A8) 压 bgBase = 7.68:1；脏态 accentInk = 9.12:1。
-        .border({ width: { bottom: RADIUS.hairline }, color: DARK.lineStrong })
+        .decoration({ type: TextDecorationType.Underline, color: DARK.lineStrong })
         .padding({ left: SPACE.xs, right: SPACE.xs })
         .textAlign(TextAlign.End)
         .maxLines(1)
@@ -346,7 +433,9 @@ export struct PrintSlider {
     // 里垂直居中，圆点中心也落在同一条中线上，上下各留 ≥5vp 余量。
     Stack({ alignContent: Alignment.Start }) {
       Row() {
-        ForEach(this.ticks, (tick: TickMark) => {
+        // v0.59.19：只画抽稀后的 `visibleTicks`。全量 `ticks` 在长量程下会把 Row 撑到
+        // 361vp 并向右溢出（见 rebuildVisibleTicks 注释）。key 仍按 index 唯一。
+        ForEach(this.visibleTicks, (tick: TickMark) => {
           Column()
             .width(tick.zero ? 1.5 : 1)
             .height(tick.zero ? 7 : (tick.major ? 7 : 2))
@@ -381,6 +470,9 @@ export struct PrintSlider {
     }
     .width('100%')
     .height(34)
+    // v0.59.19：兜底裁剪。抽稀后正常不会再溢出，但别把「不溢出」只押在抽稀公式上；
+    // 旋钮与琥珀竖线都在这层 Stack 内，offset 已夹在 [0, trackW-15]，不会被裁到。
+    .clip(true)
     .onAreaChange((_old: Area, now: Area) => {
       const width = Number(now.width);
       if (Number.isFinite(width) && width > 0) this.trackW = width;
@@ -490,14 +582,15 @@ export struct PrintSlider {
               .fontColor(DARK.textTertiary)
               .margin({ right: SPACE.s })
           }
-          Text(this.valueText.length > 0 ? this.valueText : formatUi(this.spec, this.value))
+          Text(this.zeroNudge ? '已归零'
+            : (this.valueText.length > 0 ? this.valueText : formatUi(this.spec, this.value)))
             .fontFamily(FONT_FAMILY)
             .fontFeature(FONT_TABULAR)
             .fontSize(TYPE.readoutSize)
-            .fontColor(this.isDirty() ? DARK.accentInk : DARK.textSecondary)
-            // v0.59.17：与行模式读数同一套「数字下 1vp 细线」外观（同一个视觉出口）。
+            .fontColor(this.zeroNudge || this.isDirty() ? DARK.accentInk : DARK.textSecondary)
+            // v0.59.18：与行模式读数同一套「文字下划线装饰线」外观（同一个视觉出口）。
             .height(18)
-            .border({ width: { bottom: RADIUS.hairline }, color: DARK.lineStrong })
+            .decoration({ type: TextDecorationType.Underline, color: DARK.lineStrong })
             .padding({ left: SPACE.xs, right: SPACE.xs })
             // v0.59.18：与行模式同一套兜底——极端情况自动缩字，不裁字符。
             .maxLines(1)

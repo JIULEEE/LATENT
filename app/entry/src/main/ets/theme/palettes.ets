@@ -62,7 +62,8 @@ export const NEGATIVE: ColorTokens = {
  * 暗袋：中性暖黑 + 安全灯红（v0.59.18）。
  * 用户 2026-11-17 在 `qa_tmp/safelight-v2-preview.html` 四版预览里选定「A 底 + B 强调色」：
  * 底色改走暖灰阶（红紫全部退掉，只留暖调），强调色单独换成本档的安全灯红 `#FF8A70`
- * —— 这是**第一套与其他皮肤 accent 不同**的调色板（负片/校样/灯箱仍共用琥珀 `#E8A33D`）。
+ * —— 这是**第一套与其他皮肤 accent 不同**的调色板（负片仍用琥珀；校样蓝晒靛、灯箱青碧
+ *    在 v0.59.21 各自独立，见各自具名导出）。
  * 旧值（暖红黑 `#0B0709` / 灰玫瑰次字 `#C8969A`）用户判「偏红发紫、太闷太暗」，已整档替换。
  */
 export const SAFELIGHT: ColorTokens = {
@@ -94,7 +95,7 @@ export const SAFELIGHT: ColorTokens = {
   stage: '#0F0F11'
 };
 
-/** 校样：纸面暖白的样张。 */
+/** 校样：纸面暖白的样张；强调色为专属的蓝晒靛（v0.59.21）。 */
 export const PROOF: ColorTokens = {
   bgBase: '#ECE9E2',
   bgSurface: '#F6F3EC',
@@ -104,9 +105,9 @@ export const PROOF: ColorTokens = {
   textPrimary: '#1B1A16',
   textSecondary: '#57544B',
   textTertiary: '#6A665C',
-  accent: '#E8A33D',
-  accentPressed: '#C98528',
-  accentGhost: 'rgba(232,163,61,0.22)',
+  accent: '#7FB3EA',
+  accentPressed: '#5F96D4',
+  accentGhost: 'rgba(127,179,234,0.22)',
   warn: '#A6402F',
   warnText: '#A6402F',
   overlay: 'rgba(26,24,20,0.72)',
@@ -116,7 +117,7 @@ export const PROOF: ColorTokens = {
   glassFill: 'rgba(253,251,246,0.58)',
   glassBorder: 'rgba(26,24,20,0.10)',
   glassFallback: '#ECE9E2',
-  accentInk: '#7C4E0C',
+  accentInk: '#1B4B8F',
   onAccent: '#0B0B0C',
   pillFill: '#1B1A16',
   pillText: '#FDFBF6',
@@ -124,7 +125,7 @@ export const PROOF: ColorTokens = {
   stage: '#0F0F11'
 };
 
-/** 灯箱：冷白观片台。 */
+/** 灯箱：冷白观片台；强调色为专属的青碧（v0.59.21）。 */
 export const LIGHTBOX: ColorTokens = {
   bgBase: '#E7ECF3',
   bgSurface: '#F2F6FB',
@@ -134,9 +135,9 @@ export const LIGHTBOX: ColorTokens = {
   textPrimary: '#131A23',
   textSecondary: '#4C5665',
   textTertiary: '#5C6674',
-  accent: '#E8A33D',
-  accentPressed: '#C98528',
-  accentGhost: 'rgba(232,163,61,0.22)',
+  accent: '#68C7B4',
+  accentPressed: '#4AAC99',
+  accentGhost: 'rgba(104,199,180,0.22)',
   warn: '#B23A28',
   warnText: '#A6402F',
   overlay: 'rgba(19,26,35,0.72)',
@@ -146,7 +147,7 @@ export const LIGHTBOX: ColorTokens = {
   glassFill: 'rgba(252,253,255,0.55)',
   glassBorder: 'rgba(19,26,35,0.10)',
   glassFallback: '#E7ECF3',
-  accentInk: '#8A5A10',
+  accentInk: '#0B6055',
   onAccent: '#0B0B0C',
   pillFill: '#131A23',
   pillText: '#FBFDFF',

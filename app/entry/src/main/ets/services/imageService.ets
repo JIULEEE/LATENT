@@ -10,7 +10,9 @@
  * - 引擎对奇数尺寸不友好，短边（以及缩放后的长边）一律向上取偶；
  * - **绝不放大**：源长边 ≤ 上限时原样用。引擎 `full` 档 = 会话里那份负片的原始分辨率，
  *   在这里缩过的图，导出就永远大不了（真机首跑把 1318×1036 放大成了 1600×1258）；
- * - 像素护栏：默认 **24 MP**（「导入保留原图」默认开）；设置里关掉后按 12 MP 处理。
+ * - 像素护栏：唯一来源是设置页三档（`model/imageBudget#importLimitPixels`）：
+ *   省内存 12 MP / 标准 24 MP / 按原始尺寸 45.4 MP。所有 `prepare*` 的 `maxPixels`
+ *   默认都取 `openPixelBudget()`，页面不得再传写死的 MP 数。
  *   真机实测 24 MP 峰值 2.71 GB 可用，45 MP 会 `VK_ERROR_DEVICE_LOST`。
  */
 import { common } from '@kit.AbilityKit';
@@ -21,7 +23,9 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { hidebug, hilog } from '@kit.PerformanceAnalysisKit';
 import { cropRectFor, fitLongEdgeSize, fitPixelBudgetSize } from '../model/cropMath';
 import {
+  IMPORT_LIMIT_MEMORY,
   IMPORT_LIMIT_PREF_KEY,
+  IMPORT_LIMIT_STANDARD,
   IMPORT_PREFS_STORE,
   importLimitPixels,
   normalizeImportLimit,
@@ -38,7 +42,7 @@ import {
   probeRawFile,
   releasePrepared as releasePreparedNative
 } from './engineService';
-import { isLibRawName, probeVerdict } from '../model/rawGuard';
+import { isLibRawName, probeVerdict, RawWb, normalizeRawWb } from '../model/rawGuard';
 import { isXTransModel } from '../model/xtrans';
 import { ProbeReport, RawProbeReport, TiffPrepareReport } from '../model/types';
 import { beginTempWrite, endTempWrite } from './storageService';
@@ -74,6 +78,13 @@ export interface PreparedImage {
   /** `linear`（16bit 线性光）或 `sdr8`。 */
   dynamicRange: string;
   /**
+   * G9：true = 这份缓冲由 LibRaw 解出（含从 TIFF 路径按内容回退过来的 RAW）。
+   * 只有它为 true 时编辑器才显示「白平衡」；8bit / 真正 16bit TIFF 不显示。
+   */
+  rawSource?: boolean;
+  /** G9：本次解码用的白平衡；temp=0 = 沿用相机白平衡（缺省 / 旧行为）。 */
+  rawWb?: RawWb;
+  /**
    * 非空 = 这次解码有一句必须告诉用户的话（目前只有 RAW 走了半尺寸）。
    * 由导入页在 `createFrom()` 之后 toast，不在解码层直接弹（这里没有 UI 上下文）。
    */
@@ -105,10 +116,16 @@ export interface BorderFit {
   scaled: boolean;
 }
 
-/** 默认会话像素上限（「导入保留原图」关掉时）：12 MP，省内存。 */
-export const OPEN_PIXELS_DEFAULT = 12_000_000;
-/** 高像素会话上限（默认）：真机实测峰值 2.71 GB，45 MP 直接 `VK_ERROR_DEVICE_LOST`。 */
-export const OPEN_PIXELS_HIGH = 24_000_000;
+/**
+ * 默认会话像素上限（「导入保留原图」关掉时）：12 MP，省内存。
+ * G4 起不再写独立魔法数：与设置页「省内存」档共用 `imageBudget` 的同一常量。
+ */
+export const OPEN_PIXELS_DEFAULT = IMPORT_LIMIT_MEMORY;
+/**
+ * 高像素会话上限（默认）：真机实测峰值 2.71 GB，45 MP 直接 `VK_ERROR_DEVICE_LOST`。
+ * 与设置页「标准」档共用同一常量；真正生效的预算由 `openPixelBudget()` 按用户档位给出。
+ */
+export const OPEN_PIXELS_HIGH = IMPORT_LIMIT_STANDARD;
 /**
  * 边框（overscan）会话的像素预算。引擎侧边框要一整张 float32 三通道画布，
  * 24 MP 的会话会让这张画布更大，所以开边框时一律压到 12 MP（设计文档 §1）。
@@ -384,6 +401,47 @@ export async function prepareImageAsync(buffer: ArrayBuffer, maxLongEdge: number
   fitLongEdge(pixelMap, maxLongEdge);
   const downscaled = fitPixelBudget(pixelMap, maxPixels);
   return readOut(pixelMap, sourcePixels, maxPixels, downscaled);
+}
+
+/**
+ * G4 的「按 75% 导入」：先把目标尺寸交给解码器（Image Kit `desiredSize` / sourceSize），
+ * 让它直接解出一张小图，而不是先解全尺寸再 `scaleSync` —— 后者的峰值正是本功能要避开的。
+ *
+ * - `sourcePixels` 仍是源图尺寸（`getImageInfo` 头部读出），供调用方判断有没有缩；
+ * - 解码器不保证 `desiredSize` 精确，实际尺寸大于目标时再补一次等比缩；
+ * - 最后仍走 `fitPixelBudget`，确保目标尺寸无论如何不会突破用户档位。
+ * 只收 Image Kit 能解的格式；RAW / TIFF 由 native 侧的 `maxPixels`/halfSize 负责。
+ */
+export async function prepareImageAtSizeAsync(buffer: ArrayBuffer, targetWidth: number,
+  targetHeight: number, maxPixels: number = openPixelBudget()): Promise<PreparedImage> {
+  if (buffer.byteLength === 0) throw new Error('image buffer detached');
+  if (targetWidth <= 0 || targetHeight <= 0) throw new Error('image size invalid');
+  const source = image.createImageSource(buffer);
+  if (source === undefined) throw new Error('cannot create ImageSource');
+  try {
+    const info = await source.getImageInfo();
+    const sourcePixels = info.size.width * info.size.height;
+    const pixelMap = await source.createPixelMap({
+      desiredPixelFormat: image.PixelMapFormat.RGBA_8888,
+      desiredSize: { width: targetWidth, height: targetHeight }
+    });
+    if (pixelMap === undefined) throw new Error('decode failed');
+    const actual = pixelMap.getImageInfoSync();
+    // 只缩不放：目标尺寸就是上限，解码器四舍五入多给一两个像素时补缩。
+    if (actual.size.width > targetWidth || actual.size.height > targetHeight) {
+      scaleTo(pixelMap, targetWidth, targetHeight);
+    }
+    const downscaled = fitPixelBudget(pixelMap, maxPixels);
+    const out = readOut(pixelMap, sourcePixels, maxPixels, downscaled);
+    logImport(`decode at-size source=${info.size.width}x${info.size.height} ` +
+      `target=${targetWidth}x${targetHeight} actual=${out.width}x${out.height} ` +
+      `budget=${maxPixels} downscaled=${downscaled}`);
+    return out;
+  } finally {
+    source.release().catch(() => {
+      // 释放失败不影响已解码的 PixelMap。
+    });
+  }
 }
 
 /* ------------------------------------------------------------------------- *
@@ -726,7 +784,8 @@ export function isXTransProbe(make: string | undefined, model: string | undefine
  * 其余按 `classifyRawFailure()` 归到四类结局之一（每类一句固定文案 + 一行 `[IMPORT]`）。
  */
 export async function prepareRaw(context: common.UIAbilityContext, rawPath: string,
-  logPath: string, maxPixels: number = openPixelBudget()): Promise<PreparedImage> {
+  logPath: string, maxPixels: number = openPixelBudget(),
+  wb: RawWb = { temp: 0, tint: 0 }): Promise<PreparedImage> {
   const probe = await probeRawFile(rawPath) as RawProbePreflight;
   // 有损 DNG（iPhone ProRAW / Adobe lossy）在 probe 阶段就能判定：Compression(259)=34892
   // 是文件头一手证据。即使 native 的 open_file 失败，这个字段也会带回来；
@@ -752,8 +811,16 @@ export async function prepareRaw(context: common.UIAbilityContext, rawPath: stri
   // 而不是先全解 270MB+545MB 再丢）；`off` 是显式关掉（maxPixels=0 时预算无限）。
   // 这个键取代了 v0.33.0 那个从来没人传、只靠子串匹配的 `"allowHalfSize":false`。
   const halfSize = maxPixels > 0 ? 'auto' : 'off';
+  const wbValue = normalizeRawWb(wb);
+  // 缺省（temp=0 且 tint=0）**不要**把键写进 opts：native 保持 use_camera_wb=1，旧结果逐字节不变。
+  // 只调色调（temp=0, tint≠0）也要下发：native 会在 cam_mul 上只乘绿色增益。
+  const wbJson = (wbValue.temp > 0 || wbValue.tint !== 0)
+    ? `,"wbTemp":${wbValue.temp},"wbTint":${wbValue.tint}` : '';
   const opts = `{"inputGamut":"linear","maxPixels":${maxPixels},"halfSize":"${halfSize}",` +
-    `"previewPath":"${previewPath}"}`;
+    `"previewPath":"${previewPath}"${wbJson}}`;
+  const wbLabel = wbValue.temp > 0 ? `${wbValue.temp}K/${wbValue.tint}`
+    : (wbValue.tint !== 0 ? `camera/${wbValue.tint}` : 'camera');
+  logImport(`raw: decode wb=${wbLabel} path=${rawPath}`);
   const report = await prepareRawNative(rawPath, opts, logPath);
   if (!report.ok) {
     throw new Error(await rawFailureMessage(rawPath, report.reason ?? report.error ?? 'RAW 解码失败'));
@@ -805,7 +872,10 @@ export async function prepareRaw(context: common.UIAbilityContext, rawPath: stri
       nativeToken: token,
       dynamicRange: report.dynamicRange ?? 'linear',
       scaledNote: note,
-      warning: note
+      warning: note,
+      // G9：只有 LibRaw 解出来的缓冲才带这两个字段（编辑器据此显示白平衡控件）。
+      rawSource: true,
+      rawWb: wbValue
     };
   } catch (error) {
     await releaseTokenQuietly(token);

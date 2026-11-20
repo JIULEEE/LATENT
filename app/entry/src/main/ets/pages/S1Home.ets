@@ -26,11 +26,11 @@ import {
   isSupportedImageUri,
   loadImportSource,
   logImport,
-  OPEN_PIXELS_HIGH,
   pickImportUris,
   PreparedImage,
   prepareImage,
   prepareImageAsync,
+  prepareImageAtSizeAsync,
   prepareImported,
   prepareTiff,
   probeDimensions,
@@ -44,14 +44,19 @@ import type { SourceDimensions } from '../services/imageService';
 import type { SourceExif } from '../services/exifReader';
 import { extensionOf, isLibRawName, probeVerdict } from '../model/rawGuard';
 import {
-  IMPORT_LIMIT_MEMORY,
+  clampToEngineSize,
+  ENGINE_MAX_HEIGHT,
+  ENGINE_MAX_PIXELS,
+  ENGINE_MAX_WIDTH,
   importEmptyKind,
+  importLimitLabel,
   importLimitPixels,
   multiImportBudget,
   overRamBudget,
   planImport,
   ramCapNote,
-  ramThresholdMiB
+  ramThresholdMiB,
+  retry75Size
 } from '../model/imageBudget';
 import { ensureResourcesAsync } from '../services/resourceService';
 import type { ResourceDeployReport } from '../services/resourceService';
@@ -107,6 +112,24 @@ interface Imported {
   sourceUri: string;
   /** 原图 APP1 里的拍摄参数；没有 EXIF 时为 null。 */
   sourceExif: SourceExif | null;
+}
+
+/**
+ * 导入预算门的结论（G4）。
+ * - `maxPixels < 0` = 用户取消整批；`0` = 这张被拦下（超引擎上限）；
+ * - `targetWidth/targetHeight > 0` = 用户选了「按 75% 导入」，解码时直接交给
+ *   Image Kit 的 `desiredSize`，避免先解全尺寸再缩。
+ */
+interface BudgetGateResult {
+  maxPixels: number;
+  targetWidth: number;
+  targetHeight: number;
+}
+
+/** ArkTS 要求对象字面量有显式接口：统一从这里构造预算门结论。 */
+function budgetGateResult(maxPixels: number, targetWidth: number = 0,
+  targetHeight: number = 0): BudgetGateResult {
+  return { maxPixels: maxPixels, targetWidth: targetWidth, targetHeight: targetHeight };
 }
 
 /**
@@ -1055,7 +1078,7 @@ export struct S1Home {
     // 失败分开计数：多选时只有「一张都没成」才需要把具体原因说清楚。
     let notImage = 0;
     let readFailed = 0;
-    // 超过引擎上限（24 MP）的张数：缩图不是错，但必须让用户知道。
+    // 超过本次生效档位的张数：缩图不是错，但必须让用户知道。
     let oversized = 0;
     /** 第一张超上限的原图像素数：提示里说具体多少 MP，比只说「超上限」有用。 */
     let oversizePx = 0;
@@ -1095,28 +1118,31 @@ export struct S1Home {
       }
       try {
         // G4：解码前先算内存预算；超引擎上限的图不进解码器（DEVICE_LOST 护栏）。
-        let maxPixels = importLimitPixels(currentImportLimit());
+        let gate = budgetGateResult(importLimitPixels(currentImportLimit()));
         try {
-          maxPixels = await this.budgetGate(path, multi);
+          gate = await this.budgetGate(path, multi);
         } catch (error) {
           logImport(`budget gate failed msg=${error instanceof Error ? error.message : error}`);
         }
-        if (maxPixels < 0) {
+        if (gate.maxPixels < 0) {
           // 取消：文件来源已经拷进 cacheDir 的那份副本没有第二次用途，立刻删。
           cancelled = true;
           discardStaged(context, path);
           logImport(`budget cancelled by user source=${from}`);
           break;
         }
-        if (maxPixels === 0) {
+        if (gate.maxPixels === 0) {
           budgetRejected += 1;
           discardStaged(context, path);
           continue;
         }
-        const imported = await this.decodeOne(path, sourceUri, maxPixels);
+        const maxPixels = gate.maxPixels;
+        const imported = await this.decodeOne(path, sourceUri, maxPixels,
+          gate.targetWidth, gate.targetHeight);
         const note = imported.prepared.scaledNote ?? '';
         if (note.length > 0 && halfNote.length === 0) halfNote = note;
-        if (imported.prepared.sourcePixels > OPEN_PIXELS_HIGH) {
+        // 超出本次实际生效档位才算「被缩过」：按原始尺寸档（45.4 MP）时 24–45 MP 不该报。
+        if (imported.prepared.sourcePixels > maxPixels) {
           oversized += 1;
           if (oversizePx === 0) oversizePx = imported.prepared.sourcePixels;
           logImport(`oversize srcPx=${imported.prepared.sourcePixels} ` +
@@ -1175,7 +1201,8 @@ export struct S1Home {
     }
     // 多选被本机内存压到 12 MP 的张数：没有逐张弹窗，所以结尾必须说一次。
     const capNote = this.ramCapped > 0 ? `，${ramCapNote(this.ramCapped)}` : '';
-    const sizeNote = (oversized > 0 ? '（超 24 MP 的已缩图）' : '') + capNote;
+    const limitLabel = importLimitLabel(currentImportLimit());
+    const sizeNote = (oversized > 0 ? `（超出当前上限 ${limitLabel} 的已缩图）` : '') + capNote;
     // 跳过的（非图片 / 拷不动）也要算进「失败」，否则多选时用户少了一张却看到全绿。
     const bad = failed + notImage + readFailed + budgetRejected;
     if (!multi) {
@@ -1186,7 +1213,7 @@ export struct S1Home {
         // 半尺寸是 RAW 独有的（native 隔行取样），优先说它，因为它决定了成品长边。
         const mp = Math.round(oversizePx / 1_000_000);
         this.showImportNotice(halfNote.length > 0 ? halfNote
-          : `原图 ${mp} MP 超过 24 MP 上限，已缩图导入`);
+          : `原图 ${mp} MP 超过当前上限 ${limitLabel}，已缩图导入`);
       }
       this.drainQueued();
       return;
@@ -1296,46 +1323,128 @@ export struct S1Home {
    * 进编辑器开会话的尺寸；公式估的是那次会话的峰值。内存不够的机型不在这里压，
    * 用户点开那张时就是无预告的大内存会话。内存够的机型（8 GB 起 24 MP 不越线）不受影响。
    */
-  private async budgetGate(path: string, multi: boolean): Promise<number> {
+  private async budgetGate(path: string, multi: boolean): Promise<BudgetGateResult> {
     const limit = importLimitPixels(currentImportLimit());
-    if (this.isTiffUri(path) || isLibRawName(path)) return limit;
+    // RAW / TIFF 走 native 解码：尺寸由 native 头部探测、超预算时自己半尺寸，
+    // Image Kit 的 `desiredSize` 在这里不可用，所以只把用户档位传下去、不弹窗。
+    if (this.isTiffUri(path) || isLibRawName(path)) return budgetGateResult(limit);
     let dims: SourceDimensions;
     try {
       dims = await probeDimensions(path);
     } catch (error) {
       logImport(`probe skipped path=${path} msg=${error instanceof Error ? error.message : error}`);
-      return limit;
+      return budgetGateResult(limit);
     }
     const plan = planImport(dims.width, dims.height, { border: false, bits: 8, limitPixels: limit });
-    if (plan.exceededEngine) {
-      this.showImportNotice(plan.reason);
-      logImport(`budget reject ${dims.width}x${dims.height} limit=${limit}`);
-      return 0;
-    }
     const ramMb = deviceRamMb();
     const threshold = ramThresholdMiB(ramMb);
-    if (!overRamBudget(plan.estPeakMiB, ramMb)) return limit;
-    const gb = (plan.estPeakMiB / 1024).toFixed(1);
-    const secs = plan.estSeconds.toFixed(1);
+    const overRam = overRamBudget(plan.estPeakMiB, ramMb);
+    // 只有「超引擎硬上限」或「预计峰值越过本机内存门槛」才算超预算。
+    // 源图只是超过导入档位时仍按原逻辑自动缩到档位，不打扰用户。
+    if (!plan.exceededEngine && !overRam) return budgetGateResult(limit);
     logImport(`budget over ${dims.width}x${dims.height} est=${plan.estPeakMiB}MiB ` +
-      `threshold=${Math.round(threshold)}MiB ram=${ramMb}MB limit=${limit}`);
+      `threshold=${Math.round(threshold)}MiB ram=${ramMb}MB limit=${limit} ` +
+      `engine=${plan.exceededEngine ? 'over' : 'ok'}`);
+
+    // 多选不逐张弹窗（9 张会弹 9 次）：超引擎上限的跳过，超内存的按 12 MP 压并计数，
+    // 由导入结尾的提示一次说清（与既有行为一致）。
     if (multi) {
+      if (plan.exceededEngine) {
+        this.showImportNotice(plan.reason);
+        logImport(`budget reject ${dims.width}x${dims.height} limit=${limit}`);
+        return budgetGateResult(0);
+      }
       const budget = multiImportBudget(dims.width, dims.height, limit, ramMb);
       if (budget.capped) this.ramCapped += 1;
-      return budget.pixels;
+      return budgetGateResult(budget.pixels);
     }
-    const choice = await this.getUIContext().getPromptAction().showDialog({
-      title: '大图内存预告',
-      message: `这张 ${dims.width}×${dims.height}，预计峰值 ${gb} GB，可能要 ${secs} 秒。`,
-      buttons: [
-        { text: '继续', color: DARK.accentInk },
-        { text: '缩小导入', color: DARK.textSecondary },
-        { text: '取消', color: DARK.textSecondary }
-      ]
-    });
-    if (choice.index === 2) return -1;
-    if (choice.index === 1) return Math.min(limit, IMPORT_LIMIT_MEMORY);
-    return limit;
+
+    // 单张：解码前把「预计内存 / 当前上限 / 75% 后的尺寸与内存」一次说清。
+    const retry = retry75Size(dims.width, dims.height);
+    let retryPlan = planImport(retry.width, retry.height,
+      { border: false, bits: 8, limitPixels: limit });
+    // 75% 后仍可能高于用户档位（例如 48 MP ×0.75 = 27 MP > 标准 24 MP）：
+    // 解码尺寸取「75% 再按档位收一次」的最终值，否则解码器仍会先解一大张。
+    let retryWidth = retry.width;
+    let retryHeight = retry.height;
+    if (retryPlan.scaledTo !== undefined) {
+      retryWidth = retryPlan.scaledTo.width;
+      retryHeight = retryPlan.scaledTo.height;
+    }
+    // 再按引擎三条硬上限夹一次：fitPixelBudgetSize 两边向上取偶，按 45.4 MP 档
+    // 12000×9000 的 75% = 9000×6750 会缩成 7780×5836 = 45,404,080，比 45,400,000
+    // 多 4,080 像素。弹窗显示的是这个尺寸，若直接送解码一定被引擎拦下。
+    // 夹完用最终尺寸重算计划；弹窗预估与「75% 是否可放行」都只认最终尺寸。
+    const retryFit = clampToEngineSize(retryWidth, retryHeight);
+    retryWidth = retryFit.width;
+    retryHeight = retryFit.height;
+    retryPlan = planImport(retryWidth, retryHeight,
+      { border: false, bits: 8, limitPixels: limit });
+    const gb = (plan.estPeakMiB / 1024).toFixed(1);
+    const retryGb = (retryPlan.estPeakMiB / 1024).toFixed(1);
+    const thresholdGb = (threshold / 1024).toFixed(1);
+    const label = importLimitLabel(currentImportLimit());
+    const engineNote = plan.exceededEngine ? '；已超过引擎单帧上限' : '';
+    const message = `这张 ${dims.width}×${dims.height}，预计峰值 ${gb} GB。` +
+      `当前上限：${label}（本机内存门槛 ${thresholdGb} GB${engineNote}）。` +
+      `按 75% 导入为 ${retryWidth}×${retryHeight}，预计峰值 ${retryGb} GB。`;
+    // 按钮按风险分档：
+    // - 超引擎单帧上限：全尺寸必然 DEVICE_LOST，只给「按 75% / 取消」；
+    // - 只是预计峰值越过本机内存门槛：用户仍可自愿按全尺寸继续（旧行为），
+    //   只是默认建议降一档，不能替用户把能力收掉。
+    let continueFull = false;
+    let cancelled = false;
+    if (plan.exceededEngine) {
+      const choice = await this.getUIContext().getPromptAction().showDialog({
+        title: '导入内存预告',
+        message: message,
+        buttons: [
+          { text: '按 75% 导入', color: DARK.accentInk },
+          { text: '取消', color: DARK.textSecondary }
+        ]
+      });
+      // index 0 = 75%，其余（含取消/dismiss）都不进解码器。
+      cancelled = choice.index !== 0;
+    } else {
+      const choice = await this.getUIContext().getPromptAction().showDialog({
+        title: '导入内存预告',
+        message: message,
+        buttons: [
+          { text: '继续导入', color: DARK.accentInk },
+          { text: '按 75% 导入', color: DARK.textSecondary },
+          { text: '取消', color: DARK.textSecondary }
+        ]
+      });
+      // index 0 = 全尺寸继续，1 = 75%，2 / 其它 = 取消。
+      if (choice.index === 0) {
+        continueFull = true;
+      } else if (choice.index !== 1) {
+        cancelled = true;
+      }
+    }
+    if (continueFull) {
+      logImport(`budget continue-full ${dims.width}x${dims.height} ` +
+        `est=${plan.estPeakMiB}MiB limit=${limit}`);
+      return budgetGateResult(limit);
+    }
+    if (cancelled) {
+      logImport(`budget cancelled by user ${dims.width}x${dims.height}`);
+      return budgetGateResult(-1);
+    }
+    logImport(`budget retry75 ${dims.width}x${dims.height} -> ` +
+      `${retryWidth}x${retryHeight} est=${retryPlan.estPeakMiB}MiB limit=${limit}`);
+    // 放行判断只认最终尺寸（与弹窗展示的尺寸一致），不再看 75% 原始尺寸的
+    // exceededEngine —— 那会把弹窗刚承诺的尺寸再拒一次。clampToEngineSize 已保证能过，
+    // 这里按三条边界直接复核，防御未来改动。
+    const retryExceeded = retryWidth > ENGINE_MAX_WIDTH || retryHeight > ENGINE_MAX_HEIGHT ||
+      retryWidth * retryHeight > ENGINE_MAX_PIXELS;
+    if (retryExceeded) {
+      // 75% 后仍超引擎硬上限：绝不能送进解码器（DEVICE_LOST 护栏）。
+      this.showImportNotice('按 75% 后仍超过引擎单帧上限，未导入');
+      logImport(`budget reject75 ${retryWidth}x${retryHeight}`);
+      return budgetGateResult(0);
+    }
+    return budgetGateResult(limit, retryWidth, retryHeight);
   }
 
   /**
@@ -1350,7 +1459,8 @@ export struct S1Home {
    * 存储页的「临时文件」清理必须跳过（M5）。
    */
   private async decodeOne(uri: string, sourceUri: string = uri,
-    maxPixels: number = importLimitPixels(currentImportLimit())): Promise<Imported> {
+    maxPixels: number = importLimitPixels(currentImportLimit()),
+    targetWidth: number = 0, targetHeight: number = 0): Promise<Imported> {
     const context = getContext(this) as common.UIAbilityContext;
     // 来源本身可能已经是 cacheDir 里的中转副本（文件选择器 / 分享都会先 stageIncoming）：
     // 那一份也要在落盘后删掉，否则每次导入都在缓存里留一张原图（M8）。
@@ -1359,7 +1469,16 @@ export struct S1Home {
     try {
       // FR-20b：RAW 与 16bit TIFF 走同一条路——都要先拷进沙箱交给 native 解。
       if (!(this.isTiffUri(uri) || isLibRawName(uri))) {
-        const prepared = await prepareImageAsync(this.readPhoto(uri), 0, maxPixels);
+        // G4：用户选了「按 75% 导入」时把目标尺寸交给解码器（sourceSize），
+        // 避免先解全尺寸再缩；否则沿用原来的全尺寸解码 + 像素预算。
+        const buffer = this.readPhoto(uri);
+        const retry = targetWidth > 0 && targetHeight > 0;
+        const prepared = retry
+          ? await prepareImageAtSizeAsync(buffer, targetWidth, targetHeight, maxPixels)
+          : await prepareImageAsync(buffer, 0, maxPixels);
+        logImport(`decoded srcPx=${prepared.sourcePixels} out=${prepared.width}x${prepared.height} ` +
+          `budget=${prepared.budgetPixels} downscaled=${prepared.downscaled} ` +
+          `retry75=${retry ? 'yes' : 'no'}`);
         const exif = readSourceExif(uri);
         return {
           prepared: prepared, tifPath: '', temps: sourceTemp.length > 0 ? [sourceTemp] : [],
@@ -1374,6 +1493,8 @@ export struct S1Home {
       if (sourceTemp.length > 0) temps.push(sourceTemp);
       try {
         const prepared = await prepareTiff(context, staged, logPath, 'srgb', maxPixels);
+        logImport(`decoded srcPx=${prepared.sourcePixels} out=${prepared.width}x${prepared.height} ` +
+          `budget=${prepared.budgetPixels} downscaled=${prepared.downscaled} retry75=no`);
         // B1：token 交出去了，由 `createFrom` 的 finally 负责 dispose；这里只管中转副本。
         // TIFF/RAW 没有 JPEG APP1，`readSourceExif` 返回空对象 → 不写 sourceExif。
         const exif = readSourceExif(staged);
@@ -1439,6 +1560,9 @@ export struct S1Home {
       // 源图拍摄参数与原始 uri：导出时优先写真值，老项目缺字段即 undefined。
       sourceUri: sourceUri.length > 0 ? sourceUri : undefined,
       sourceExif: sourceExif !== null ? sourceExif : undefined,
+      // G9：只有 LibRaw 解出来的才写 RAW 标记；8bit / 16bit TIFF 保持旧配方形状。
+      sourceRaw: prepared.rawSource === true ? true : undefined,
+      rawWb: prepared.rawSource === true ? prepared.rawWb : undefined,
       createdAt: Date.now(),
       updatedAt: Date.now()
     };
@@ -1552,13 +1676,13 @@ export struct S1Home {
       // 分享/打开方式给的是一次性授权，解码 + 写项目这几步里它随时可能失效。
       const local = this.localizeIncoming(uri);
       // G4：外部打开/分享同样先过预算门，避免 45 MP 直接撞 DEVICE_LOST。
-      let maxPixels = importLimitPixels(currentImportLimit());
+      let gate = budgetGateResult(importLimitPixels(currentImportLimit()));
       try {
-        maxPixels = await this.budgetGate(local, multi);
+        gate = await this.budgetGate(local, multi);
       } catch (error) {
         logImport(`budget gate failed msg=${error instanceof Error ? error.message : error}`);
       }
-      if (maxPixels < 0) {
+      if (gate.maxPixels < 0) {
         // 取消：`localizeIncoming` 拷进 cacheDir 的副本没有第二次用途，立刻删
         // （不是 staged 副本时 `discardStaged` 什么都不做）。
         cancelled = true;
@@ -1566,19 +1690,27 @@ export struct S1Home {
         logImport('budget cancelled by user source=external');
         break;
       }
-      if (maxPixels === 0) {
+      if (gate.maxPixels === 0) {
         failNote = '超过引擎单帧上限，未导入';
         discardStaged(context, local);
         continue;
       }
+      const maxPixels = gate.maxPixels;
       // `stageIncoming` 保留原后缀（`incoming_<ts>.<ext>`），所以 TIFF/RAW 能按名字分流；
       // RAW 不走 Image Kit（只能解出内嵌预览甚至 8×8），直接交给 LibRaw。
       const special = this.isTiffUri(local) || isLibRawName(local);
       const temps: string[] = isStagedCopy(context, local) ? [local] : [];
       try {
+        const retry = !special && gate.targetWidth > 0 && gate.targetHeight > 0;
         const prepared: PreparedImage = special
           ? await prepareImported(context, local, logPath, 'srgb', maxPixels)
-          : await prepareImageAsync(this.readPhoto(local), 0, maxPixels);
+          : retry
+            ? await prepareImageAtSizeAsync(this.readPhoto(local), gate.targetWidth,
+              gate.targetHeight, maxPixels)
+            : await prepareImageAsync(this.readPhoto(local), 0, maxPixels);
+        logImport(`decoded srcPx=${prepared.sourcePixels} out=${prepared.width}x${prepared.height} ` +
+          `budget=${prepared.budgetPixels} downscaled=${prepared.downscaled} ` +
+          `retry75=${retry ? 'yes' : 'no'}`);
         const exif = readSourceExif(local);
         const id = await this.createFrom(prepared, defaultFilm, special ? local : '', temps,
           uri, sourceExifHasData(exif) ? exif : null);
@@ -1786,9 +1918,17 @@ export struct S1Home {
   // -------------------------------------------------------------------------
 
   /**
+   * 卡片图口径（FR-166）：
+   * - 卡片图 = 导入时按源图缩的 `thumb.jpg`，**不反映配方**。批量套配方只写 `recipe.json`，
+   *   不会重生成 `thumb.jpg`（v0.49.1 的缩略图重生成调用点已随批量套配方的旧入口一起删除，v0.56.0）。
+   * - 导出成功后 `EditorVM` 调 `projectStore#savePreview` 更新 `preview.jpg`；只有 `thumbPath`
+   *   为空（老项目 / 缩略图缺失）时，这里才回落到 `previewPath`。
+   *
    * 列表卡片统一用 480 长边的 thumb.jpg（≈0.7MB/张），不再优先 preview.jpg（1600 长边 ≈7.7MB/张）。
    * 为什么够清晰：4 列时单卡最宽 ~90vp ≈300px（3.5 倍屏），480 长边已经绰绰有余；
    * 配合 .syncLoad(false) 由解码线程异步出图，首屏不再被解码卡住。
+   * 注意：不要拿 thumb.jpg 的 480 长边原尺寸解码——50 张 × 675 kB ≈27 MB Graph 是项目库
+   * 50 上限的已知瓶颈；`card()` 里的 `.sourceSize(cardDecodeEdge())` 按真实列宽出图，不能删。
    */
   private cardImage(meta: ProjectMeta): string {
     const path = meta.thumbPath.length > 0 ? meta.thumbPath : meta.previewPath;

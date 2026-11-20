@@ -10,6 +10,7 @@
  */
 import assert from 'node:assert/strict';
 import {
+  clampToEngineSize,
   ENGINE_MAX_HEIGHT,
   ENGINE_MAX_PIXELS,
   ENGINE_MAX_WIDTH,
@@ -27,6 +28,8 @@ import {
   ramCapNote,
   importEmptyKind,
   resolveImportLimit,
+  retry75Size,
+  IMPORT_RETRY_SCALE,
   IMPORT_PREFS_STORE,
   IMPORT_LIMIT_PREF_KEY
 } from './.build/imageBudget.ts';
@@ -122,6 +125,52 @@ assert.deepEqual(tooManyPixels.suggestedHalf, { width: 4000, height: 3000 }); pa
 const edge = planImport(ENGINE_MAX_WIDTH, ENGINE_MAX_HEIGHT, {});
 assert.equal(edge.exceededEngine, ENGINE_MAX_WIDTH * ENGINE_MAX_HEIGHT > ENGINE_MAX_PIXELS);
 passed += 1;
+
+// ---- 5b. G4「按 75% 导入」：长边 ×0.75、两边取偶、面积 ≈56.25%，且 75% 计划必须能过预算 ----
+assert.equal(IMPORT_RETRY_SCALE, 0.75); passed += 1;
+assert.deepEqual(retry75Size(4000, 3000), { width: 3000, height: 2250 }); passed += 1;
+// 6001×4001 ×0.75 = 4500.75/3000.75 → 向上取偶 4502/3002。
+assert.deepEqual(retry75Size(6001, 4001), { width: 4502, height: 3002 }); passed += 1;
+assert.deepEqual(retry75Size(1, 1), { width: 2, height: 2 }); passed += 1;
+const r75 = retry75Size(8000, 6000);
+ok('75% area = 56.25%', Math.abs(r75.width * r75.height / (8000 * 6000) - 0.5625) < 0.002);
+const over = planImport(8000, 6000, { limitPixels: ENGINE_MAX_PIXELS });
+const over75 = planImport(r75.width, r75.height, { limitPixels: ENGINE_MAX_PIXELS });
+ok('48MP source exceeds engine, 75% fits', over.exceededEngine && !over75.exceededEngine);
+near('75% peak < source peak', over75.estPeakMiB, estimatePeakMiB(r75.width, r75.height), 0.0001);
+ok('75% peak decreases', over75.estPeakMiB < over.estPeakMiB);
+
+// ---- 5c. 75% 结果再夹引擎硬上限：fitPixelBudgetSize 向上取偶的溢出必须削掉 ----
+// 真机 0.59.29：12000×9000 按原始尺寸导入 → 75% = 9000×6750 → 预算缩到
+// 7780×5836 = 45,404,080，比 ENGINE_MAX_PIXELS 多 4,080，弹窗承诺的尺寸却被拒绝。
+const withinEngine = (s) => s.width <= ENGINE_MAX_WIDTH && s.height <= ENGINE_MAX_HEIGHT &&
+  s.width * s.height <= ENGINE_MAX_PIXELS;
+const aspectOk = (s, ratio) => Math.abs((s.width / s.height) / ratio - 1) < 0.005;
+
+for (const [w, h, tag] of [[12000, 9000, '12000x9000'], [9000, 6750, '9000x6750']]) {
+  const c = clampToEngineSize(w, h);
+  ok(`clamp ${tag} within all caps: ${c.width}x${c.height}`, withinEngine(c));
+  ok(`clamp ${tag} both dims even`, c.width % 2 === 0 && c.height % 2 === 0);
+  ok(`clamp ${tag} keeps >99% of 45.4MP (${c.width * c.height})`,
+    c.width * c.height > ENGINE_MAX_PIXELS * 0.99);
+  ok(`clamp ${tag} keeps 4:3 within 0.5%`, aspectOk(c, 4 / 3));
+}
+const raw75 = retry75Size(12000, 9000);
+ok('retry75(12000,9000) = 9000x6750', raw75.width === 9000 && raw75.height === 6750);
+const plan75 = planImport(raw75.width, raw75.height, { limitPixels: ENGINE_MAX_PIXELS });
+ok('pre-clamp 75% scaledTo overshoots 45.4MP by 4080',
+  plan75.scaledTo.width * plan75.scaledTo.height === 45_404_080);
+const fixed75 = clampToEngineSize(plan75.scaledTo.width, plan75.scaledTo.height);
+ok(`clamp fixes 7780x5836 -> ${fixed75.width}x${fixed75.height}`, withinEngine(fixed75));
+ok('clamped 75% still >99% of 45.4MP', fixed75.width * fixed75.height > ENGINE_MAX_PIXELS * 0.99);
+// 已在限内：原样返回（不取偶、不放大）。
+assert.deepEqual(clampToEngineSize(4000, 3000), { width: 4000, height: 3000 }); passed += 1;
+// 边长正好在上限、像素 151 MP：三条上限都要收。
+const dimCapped = clampToEngineSize(ENGINE_MAX_WIDTH, ENGINE_MAX_HEIGHT);
+ok(`clamp ${ENGINE_MAX_WIDTH}x${ENGINE_MAX_HEIGHT} within all caps`,
+  withinEngine(dimCapped));
+ok('clamp does not enlarge', dimCapped.width <= ENGINE_MAX_WIDTH &&
+  dimCapped.height <= ENGINE_MAX_HEIGHT);
 
 // ---- 6. v0.55.0 设备内存：MemTotal(KB) -> MB，异常读数回落 4096 ----
 assert.equal(ramMbFromKb(11_712_000), 11438); passed += 1;      // 12 GB 机型的典型 MemTotal

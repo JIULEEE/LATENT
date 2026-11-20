@@ -104,8 +104,8 @@ export struct S6Settings {
   @Param showBack: boolean = false;
 
   pageTransition() {
-    PageTransitionEnter({ duration: 250, curve: pageCurve() }).opacity(0);
-    PageTransitionExit({ duration: 250, curve: pageCurve() }).opacity(0);
+    PageTransitionEnter({ duration: 320, curve: pageCurve() }).opacity(0);
+    PageTransitionExit({ duration: 320, curve: pageCurve() }).opacity(0);
   }
   /**
    * 「存储与清理」入口行的版本号（v0.15.3）：存储页清完会写 `AppStorage.storageRev`，

@@ -31,8 +31,8 @@ struct PrivacyPage {
 
   // AGENTS §1.4：每个 @Entry 页都必须挂统一淡入淡出转场。
   pageTransition() {
-    PageTransitionEnter({ duration: 250, curve: pageCurve() }).opacity(0);
-    PageTransitionExit({ duration: 250, curve: pageCurve() }).opacity(0)
+    PageTransitionEnter({ duration: 320, curve: pageCurve() }).opacity(0);
+    PageTransitionExit({ duration: 320, curve: pageCurve() }).opacity(0)
       .onExit((type: RouteType, progress: number) => {
         if (progress <= 0) console.info(`[MOTION] exit PrivacyPage start t=${Date.now()}`);
         if (progress >= 1) console.info(`[MOTION] exit PrivacyPage end t=${Date.now()}`);

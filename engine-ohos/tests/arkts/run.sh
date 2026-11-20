@@ -279,3 +279,12 @@ node --experimental-strip-types --no-warnings palette.test.mjs
 # 测试文件自己把 model/*.ets 拷成 .build/*.ts 并补扩展名，不依赖上面的拷贝顺序。
 echo "==> node sourceDirect.test.mjs"
 node --experimental-strip-types --no-warnings sourceDirect.test.mjs
+
+# ---- v0.59.31 配方页题材分类：官方 33 条 id→题材显式映射 + 「我的配方」名称兜底 ----
+cp "${SRC}/presetCategory.ets" "${BUILD}/presetCategory.ts"
+echo "==> node ${BUILD}/presetCategory.ts"
+node --experimental-strip-types --no-warnings presetCategory.test.mjs
+
+# ---- v0.59.32 编辑器系统返回键：页内浮层开着时先关浮层。读源码 + 花括号配对截 onBackPress() ----
+echo "==> node editorBackKeys.test.mjs"
+node --experimental-strip-types --no-warnings editorBackKeys.test.mjs
