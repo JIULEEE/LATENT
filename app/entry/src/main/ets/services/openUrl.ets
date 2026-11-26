@@ -26,8 +26,8 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 const TAG = 'LatentOpenUrl';
 const DOMAIN = 0xA100;
 
-/** 打不开时的统一文案（页面行内提示与 toast 共用，避免两处写不一样）。 */
-export const OPEN_URL_FAILED: string = '未能打开浏览器，请检查系统默认浏览器设置';
+/** 打不开时的统一文案（toast 提示）。 */
+const OPEN_URL_FAILED: string = '未能打开浏览器，请检查系统默认浏览器设置';
 
 /**
  * 只放行 http(s)：`uri` 为空或写错 scheme 时隐式 want 必然匹配失败，

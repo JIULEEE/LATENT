@@ -226,13 +226,6 @@ function firstAvailableBwFilm(): string {
   return '';
 }
 
-export function isBwFilm(filmId: string): boolean {
-  for (const film of ALL_FILMS) {
-    if (film.id === filmId) return film.kind === 'bw-negative';
-  }
-  return false;
-}
-
 export function filmOf(filmId: string): FilmStock | null {
   for (const film of ALL_FILMS) {
     if (film.id === filmId) return film;

@@ -82,6 +82,7 @@
 uitest dumpLayout 为准（AGENTS §1.1 验收方式）。
 """
 
+import json
 import os
 import re
 import sys
@@ -1231,6 +1232,92 @@ def check_palettes(root, results):
                         % (len(COLOR_FIELDS), len(PALETTE_PAIRS))))
 
 
+PERMISSION_API_MARKERS = {
+    'ohos.permission.VIBRATE': ('vibrator',),
+    'ohos.permission.DETECT_GESTURE': ('holdingHandChanged',),
+}
+
+
+def _strip_json5_comments(text):
+    out = []
+    in_str = False
+    esc = False
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if esc:
+                esc = False
+            elif c == '\\':
+                esc = True
+            elif c == '"':
+                in_str = False
+            i += 1
+        else:
+            if c == '"':
+                in_str = True
+                out.append(c)
+                i += 1
+            elif c == '/' and i + 1 < n and text[i + 1] == '/':
+                while i < n and text[i] != '\n':
+                    i += 1
+            else:
+                out.append(c)
+                i += 1
+    return ''.join(out)
+
+
+def _active_ets_blob(files):
+    chunks = []
+    for lines in files.values():
+        for line in lines:
+            if not is_comment(line):
+                chunks.append(line)
+    return '\n'.join(chunks)
+
+
+def check_main_pages_reachability(root, files, results):
+    """rule 22：main_pages.json 里的每个页面（S0Splash 除外）必须在 ets/ 中有可达引用。"""
+    rel = 'app/entry/src/main/resources/base/profile/main_pages.json'
+    path = os.path.join(root, *rel.split('/'))
+    if not os.path.isfile(path):
+        return
+    with open(path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    blob = _active_ets_blob(files)
+    for page in data.get('src', []):
+        if page == 'pages/S0Splash':
+            continue
+        if ("'%s'" % page) not in blob and ('"%s"' % page) not in blob:
+            results.append(('FAIL', '页面可达性', rel, 0,
+                            '%s 未在 ets/ 中被 pushUrl/replaceUrl 或路由字符串引用' % page))
+
+
+def check_module_permissions(root, files, results):
+    """rule 23：module.json5 声明的每个权限必须在 ets/ 中有对应活跃 API 调用。"""
+    rel = 'app/entry/src/main/module.json5'
+    path = os.path.join(root, *rel.split('/'))
+    if not os.path.isfile(path):
+        return
+    with open(path, 'r', encoding='utf-8') as f:
+        data = json.loads(_strip_json5_comments(f.read()))
+    blob = _active_ets_blob(files)
+    perms = data.get('module', {}).get('requestPermissions', [])
+    for item in perms:
+        name = item.get('name', '')
+        markers = PERMISSION_API_MARKERS.get(name)
+        if markers is None:
+            results.append(('WARN', '权限可达性', rel, 0,
+                            '%s 未在 PERMISSION_API_MARKERS 登记对应 API' % name))
+            continue
+        if not any(m in blob for m in markers):
+            results.append(('FAIL', '权限可达性', rel, 0,
+                            '%s 未在 ets/ 中找到对应 API 调用（%s）'
+                            % (name, ', '.join(markers))))
+
+
 def check_module_dark_consts(fname, lines, results):
     """rule 18：模块级 const 绑定 DARK.* 会冻结加载时皮肤，改为函数。"""
     for li, line in enumerate(lines):
@@ -1266,6 +1353,8 @@ def analyze(root):
             check_hardcoded_dark_bg(fname, lines, results)
     check_palettes(root, results)
     check_badge_ring(root, results)
+    check_main_pages_reachability(root, files, results)
+    check_module_permissions(root, files, results)
     return results, len(files)
 
 

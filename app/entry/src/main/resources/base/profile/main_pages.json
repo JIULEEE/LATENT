@@ -1,11 +1,9 @@
 {
   "src": [
     "pages/S0Splash",
-    "pages/PrivacyPage",
     "pages/OnboardingPage",
     "pages/MainPage",
     "pages/S2Editor",
-    "pages/SettingsPage",
     "pages/DiagnosticsPage",
     "pages/SampleMatrixPage",
     "pages/AboutPage",

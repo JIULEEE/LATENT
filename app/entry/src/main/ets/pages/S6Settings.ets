@@ -95,13 +95,6 @@ const SETTINGS_ROW_HEIGHT = 48;
 export struct S6Settings {
   /** 压栈页 SettingsPage 自带「← 设置」顶栏，这里关掉内部的标题行。 */
   @Param showHeader: boolean = true;
-  /**
-   * 玻璃条自带的返回键（R10）。
-   * 为什么要有这个参数：同一条玻璃条在两个宿主里要求相反——MainPage 的 Tab 里是**一级页**，
-   * 返回键必须藏（`false`）；SettingsPage 是路由压栈页，返回键是唯一的退出入口（`true`）。
-   * 之前在页面里把 hideBackButton 写死成 true，逼得 SettingsPage 自己画了一条假玻璃顶栏。
-   */
-  @Param showBack: boolean = false;
 
   pageTransition() {
     PageTransitionEnter({ duration: 320, curve: pageCurve() }).opacity(0);
@@ -1089,8 +1082,7 @@ export struct S6Settings {
     }
     .mode(NavigationMode.Stack)
     .titleMode(HdsNavigationTitleMode.MINI)
-    // R10：Tab 里是一级页（藏返回键）；SettingsPage 压栈时要给返回入口（showBack）。
-    .hideBackButton(!this.showBack)
+    .hideBackButton(true)
     .titleBar(glassTitleBar('设置', 'v' + this.version, this.hasImmersive))
     // v0.27.0：同首页/市场，不再让 HDS 把状态栏高度算两遍（顶部那条空带）。
     .ignoreLayoutSafeArea(GLASS_SAFE_AREA_TYPES, GLASS_SAFE_AREA_EDGES)

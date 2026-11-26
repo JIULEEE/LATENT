@@ -12,7 +12,7 @@ import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { DARK } from './tokens';
 import type { ColorTokens, LiveTokens } from './tokens';
-import { paletteOf, THEME_META, THEME_ORDER } from './palettes';
+import { paletteOf, THEME_META } from './palettes';
 import type { ThemeId } from './palettes';
 
 /** AppStorage 键：当前皮肤 id；rev 每次切换自增，页面靠它触发刷新。 */
@@ -82,21 +82,6 @@ export function isDarkTheme(id: ThemeId): boolean {
     }
   }
   return true;
-}
-
-/** 展示名（未知值回落负片）。 */
-export function themeName(id: ThemeId): string {
-  for (let i = 0; i < THEME_META.length; i++) {
-    if (THEME_META[i].id === id) {
-      return THEME_META[i].name;
-    }
-  }
-  return THEME_META[0].name;
-}
-
-/** 皮肤顺序（返回副本，调用方改不到常量表）。 */
-export function themeOrder(): ThemeId[] {
-  return THEME_ORDER.slice();
 }
 
 /** 读偏好：没存过 / 读坏 / 读失败一律回落负片。 */

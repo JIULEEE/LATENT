@@ -10,7 +10,6 @@
 export const engineInit: (resourcesDir: string) => string;
 export const engineStatus: () => string;
 export const engineCapabilities: () => string;
-export const renderSample: (rgba: ArrayBuffer, width: number, height: number, logPath: string, paramsJson?: string) => string;
 export const memoryReport: () => string;
 export const exportLog: (targetPath: string) => number;
 
@@ -63,8 +62,6 @@ export const cancelRender: (token: string) => string;
  * 零拷贝交出来；没有帧时返回 null。取走之后同一帧不会再给第二次。
  */
 export const takeFrame: (token: string) => ArrayBuffer | null;
-/** 当前内存帧的尺寸（无帧时 width/height/bytes 全 0）。 */
-export const frameSize: (token: string) => string;
 export const closeSession: (token: string) => string;
 /**
  * v0.49.2：显式归还引擎空闲显存池，返回 `{ok, freed_bytes, ms}`。
@@ -154,7 +151,6 @@ declare const latent: {
   engineInit: typeof engineInit;
   engineStatus: typeof engineStatus;
   engineCapabilities: typeof engineCapabilities;
-  renderSample: typeof renderSample;
   memoryReport: typeof memoryReport;
   exportLog: typeof exportLog;
   openSession: typeof openSession;
@@ -165,7 +161,6 @@ declare const latent: {
   renderProgress: typeof renderProgress;
   cancelRender: typeof cancelRender;
   takeFrame: typeof takeFrame;
-  frameSize: typeof frameSize;
   closeSession: typeof closeSession;
   trimPool: typeof trimPool;
   solve: typeof solve;

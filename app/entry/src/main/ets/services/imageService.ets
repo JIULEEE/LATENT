@@ -23,7 +23,6 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { hidebug, hilog } from '@kit.PerformanceAnalysisKit';
 import { cropRectFor, fitLongEdgeSize, fitPixelBudgetSize } from '../model/cropMath';
 import {
-  IMPORT_LIMIT_MEMORY,
   IMPORT_LIMIT_PREF_KEY,
   IMPORT_LIMIT_STANDARD,
   IMPORT_PREFS_STORE,
@@ -116,11 +115,6 @@ export interface BorderFit {
   scaled: boolean;
 }
 
-/**
- * 默认会话像素上限（「导入保留原图」关掉时）：12 MP，省内存。
- * G4 起不再写独立魔法数：与设置页「省内存」档共用 `imageBudget` 的同一常量。
- */
-export const OPEN_PIXELS_DEFAULT = IMPORT_LIMIT_MEMORY;
 /**
  * 高像素会话上限（默认）：真机实测峰值 2.71 GB，45 MP 直接 `VK_ERROR_DEVICE_LOST`。
  * 与设置页「标准」档共用同一常量；真正生效的预算由 `openPixelBudget()` 按用户档位给出。
@@ -476,11 +470,6 @@ function untrackPrepared(token: string): void {
   logImport(`prepared -1 live=${preparedLive} tokenLen=${token.length}`);
 }
 
-/** 当前未归还的 native 槽数量（诊断/测试用；正常情况下任何时刻 ≤ 正在导入的批数）。 */
-export function preparedLiveCount(): number {
-  return preparedLive;
-}
-
 /**
  * 归还 native 槽（失败路径专用）：native 侧已经不在时也当成功——上层要的是「不泄漏」。
  */
@@ -631,11 +620,6 @@ function extOf(uri: string): string {
   if (dot < 0 || path.length - dot > 6) return '.img';
   const ext = path.substring(dot).toLowerCase();
   return /^\.[a-z0-9]+$/.test(ext) ? ext : '.img';
-}
-
-/** 文件头探测：能不能进、为什么不能进（reason 原文直接给用户看）。 */
-export async function probeTiff(path: string): Promise<ProbeReport> {
-  return probeImageFile(path);
 }
 
 /**

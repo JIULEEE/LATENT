@@ -416,178 +416,6 @@ napi_value EngineCapabilities(napi_env env, napi_callback_info) {
     return make_string(env, caps ? caps : "{}");
 }
 
-// renderSample(rgba, width, height, logPath, paramsJson) -> JSON.
-//
-// `rgba` is the tightly packed RGBA_8888 ArrayBuffer produced by ImageKit on
-// the ArkTS side. It is converted to linear float32 here (sRGB EOTF, alpha
-// dropped), which is exactly what `spk_open` expects.
-//
-// `paramsJson` is the flat spk_open parameter object built by engineService
-// (`{"film_stock":..,"print_stock":..,"preview_long_edge":..,..}`). It is passed
-// through verbatim so the UI can switch stock without a second native entry
-// point; a missing 5th argument keeps the M1 defaults.
-napi_value RenderSample(napi_env env, napi_callback_info info) {
-    size_t argc = 5;
-    napi_value args[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    if (argc < 4) {
-        return make_string(env,
-            "{\"ok\":false,\"error\":\"renderSample(rgba, width, height, logPath[, paramsJson]) requires 4 arguments\"}");
-    }
-
-    bool is_buffer = false;
-    napi_is_arraybuffer(env, args[0], &is_buffer);
-    void* raw = nullptr;
-    size_t bytes = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    if (!is_buffer ||
-        napi_get_arraybuffer_info(env, args[0], &raw, &bytes) != napi_ok ||
-        napi_get_value_uint32(env, args[1], &width) != napi_ok ||
-        napi_get_value_uint32(env, args[2], &height) != napi_ok) {
-        return make_string(env, "{\"ok\":false,\"error\":\"argument 1 must be an RGBA ArrayBuffer\"}");
-    }
-    const std::string log_path = get_string_arg(env, args[3]);
-    if (!is_ascii_path(log_path) || width == 0 || height == 0) {
-        return make_string(env,
-            "{\"ok\":false,\"error\":\"logPath must be ASCII; width/height must be positive\"}");
-    }
-    const size_t need = size_t(width) * height * 4;
-    if (bytes < need) {
-        return make_string(env, "{\"ok\":false,\"error\":\"RGBA buffer is shorter than width*height*4\"}");
-    }
-
-    // One line of JSON, ASCII only: the engine parses it as UTF-8 and the log
-    // file keeps `[ms] tag: detail` one-line format.
-    std::string params =
-        "{\"input_color_space\":\"sRGB\",\"output_color_space\":\"sRGB\","
-        "\"film_stock\":\"kodak_portra_400\",\"print_stock\":\"kodak_portra_endura\","
-        "\"preview_long_edge\":1600}";
-    if (argc >= 5) {
-        const std::string given = get_string_arg(env, args[4]);
-        if (!given.empty()) {
-            if (given.front() != '{' || !is_ascii_path(given) ||
-                given.find('\n') != std::string::npos) {
-                return make_string(env,
-                    "{\"ok\":false,\"stage\":\"args\",\"error\":\"paramsJson must be one ASCII line of JSON\"}");
-            }
-            params = given;
-        }
-    }
-
-    // v0.49.2 / P-A：转换要拿持久缓冲锁，而下面的引擎调用要拿 `g_mu`。
-    // 两把锁的顺序统一为「先缓冲锁、后 g_mu」（openSession 同序），否则与持有
-    // `g_mu` 再等缓冲锁的路径会死锁。先在短临界区里确认引擎在，避免白转一遍。
-    {
-        std::lock_guard<std::mutex> guard(g_mu);
-        if (g_engine == nullptr) {
-            return make_string(env, "{\"ok\":false,\"error\":\"engine not initialised\"}");
-        }
-    }
-    const double start = now_ms();
-
-    // sRGB EOTF, not 2.2. The engine's input space is linear float32 RGB.
-    // v0.47.4: 256-entry LUT + row-banded threads (was 48 M std::pow = 1.6 s).
-    // v0.49.2: 持久缓冲复用；alloc_ms（分配/清零）与 fill_ms（纯转换）分开计时。
-    LinearLease linear(size_t(width) * height * 3);
-    const double t_fill0 = now_ms();
-    const int convert_threads =
-        latent_srgb::rgba8_to_linear_into(raw, width, height, linear.data());
-    const double fill_ms = now_ms() - t_fill0;
-    const double convert_ms = linear.alloc_ms() + fill_ms;
-
-    std::lock_guard<std::mutex> lock(g_mu);
-    if (g_engine == nullptr) {
-        return make_string(env, "{\"ok\":false,\"error\":\"engine not initialised\"}");
-    }
-
-    std::FILE* log = std::fopen(log_path.c_str(), "a");
-    g_last_log_path = log_path;
-    log_line(log, start, "render", "start input=%ux%u (%zu bytes)", width, height, bytes);
-    log_line(log, start, "convert",
-             "RGBA8 -> linear f32 in %.1f ms (alloc_ms=%.1f fill_ms=%.1f) px=%zu threads=%d reuse=%d",
-             convert_ms, linear.alloc_ms(), fill_ms, size_t(width) * height, convert_threads,
-             linear.reused() ? 1 : 0);
-
-    spk_image image{linear.data(), width, height, 3};
-    log_line(log, start, "params", "%s", params.c_str());
-
-    char* open_json = nullptr;
-    const double t_open0 = now_ms();
-    spk_session* session = spk_open(g_engine, &image, params.c_str(), &open_json);
-    const double open_ms = now_ms() - t_open0;
-    if (session == nullptr) {
-        const std::string error = engine_error(g_engine);
-        log_line(log, start, "spk_open", "FAILED in %.1f ms: %s", open_ms, error.c_str());
-        if (open_json) spk_string_free(open_json);
-        if (log) std::fclose(log);
-        return make_string(env, "{\"ok\":false,\"stage\":\"open\",\"error\":\"" +
-                                    json_escape(error) + "\"}");
-    }
-    log_line(log, start, "spk_open", "OK in %.1f ms", open_ms);
-    if (open_json) spk_string_free(open_json);
-
-    spk_result result{};
-    const double t_render0 = now_ms();
-    const spk_status st = spk_render(session, "live", &result);
-    const double wall_ms = now_ms() - t_render0;
-    if (st != SPK_OK) {
-        const std::string error = engine_error(g_engine);
-        log_line(log, start, "spk_render", "FAILED status=%d in %.1f ms: %s", int(st), wall_ms,
-                 error.c_str());
-        spk_session_release(session);
-        if (log) std::fclose(log);
-        return make_string(env, "{\"ok\":false,\"stage\":\"render\",\"status\":" +
-                                    std::to_string(int(st)) + ",\"error\":\"" +
-                                    json_escape(error) + "\"}");
-    }
-
-    const uint32_t rw = result.width;
-    const uint32_t rh = result.height;
-    const uint32_t stride = result.row_stride_px > 0 ? result.row_stride_px : rw;
-    const double result_ms = result.elapsed_ms;
-    const int reprint = int(result.reprint);
-    log_line(log, start, "render", "engine %.1f ms wall %.1f ms result=%ux%u stride=%u",
-             result_ms, wall_ms, rw, rh, stride);
-
-    // RGBA16 -> RGBA8 by row, honoring row_stride_px (which may exceed width).
-    // ★ 走同一支核：`renderSample` 是诊断页用的，不带调色参数，因此永远是中性
-    //   路径（输出与 v0.34.x 逐字节相同）；带调色的路径是 `render` / `regrade`。
-    std::vector<unsigned char> rgba8(size_t(rw) * rh * 4);
-    latent_grade::rgba16_to_rgba8(result.rgba16, stride, rw, rh, latent_grade::Grade(),
-                                  rgba8.data());
-    const std::string rgba_path = log_path + ".rgba";
-    bool wrote_pixels = false;
-    {
-        std::ofstream out(rgba_path, std::ios::binary | std::ios::trunc);
-        if (out) {
-            out.write(reinterpret_cast<const char*>(rgba8.data()),
-                      std::streamsize(rgba8.size()));
-            wrote_pixels = static_cast<bool>(out);
-        }
-    }
-    log_line(log, start, "pixels", "%s (%ux%u RGBA8) %s", rgba_path.c_str(), rw, rh,
-             wrote_pixels ? "written" : "WRITE FAILED");
-
-    const char* mem = spk_memory_report(g_engine);
-    const uint64_t total_bytes = json_u64(mem, "\"total_bytes\"");
-    log_line(log, start, "RENDER OK", "tier=live %ux%u %.1fms pool=%llu", rw, rh,
-             result_ms, static_cast<unsigned long long>(total_bytes));
-
-    spk_result_free(&result);
-    spk_session_release(session);
-
-    if (log) std::fclose(log);
-
-    return make_string(env, fmt_string(
-                  "{\"ok\":true,\"tier\":\"live\",\"width\":%u,\"height\":%u,"
-                  "\"elapsed_ms\":%.1f,\"reprint\":%d,\"total_bytes\":%llu,"
-                  "\"rgba_path\":\"%s\",\"log_path\":\"%s\"}",
-                  rw, rh, result_ms, reprint,
-                  static_cast<unsigned long long>(total_bytes),
-                  json_escape(rgba_path).c_str(), json_escape(log_path).c_str()));
-}
-
 // ---------------------------------------------------------------------------
 // Session API (M2b).
 //
@@ -2071,23 +1899,6 @@ napi_value TakeFrame(napi_env env, napi_callback_info info) {
     return ab;
 }
 
-napi_value FrameSize(napi_env env, napi_callback_info info) {
-    // `{width, height}` of the frame currently held in memory (0,0 = none).
-    size_t argc = 1;
-    napi_value args[1] = {nullptr};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    if (argc < 1) return make_string(env, "{\"ok\":false,\"error\":\"frameSize(token)\"}");
-    const std::string token = get_string_arg(env, args[0]);
-    std::lock_guard<std::mutex> lock(g_mu);
-    auto it = g_sessions.find(token);
-    if (it == g_sessions.end()) {
-        return make_string(env, "{\"ok\":false,\"stage\":\"session\"}");
-    }
-    return make_string(env, fmt_string("{\"ok\":true,\"width\":%u,\"height\":%u,\"bytes\":%zu}",
-                                       it->second.frame_w, it->second.frame_h,
-                                       it->second.frame8.size()));
-}
-
 napi_value CloseSession(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
@@ -2608,7 +2419,6 @@ napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"engineInit", nullptr, EngineInit, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"engineStatus", nullptr, EngineStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"renderSample", nullptr, RenderSample, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"openSession", nullptr, OpenSession, nullptr, nullptr, nullptr, napi_default, nullptr},
         // M6 / FR-20：16bit TIFF 输入（自写解码 + 不经 8bit 中间态）
         {"probeImage", nullptr, ProbeImage, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -2633,7 +2443,6 @@ napi_value Init(napi_env env, napi_value exports) {
         {"cancelRender", nullptr, CancelRender, nullptr, nullptr, nullptr, napi_default, nullptr},
         // v0.54.1 / B3：live 帧零拷贝回传（配合 render 的第 9 个参数 inMemory）
         {"takeFrame", nullptr, TakeFrame, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"frameSize", nullptr, FrameSize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"closeSession", nullptr, CloseSession, nullptr, nullptr, nullptr, napi_default, nullptr},
         // v0.49.2 / P-C：离场显式归还空闲显存池（保留池策略的配套）
         {"trimPool", nullptr, TrimPool, nullptr, nullptr, nullptr, napi_default, nullptr},

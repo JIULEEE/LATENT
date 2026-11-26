@@ -59,21 +59,3 @@ export function shootChipsOf(index: number): string[] {
   const i = index >= 0 && index < SHOOT_CATEGORIES.length ? index : 0;
   return SHOOT_CATEGORIES[i].chips;
 }
-
-/** chip → 所属类别下标；空 chip 的类别（背印/旋转/裁切）用类别名本身也能反查。 */
-export function shootCategoryOfChip(chip: string): number {
-  for (let i = 0; i < SHOOT_CATEGORIES.length; i++) {
-    if (SHOOT_CATEGORIES[i].label === chip) return i;
-    const chips = SHOOT_CATEGORIES[i].chips;
-    for (let k = 0; k < chips.length; k++) {
-      if (chips[k] === chip) return i;
-    }
-  }
-  return 0;
-}
-
-/** 切到某类别时默认选中的参数（= 该类别第一颗 chip）。 */
-export function shootFirstChipOf(index: number): string {
-  const chips = shootChipsOf(index);
-  return chips.length > 0 ? chips[0] : '';
-}

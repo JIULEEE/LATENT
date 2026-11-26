@@ -1874,12 +1874,6 @@ struct S2Editor {
     }
   }
 
-  /** 顶栏尺寸行：首帧未到时显示 `—`，不要写 `0×0`。 */
-  private dimensionLabel(): string {
-    if (this.vm.width <= 0 || this.vm.height <= 0) return '—';
-    return formatDimension(this.vm.width, this.vm.height);
-  }
-
   /** 图库 URI / 项目内文件路径 → ArrayBuffer。 */
   private readPhoto(uri: string): ArrayBuffer {
     const file = fs.openSync(uri, fs.OpenMode.READ_ONLY);
@@ -1903,11 +1897,6 @@ struct S2Editor {
   /** 设计文档 ST6：超过 1.5 GB 只把 pool 读数染色 + 加一行字，不弹 toast。 */
   private memoryHigh(): boolean {
     return this.vm.totalBytes > 1.5 * 1024 * 1024 * 1024;
-  }
-
-  private signed(value: number): string {
-    const rounded = Math.round(value);
-    return rounded > 0 ? `+${rounded}` : `${rounded}`;
   }
 
   // -------------------------------------------------------------------------
@@ -2887,11 +2876,6 @@ struct S2Editor {
     return { left: box.x, top: box.y, right: box.x + box.w, bottom: box.y + box.h };
   }
 
-  /** v0.45.0 / FR-129：构图拆成两个独立类别，「裁切」本身就是类别。 */
-  private isComposePage(): boolean {
-    return this.activeTab === 2 && (this.deckChip === CHIP_CROP || this.deckChip === CHIP_ROTATE);
-  }
-
   /** v0.46.0 / FR-131：裁切改为内联，选中「裁切」类别即挂载四角手柄。
    *  v0.56.0 / A2：透视类别复用同一覆盖层（`CROP_MODE_KEYSTONE`），只是画四边形。
    *  不把 `frameReady()` 写进判据：模拟器无 Vulkan 时也要能验证手柄几何与拖动契约。 */
@@ -3805,48 +3789,6 @@ struct S2Editor {
    *   同一方法两个 `@Builder` → 编译告警 `S2Editor.ets:1860:3 Duplicate '@Builder' decorators
    *   for method are not allowed`，已删除。
    */
-  @Builder
-  infoRow() {
-    Row({ space: SPACE.s }) {
-      Text(this.diagVisible() ? this.diagText() : '')
-        .fontFamily(FONT_FAMILY)
-        .fontFeature(FONT_TABULAR)
-        .fontSize(TYPE.microSize)
-        .fontColor(this.vm.renderState === 'failed' ? DARK.warnText : DARK.textTertiary)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .layoutWeight(1)
-
-      // 兜底显示当前输入档（v0.28.0）：照片「整幅偏红」时，第一件要能确认的事就是
-      // 「现在按哪个色域在解释像素」。宽色域用强调色，sRGB 用次要色（不抢 LIVE 徽标）。
-      Text(spaceLabel(this.vm.inputSpace))
-        .fontFamily(FONT_FAMILY)
-        .fontFeature(FONT_TABULAR)
-        .fontSize(TYPE.microSize)
-        .fontColor(isWideSpace(this.vm.inputSpace) ? DARK.accentInk : DARK.textTertiary)
-        .height(20)
-        .padding({ left: 8, right: 8 })
-        .borderRadius(RADIUS.pill)
-        .border({ width: 1, color: DARK.lineSubtle })
-        .textAlign(TextAlign.Center)
-        .accessibilityText(`输入色域 ${this.vm.inputSpace}`)
-
-      Text(this.liveBadgeText())
-        .fontFamily(FONT_FAMILY)
-        .fontFeature(FONT_TABULAR)
-        .fontSize(TYPE.microSize)
-        .fontColor(DARK.textSecondary)
-        .height(20)
-        .padding({ left: 8, right: 8 })
-        .borderRadius(RADIUS.pill)
-        .border({ width: 1, color: DARK.lineSubtle })
-        .textAlign(TextAlign.Center)
-    }
-    .width('100%')
-    .height(24)
-    .margin({ top: SPACE.s, bottom: SPACE.xs })
-    .padding({ left: SPACE.pageH, right: SPACE.pageH })
-  }
 
   /** 照片在可用框里做 Contain 之后的实际宽（vp）。竖图时变窄，不溢出。 */
   /**
@@ -3895,17 +3837,6 @@ struct S2Editor {
     const h = this.vm.height;
     if (w > 0 && h > 0) return w / h;
     return 1.5;
-  }
-
-  private metaText(): string {
-    const iso = this.vm.film.iso > 0 ? `ISO ${this.vm.film.iso}` : '—';
-    // 第三段原来是 `1318×1036`：真机上一定被省略号切掉，而且像素尺寸右侧 `LIVE 1318` 徽章已经说了。
-    // 换成画幅（135 / 6×6 …），这是"这条配方在讲哪台相机"的信息，比重复的像素宽更有用。
-    const format = this.vm.frame.overscan_active ? frameLabelFor(this.vm.frame.overscan_format) : '135';
-    // 16bit 徽标读实际缓冲位深（VM 从 prepare 的 bufferBits 取，不是写死）：用户要能
-    // 一眼看出这张负片没有在导入时被拍成 8bit。
-    const depth = this.vm.imageBits >= 16 ? ' · 16bit · 线性' : '';
-    return `${this.vm.film.name} · ${iso} · ${format}${depth}`;
   }
 
   /** LIVE 徽章从画布搬到信息行（F1）：重建/重印态优先于分辨率。 */
@@ -3996,22 +3927,6 @@ struct S2Editor {
   }
 
   /** 印相/前期**内联面板**：占下半屏、自己滚，右下留 88 避胶囊；无蒙层、无抽屉圆角。 */
-  /** 导出页（F5）：沿用 ExportPanel，只换外壳（顶栏三圆钮 + 底部胶囊）。 */
-  @Builder
-  exportView() {
-    Scroll() {
-      Column() {
-        ExportPanel({ vm: this.vm })
-      }
-      .width('100%')
-      .padding({ bottom: SCROLL_BOTTOM_PAD + safeBottomInset() })
-    }
-    .scrollBar(BarState.Off)
-    // 审核第 2 条：导出面板滚到顶/底要有回弹。
-    .edgeEffect(EdgeEffect.Spring)
-    .layoutWeight(1)
-    .align(Alignment.Top)
-  }
 
   /**
    * 全屏层：纯黑 #000000（不是 bgBase）+ 整幅 Contain 居中，盖住标题栏/读数/面板/底栏。
@@ -4502,10 +4417,6 @@ struct S2Editor {
     return isHidden('paper', id);
   }
 
-  private frameHidden(id: string): boolean {
-    return isHidden('frame', id);
-  }
-
   /** 边框卡片兑底素材：app/entry/src/main/resources/rawfile/spk/covers/frame_<id>.png（320×400）。 */
   private frameCoverSrc(frameId: string): ResourceStr {
     return $rawfile(`spk/covers/frame_${frameId}.png`);
@@ -4695,19 +4606,6 @@ struct S2Editor {
     this.refreshFilmPreview(first, last);
   }
 
-  private paperLabels(): string[] {
-    const out: string[] = [];
-    for (let i = 0; i < ALL_PAPERS.length; i++) {
-      out.push(ALL_PAPERS[i].name);
-    }
-    return out;
-  }
-
-  private chipSelected(label: string): boolean {
-    if (this.activeTab === 0) return this.vm.film.name === label;
-    return this.deckChip === chipKeyOf(label);
-  }
-
   private pickChip(label: string): void {
     if (this.activeTab === 0) {
       const open = openFilms();
@@ -4733,15 +4631,6 @@ struct S2Editor {
     } else if (this.deckChip === CHIP_PERSPECTIVE) {
       // v0.56.0 / A2：透视是独立类别；进入即把提案对齐到已生效的 quad。
       this.resetPendingKeystone();
-    }
-  }
-
-  private pickPaper(label: string): void {
-    for (let i = 0; i < ALL_PAPERS.length; i++) {
-      if (ALL_PAPERS[i].name === label) {
-        this.vm.switchPaper(ALL_PAPERS[i].id);
-        return;
-      }
     }
   }
 
@@ -4957,28 +4846,6 @@ struct S2Editor {
     return !isNeutralLggGroup(this.vm.lgg, group);
   }
 
-  /** 该 chip 是不是「改过的 LGG 组」（基础 chip 一律 false）。 */
-  private chipGroupActive(label: string): boolean {
-    if (label === CURVE_CHIP_LABEL) {
-      // 曲线组：任一通道非中性 → chip 名亮琥珀（与 LGG 组同一种「本组有改动」的提示）。
-      for (let i = 0; i < CURVE_CHANNELS.length; i++) {
-        if (!isNeutralCurve(curveOf(this.vm.curves, CURVE_CHANNELS[i]))) return true;
-      }
-      return false;
-    }
-    if (label === HSL_CHIP_LABEL) return !isNeutralHsl(this.vm.hsl);
-    const group = this.lggGroupOfChip(label);
-    return group !== '' && this.lggGroupActive(group);
-  }
-
-  /** chip 名 → 调色 spec（十个基础 chip 与十个 spec 一一对应，按 label 反查）。 */
-  private gradeSpecFor(chip: string): GradeParamSpec {
-    for (let i = 0; i < GRADE_SPECS.length; i++) {
-      if (GRADE_SPECS[i].label === chip) return GRADE_SPECS[i];
-    }
-    return GRADE_SPECS[0];
-  }
-
   private shootSpecFor(key: string): ShootParamSpec {
     for (let i = 0; i < SHOOT_SPECS.length; i++) {
       if (SHOOT_SPECS[i].key === key) return SHOOT_SPECS[i];
@@ -5017,22 +4884,6 @@ struct S2Editor {
       }
     }
     this.deckChip = labels.length > 0 ? chipKeyOf(labels[0]) : '';
-  }
-
-  /**
-   * 宽容度的开关要顺手补默认收容量：引擎里 `highlight_room`/`shadow_room` 为 0 表示该侧关闭，
-   * 只打开 active 画面不会有任何变化（用户会以为功能坏了）。
-   */
-  private commitSceneLatitude(on: boolean): void {
-    if (on) {
-      if (this.vm.shootValue('scene_latitude_highlight_room') <= 0) {
-        this.vm.setShootDraft('scene_latitude_highlight_room', 1.5);
-      }
-      if (this.vm.shootValue('scene_latitude_shadow_room') <= 0) {
-        this.vm.setShootDraft('scene_latitude_shadow_room', 1.0);
-      }
-    }
-    this.commitShootSwitch('scene_latitude_active', on);
   }
 
   private exportModes(): string[] {
@@ -6230,24 +6081,6 @@ struct S2Editor {
   }
 
   @Builder
-  filmDeck() {
-    Column({ space: 2 }) {
-      Text(`${this.vm.film.brand} ${this.vm.film.name}`)
-        .fontFamily(FONT_FAMILY)
-        .fontSize(TYPE.bodySize)
-        .fontColor(DARK.textPrimary)
-        .maxLines(1)
-      Text(`${this.vm.film.iso > 0 ? 'ISO ' + this.vm.film.iso : '—'} · ${this.vm.film.kindLabel} · 换胶片重建负片约 2.3 s`)
-        .fontFamily(FONT_FAMILY)
-        .fontSize(TYPE.microSize)
-        .fontColor(DARK.textTertiary)
-        .maxLines(2)
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-  }
-
-  @Builder
   printDeck() {
     if (this.deckChip === CHIP_CONTRAST_MASK) {
       // ★ 2026-11-04 用户：和光晕一样——这里只放开关，打开后
@@ -6712,16 +6545,6 @@ struct S2Editor {
     // v0.59.16 / G6：高光 / 阴影（−100…100，0 = 中性）。
     if (k === 10) return '高光：亮部压暗或提亮';
     return '阴影：暗部提亮或压暗';
-  }
-
-  /** 双击 / 归零按钮：回中性并提交一次。v0.59.13：暗角范围的中性是 50。 */
-  private zeroGradeKnob(): void {
-    if (this.gradeGroup === 0 || this.gradeGroup === GRADE_GROUP_BALANCE) {
-      this.setGradeKnobDraft(neutralOf(this.gradeKnobKey()));
-    } else {
-      this.setGradeKnobDraft(0);
-    }
-    this.vm.commitGrade();
   }
 
   /** 当前子页有没有东西可重置（「重置」两个字的亮暗跟着它走）。范围与 resetGradeScope 一一对应。 */
@@ -7662,47 +7485,6 @@ struct S2Editor {
   private commitFrameValue(key: FrameKey, value: number | string): void {
     this.vm.setFrameDraft(key, value);
     this.vm.commitFrame();
-  }
-
-  @Builder
-  imprintSettingsRow() {
-    Row({ space: SPACE.m }) {
-      Column({ space: 2 }) {
-        Row({ space: 5 }) {
-          Text('格式 · 位置 · 字号')
-            .fontFamily(FONT_FAMILY)
-            .fontSize(TYPE.captionSize)
-            .fontColor(DARK.textPrimary)
-          this.helpBadge('背印格式')
-        }
-        .alignItems(VerticalAlign.Center)
-        Text('引擎按片边日期字码烧在底片上')
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.microSize)
-          .fontColor(DARK.textTertiary)
-          .maxLines(1)
-      }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-
-      Text('设置')
-        .fontFamily(FONT_FAMILY)
-        .fontSize(TYPE.microSize)
-        .fontColor(DARK.accentInk)
-        .padding({ left: SPACE.m, right: SPACE.m })
-        .height(28)
-        .borderRadius(RADIUS.control)
-        .border({ width: 1, color: DARK.accentInk })
-        .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
-        .onClick(() => {
-          if (!this.tapAllowed('imprint:open')) return;
-          this.fadeLayer(() => {
-            this.imprintOpen = true;
-          });
-        })
-    }
-    .width('100%')
-    .height(40)
   }
 
   /** 一枚选项胶囊：没选中就是描边，选中是琥珀填充。 */

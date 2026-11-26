@@ -206,12 +206,6 @@ export function acrylicSelectedGlyph(): string {
   return DARK.onAccent;
 }
 
-/** 官方沉浸材质：能拿到就必须用这一份（参数从此不再在页面里出现）。 */
-export const HDS_GLASS_MATERIAL: HdsGlassMaterial = {
-  materialType: hdsMaterial.MaterialType.IMMERSIVE,
-  materialLevel: hdsMaterial.MaterialLevel.EXQUISITE
-};
-
 /**
  * 兜底模糊的模糊档：胶囊/面板/徽标/圆钮统一 `COMPONENT_THICK`。
  * `overlay`（悬浮在内容上的菜单/条/弹层/提示）按本机有没有官方材质分两档：

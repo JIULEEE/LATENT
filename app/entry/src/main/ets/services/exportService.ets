@@ -932,13 +932,8 @@ function exifNow(): string {
     `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
 }
 
-/** 最近一次导出的自检结果；null = 本次进程还没导出过（设置页据此显示"尚未导出"）。 */
+/** 最近一次导出的自检结果；null = 本次进程还没导出过（供导出日志使用）。 */
 let lastInspect: JpegInspect | null = null;
-
-/** 设置页「导出」卡片里那条只读自检行读它（页面侧另经 AppStorage 拿同一结果）。 */
-export function lastExportInspect(): JpegInspect | null {
-  return lastInspect;
-}
 
 /**
  * 写 fd 并核字节数。

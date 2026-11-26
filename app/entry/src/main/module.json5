@@ -8,14 +8,7 @@
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",
-    // v0.30.7「自动握持」：motion.on('holdingHandChanged') 需要 DETECT_GESTURE。
-    // 该权限是 system_grant + normal（toolchains/lib/PermissionDefinitions.json），
-    // 安装即授予、无运行时弹窗、不在 ACL 清单 —— 因此只声明、不调用 requestPermissionsFromUser。
     "requestPermissions": [
-      {
-        "name": "ohos.permission.DETECT_GESTURE",
-        "reason": "$string:permission_reason_detect_gesture"
-      },
       // v0.34.0 触感：vibrator.startVibration 必须声明 VIBRATE（@ohos.vibrator.d.ts:190 的
       // @permission 标注）。同为 system_grant + availableLevel normal（PermissionDefinitions.json），
       // 安装即授予、无运行时弹窗。

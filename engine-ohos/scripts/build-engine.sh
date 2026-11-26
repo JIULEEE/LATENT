@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 从零构建 LATENT 引擎（libentry.so + 36 个 Vulkan SPIR-V）。
+# 从零构建 LATENT 引擎（libspektralab_engine.a / libspektralab_core.a / libspk_volk.a + 45 个 Vulkan SPIR-V）。
 # 幂等：重复执行会复用 build-verify/<arch>；--clean 才会删除重建。
 set -euo pipefail
 
@@ -100,69 +100,86 @@ artifact_line() {
 build_one() {
     local label="$1" arch="$2"
     local bld="${BUILD_ROOT}/${label}"
-    local so="${bld}/libentry.so"
+    local engine_bld="${bld}/engine"
+    local engine_lib="${engine_bld}/libspektralab_engine.a"
+    local core_lib="${engine_bld}/libspektralab_core.a"
+    local volk_lib="${engine_bld}/libspk_volk.a"
 
-    log "配置 ${label} (${BUILD_TYPE}) -> ${bld#"$ROOT"/}"
+    log "配置 ${label} (${BUILD_TYPE}) -> ${engine_bld#"$ROOT"/}"
     [[ "$CLEAN" == 1 ]] && rm -rf "$bld"
-    mkdir -p "$bld"
+    mkdir -p "$engine_bld"
 
     local t0 t1
     t0="$(now_ms)"
     "$OHOS_CMAKE" \
-        -S "${ROOT}/hap/entry/src/main/cpp" \
-        -B "$bld" \
+        -Wno-dev \
+        -S "${ROOT}/upstream/engine" \
+        -B "$engine_bld" \
         -G Ninja \
         -DCMAKE_MAKE_PROGRAM="$OHOS_NINJA" \
         -DCMAKE_TOOLCHAIN_FILE="${ROOT}/toolchain-ohos.cmake" \
         -DOHOS_ARCH="$arch" \
         -DOHOS_NDK="$OHOS_NDK" \
         -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+        -DCMAKE_CXX_STANDARD=20 \
+        -DCMAKE_CXX_STANDARD_REQUIRED=ON \
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         -DSPEKTRALAB_VULKAN_HEADERS="${OHOS_NDK}/sysroot/usr/include" \
         -DSPEKTRALAB_GLSLANG="$OHOS_GLSLANG" \
-        -DSPEKTRALAB_REQUIRE_VULKAN=ON
+        -DSPEKTRALAB_REQUIRE_VULKAN=ON \
+        -DSPEKTRALAB_BUILD_TEST_DLL=OFF \
+        -DSPEKTRALAB_BUILD_HOST=OFF \
+        -DBUILD_TESTING=OFF
     t1="$(now_ms)"
     printf '    configure: %s\n' "$(fmt_sec $((t1 - t0)))"
 
     log "编译 ${label} (-j ${JOBS})"
     t0="$(now_ms)"
-    "$OHOS_CMAKE" --build "$bld" -j "$JOBS"
+    "$OHOS_CMAKE" --build "$engine_bld" -j "$JOBS"
     t1="$(now_ms)"
     printf '    build: %s\n' "$(fmt_sec $((t1 - t0)))"
 
     # ---- 产物校验：绝对不能静默产出 CPU-only 库 -----------------------------
-    [[ -f "$so" ]] || die "构建结束但没有产物: $so"
+    local lib
+    for lib in "$engine_lib" "$core_lib" "$volk_lib"; do
+        [[ -f "$lib" ]] || die "构建结束但缺少静态库产物: $lib"
+    done
     if [[ -n "$NM" ]]; then
-        # `nm -D "$so" | grep -q` is a SIGPIPE race, not a check: grep exits at
+        # `nm "$engine_lib" | grep -q` is a SIGPIPE race, not a check: grep exits at
         # the match, llvm-nm then dies of "IO failure on output stream", and
         # `pipefail` above turns that into a failed gate even though the symbol
-        # is present. It stayed hidden while the table fit one pipe buffer and
-        # fired for the first time in v0.22.0, when S5's new kernel pushed it
-        # past. Write the table out and grep the file -- same check, no early
+        # is present. Write the table out and grep the file -- same check, no early
         # close, and the message still names the CPU-only build.
-        local syms="${bld}/.symbols.txt"
-        "$NM" -D "$so" > "$syms" 2>/dev/null || true
+        local syms="${engine_bld}/.symbols.txt"
+        "$NM" "$engine_lib" > "$syms" 2>/dev/null || true
         grep -q ' T spk_engine_create' "$syms" || die \
-            "$so 中找不到 spk_engine_create：这是 CPU-only 构建（Vulkan 未生效）"
+            "$engine_lib 中找不到 spk_engine_create：这是 CPU-only 构建（Vulkan 未生效）"
         rm -f "$syms"
     fi
     if [[ -n "$READELF" ]]; then
-        "$READELF" -h "$so" | grep -q 'Machine:.*AArch64\|Machine:.*X86-64' || \
-            die "$so 架构不符合预期"
+        local hdrs="${engine_bld}/.readelf.txt"
+        "$READELF" -h "$engine_lib" > "$hdrs" 2>/dev/null || true
+        grep -q 'Machine:.*AArch64\|Machine:.*X86-64' "$hdrs" || {
+            rm -f "$hdrs"
+            die "$engine_lib 架构不符合预期"
+        }
+        rm -f "$hdrs"
     fi
 
-    local spv_dir="${bld}/engine/resources/vulkan"
+    local spv_dir="${engine_bld}/resources/vulkan"
     local spv_count
     spv_count="$(find "$spv_dir" -maxdepth 1 -name '*.spv' 2>/dev/null | wc -l | tr -d ' ')"
     [[ "$spv_count" == "45" ]] || die "SPIR-V 数量应为 45，实际 ${spv_count}（${spv_dir}）"
 
-    local res_dir="${bld}/engine/resources"
+    local res_dir="${engine_bld}/resources"
     local res_count
     res_count="$(find "$res_dir" -type f | wc -l | tr -d ' ')"
     [[ "$res_count" -ge 67 ]] || die "资源文件数量异常: ${res_count}（期望 >= 67）"
 
     log "产物清单 ${label}"
-    artifact_line "$so"
+    artifact_line "$engine_lib"
+    artifact_line "$core_lib"
+    artifact_line "$volk_lib"
     local f
     for f in "$spv_dir"/*.spv; do
         artifact_line "$f"

@@ -126,16 +126,6 @@ export function loadImportOriginal(context: common.UIAbilityContext): boolean {
   }
 }
 
-export function saveImportOriginal(context: common.UIAbilityContext, enabled: boolean): void {
-  try {
-    const prefs = store(context);
-    prefs.putSync(KEY_IMPORT_ORIGINAL, enabled);
-    prefs.flush();
-  } catch (error) {
-    // 存不下也不影响本次会话
-  }
-}
-
 /** 四步首用指南只看一次的键（v0.26.0）。 */
 export const KEY_ONBOARDING = 'latent_onboarding_seen_v1';
 /** v0.25.0 及以前的三步引导键；只读来迁移，不再写入。 */
@@ -222,42 +212,6 @@ export function saveImmersiveFullscreen(context: common.UIAbilityContext, enable
     prefs.flush();
   } catch (error) {
     // 存不下也不影响本次会话
-  }
-}
-
-/**
- * 「导入 / 删除圆钮在哪只手」（v0.30.6，用户 m13727）的 AppStorage 键。
- * 值与 preferences 的 `fab_side` 同义（v0.30.7 起三态）：'auto' | 'left' | 'right'。
- * ★ 生效侧不存这里：这里只是**用户选择**，`auto` 时真实落位由 services/handSide.ets
- *   写进 `fabLeft` 布尔键。把识别结果写回本键会把「自动」吃成固定侧。
- */
-export const FAB_SIDE_KEY = 'fabSide';
-const KEY_FAB_SIDE = 'fab_side';
-
-/**
- * 握持方式的持久化（v0.30.7 三态）：默认 `auto`（跟随握持手）。
- *
- * 为什么不直接存布尔：v0.30.7 起要加「自动」；键名保持不变，旧的 `right` / `left`
- * 原样可读，只是默认值从 `right` 变成 `auto`。
- */
-export function loadFabSide(context: common.UIAbilityContext): string {
-  try {
-    const prefs = store(context);
-    const raw = prefs.getSync(KEY_FAB_SIDE, 'auto') as string;
-    if (raw === 'left' || raw === 'right') return raw;
-    return 'auto';
-  } catch (error) {
-    return 'auto';
-  }
-}
-
-export function saveFabSide(context: common.UIAbilityContext, side: string): void {
-  try {
-    const prefs = store(context);
-    prefs.putSync(KEY_FAB_SIDE, side === 'left' ? 'left' : (side === 'right' ? 'right' : 'auto'));
-    prefs.flush();
-  } catch (error) {
-    // 存不下：本次会话仍然生效
   }
 }
 

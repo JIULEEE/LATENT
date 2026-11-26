@@ -10,9 +10,7 @@ import { window } from '@kit.ArkUI';
 import { hdsMaterial } from '@kit.UIDesignKit';
 import { IncomingImage, parseIncoming } from '../services/intentService';
 import { saveMockRender } from '../services/debugService';
-import { loadExperimentalUi, loadFabSide, loadImmersiveFullscreen, loadImportOriginal, loadInputSpace } from '../services/debugService';
-import { FAB_SIDE_KEY } from '../services/debugService';
-import { initHandSide, startHoldingWatch, stopHoldingWatch } from '../services/handSide';
+import { loadExperimentalUi, loadImmersiveFullscreen, loadImportOriginal, loadInputSpace } from '../services/debugService';
 import { applySystemBars, IMMERSIVE_KEY, readCutoutInset } from '../services/systemBars';
 import { normalizeSpace } from '../model/colorSpace';
 import { preferences } from '@kit.ArkData';
@@ -105,11 +103,6 @@ export default class EntryAbility extends UIAbility {
     // ★ v0.30.1「沉浸全屏」：默认关。必须在任何页面创建前回填 —— 页面只信任 AppStorage，
     // 重启后没人写就等于丢（与 experimentalUi 同一个教训）。窗口起来后按它决定栏的显隐。
     AppStorage.setOrCreate<boolean>(IMMERSIVE_KEY, loadImmersiveFullscreen(this.context));
-    // ★ v0.30.6「握持方式」：同样在页面创建前回填（首页 aboutToAppear 只信任 AppStorage）。
-    AppStorage.setOrCreate<string>(FAB_SIDE_KEY, loadFabSide(this.context));
-    // ★ v0.30.7「自动握持」：读回上一次识别到的手并发布生效侧（fabLeft），
-    // 说明：motion 没有同步 getter，这里只能给「上一次的值」，首个事件到了再纠正。
-    initHandSide(this.context);
     // ★ v0.55.0 导入上限三档：冷启动必须在这里回填。此前只有设置页 aboutToAppear 会写，
     // 用户不进设置页时 `currentImportLimit()` 读不到键 → 一律回落「标准 24MP」，
     // 选过的「省内存 12MP / 按原始尺寸」重启即失效。
@@ -227,22 +220,12 @@ export default class EntryAbility extends UIAbility {
         } catch (e) {
           hilog.warn(DOMAIN, TAG, 'applySystemBars at cold start failed: %{public}s', JSON.stringify(e));
         }
-        // ★ v0.30.7：窗口/页面已可见才订阅握持事件（onBackground 退订，避免后台常驻耗电）。
-        startHoldingWatch();
       }
     });
   }
 
-  /** 回到前台：页面重新可见 → 重新订阅握持（`onBackground` 里退订过）。 */
-  onForeground(): void {
-    hilog.info(DOMAIN, TAG, 'onForeground → startHoldingWatch');
-    startHoldingWatch();
-  }
-
-  /** 进后台：握持识别没有 UI 消费方，立即退订省电。 */
+  /** 进后台：日志缓冲进后台前写盘（后台随时可能被系统回收）。 */
   onBackground(): void {
-    hilog.info(DOMAIN, TAG, 'onBackground → stopHoldingWatch');
-    stopHoldingWatch();
     // v0.54.0：日志缓冲进后台前写盘（后台随时可能被系统回收）。
     LogService.flushAll();
   }

@@ -79,16 +79,3 @@ export function profileForSpace(context: common.UIAbilityContext, space: string)
   }
   return null;
 }
-
-/** 测试/诊断用：清掉缓存。 */
-export function resetIccCache(): void {
-  srgbSlot.reset();
-  p3Slot.reset();
-}
-
-/** 把字节转成可交给 `fs.writeSync` / NAPI 的 ArrayBuffer（避免 subarray 视图问题）。 */
-export function toBuffer(bytes: Uint8Array): ArrayBuffer {
-  const copy = new ArrayBuffer(bytes.length);
-  new Uint8Array(copy).set(bytes);
-  return copy;
-}

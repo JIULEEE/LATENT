@@ -173,21 +173,6 @@ export function paramsJson(params: RenderParams): string {
 }
 
 /**
- * taskpool 入口。同步 NAPI 在 worker 线程跑，UI 线程只等待 Promise。
- * 参数与返回值都必须是可序列化的基础类型。
- */
-@Concurrent
-export function renderSampleTask(
-  rgba: ArrayBuffer,
-  width: number,
-  height: number,
-  logPath: string,
-  params: string
-): string {
-  return latent.renderSample(rgba, width, height, logPath, params);
-}
-
-/**
  * ArrayBuffer 不能当普通参数序列化给 taskpool：必须走 transfer list。
  * transfer 会 detach 原 buffer，所以传的是 `rgba.slice(0)` 副本——VM 里
  * `prepared.rgba` 之后还要复用（每次重建/换图都拿它开会话）。
@@ -195,20 +180,6 @@ export function renderSampleTask(
 function transferableRgba(rgba: ArrayBuffer): ArrayBuffer {
   if (rgba.byteLength === 0) throw new Error('image buffer detached');
   return rgba.slice(0);
-}
-
-export async function renderSample(
-  rgba: ArrayBuffer,
-  width: number,
-  height: number,
-  logPath: string,
-  params: RenderParams
-): Promise<RenderReport> {
-  const copy = transferableRgba(rgba);
-  const task = new taskpool.Task(renderSampleTask, copy, width, height, logPath, paramsJson(params));
-  task.setTransferList([copy]);
-  const text = await taskpool.execute(task) as string;
-  return JSON.parse(text) as RenderReport;
 }
 
 // ---------------------------------------------------------------------------

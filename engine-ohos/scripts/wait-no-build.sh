@@ -27,7 +27,7 @@ while :; do
 done
 
 others() {
-  printf '%s\n' "$snapshot" |
+  ps -ef |
     awk -v e="$chain" 'BEGIN { n = split(e, a, " "); for (i = 1; i <= n; i++) skip[a[i]] = 1 }
                       !($2 in skip)'
 }

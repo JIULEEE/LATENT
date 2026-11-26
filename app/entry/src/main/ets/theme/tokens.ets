@@ -218,13 +218,5 @@ export interface WhiteScale {
   readonly w32: string;
 }
 
-export const WHITE: WhiteScale = {
-  w06: 'rgba(255,255,255,0.06)',
-  w12: 'rgba(255,255,255,0.12)',
-  w18: 'rgba(255,255,255,0.18)',
-  w28: 'rgba(255,255,255,0.28)',
-  w32: 'rgba(255,255,255,0.32)'
-};
-
 export const FONT_FAMILY = 'HarmonyOS Sans';
 export const FONT_TABULAR = '"tnum" 1';

@@ -13,10 +13,6 @@
       "value": "潜影"
     },
     {
-      "name": "permission_reason_detect_gesture",
-      "value": "自动握持检测：横置手机时自动进入拍摄界面，仅在本机识别姿态，不采集或上传任何数据。"
-    },
-    {
       "name": "permission_reason_vibrate",
       "value": "用于快门与参数调节的触感反馈；可在系统设置中关闭，不涉及任何个人数据。"
     }

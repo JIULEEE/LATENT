@@ -29,11 +29,3 @@ export const CAMERA_FILTERS: CameraFilterOption[] = [
   { id: 'w47', name: 'No.47 蓝', note: 'Wratten 47' },
   { id: 'w58', name: 'No.58 绿', note: 'Wratten 58' }
 ];
-
-/** `''`（无滤镜）也要能查回来，所以不能用 `find` 的 truthy 判断。 */
-export function findCameraFilter(id: string): CameraFilterOption | null {
-  for (const filter of CAMERA_FILTERS) {
-    if (filter.id === id) return filter;
-  }
-  return null;
-}

@@ -50,34 +50,11 @@ const GLASS_BAR_TITLE_H = 56;
 /** 标题条下沿到内容第一行的呼吸：8vp 就够，多了又变成用户说的「白扔一截」。 */
 export const GLASS_BAR_BREATH = 8;
 /**
- * 系统栏**被隐藏**时，标题条到屏幕顶的实际呼吸（vp）——只作为取证基线记录，不参与计算。
- *
- * ★ v0.30.1：实测 `setWindowSystemBarEnable([])` 后 HDS 标题条（`avoidLayoutSafeArea: true`）
- *   自己就落在 y=0，标题字上沿 12px ≈ 3.4vp（< 8vp，不属于用户投诉的「标题上方一大块空」）。
- */
-export const GLASS_BAR_TITLE_TOP_GAP = 3.4;
-/**
  * 导航条隐藏后胶囊仍要躲开的手势条高度（vp）。
  * 28 = 手势条高度量级（GlintPlayer `Theme.barKeepOut` 拆解：条高 58 + 下沿 14 + 手势条约 28 + 呼吸 8）。
  * 「避让区归零」这个未知量靠它变成确定值：任何设备上胶囊离屏幕底都不小于它。
  */
 export const GLASS_BAR_BOTTOM_MIN = 28;
-/**
- * 内容区要给玻璃条让出的高度 = 状态栏 + 条高 + 呼吸。
- *
- * ★ v0.29.0：**必须带上状态栏**。`glassTitleBar()` 里 `avoidLayoutSafeArea: true` 之后，
- *   HDS 的标题条是**浮在内容上方**画的（沉浸磨砂就是这么来的），所以 `HdsNavigation` 里
- *   那个 Scroll 的原点就是**窗口顶端 0**，不是安全区下沿 —— 页面 padding 得自己把状态栏算进来。
- *   模拟器实测：Scroll 内容原点 y=0、条子下沿 y=332px、状态栏下沿 y=136px。
- *   （v0.28 的 74.3vp 只够到 260px，第一行照片一直压在「潜影 / N 张」上。）
- *
- * ★ v0.30.2：`enableComponentSafeArea: true` 期间上面这段被作废（页面只留 8vp 呼吸）。
- *
- * ★ v0.30.4：恢复成「条高 + 呼吸」= 64vp。内容要穿到条子底下（真玻璃的前提），
- *   HDS 就不再替我们扣条高；但内容容器**仍然从状态栏下沿开始**（实测 `[0,132]`），
- *   所以状态栏不在这条里算 —— 详见下面 `glassBarInset()` 的实测数字。
- */
-export const GLASS_BAR_INSET = GLASS_BAR_TITLE_H + GLASS_BAR_BREATH;
 const STATUS_BAR_KEY = 'statusBarVp';
 const SAFE_BOTTOM_KEY = 'safeBottomVp';
 
@@ -147,10 +124,9 @@ export function glassBarInset(): number {
 }
 
 /**
- * 状态栏高度（vp）：给**没有 HDS 标题栏**的页面（S2Editor 顶栏）让位用。
- * 布局全屏后窗口原点就是屏幕 (0,0)，这些页面不再被窗口安全区挡住，必须自己加这一段。
+ * 状态栏高度（vp）：内部用于 `topInset()` / `cutoutShift()` 计算。
  */
-export function statusBarInset(): number {
+function statusBarInset(): number {
   return AppStorage.get<number>(STATUS_BAR_KEY) ?? 0;
 }
 
