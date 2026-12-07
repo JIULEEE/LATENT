@@ -15,10 +15,7 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { SAMPLE_RAWFILE } from './imageService';
-
-/** 待处理图片在 AppStorage 里的键，与 EntryAbility / S1Home 同一口径。 */
-const KEY_PENDING_IMAGE_URI = 'pendingImageUri';
-const KEY_PENDING_IMAGE_SOURCE = 'pendingImageSource';
+import { APP_KEY } from '../model/appKeys';
 
 /**
  * 落盘样张并登记为待导入图片，返回落盘后的绝对路径。
@@ -37,7 +34,7 @@ export function stageBundledSample(context: common.UIAbilityContext,
   } finally {
     fs.closeSync(file);
   }
-  AppStorage.setOrCreate(KEY_PENDING_IMAGE_URI, `file://${path}`);
-  AppStorage.setOrCreate(KEY_PENDING_IMAGE_SOURCE, 'open');
+  AppStorage.setOrCreate(APP_KEY.PENDING_IMAGE_URI, `file://${path}`);
+  AppStorage.setOrCreate(APP_KEY.PENDING_IMAGE_SOURCE, 'open');
   return path;
 }

@@ -17,6 +17,7 @@
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { MARKET_FILMS, MARKET_FRAMES, MARKET_PAPERS } from '../model/marketData';
+import { APP_KEY, marketHiddenKey, marketOrderKey } from '../model/appKeys';
 
 const STORE = 'latent_market';
 const KEY_ORDER_FILMS = 'order_films';
@@ -170,12 +171,12 @@ export function saveOrder(context: common.UIAbilityContext, kind: MarketKind, id
 
 /** 配置修改计数器：S2Editor 在 onPageShow 读它，作为卡片行 builder 的显式依赖。 */
 export function bumpMarketRev(): void {
-  const next = (AppStorage.get<number>('marketRev') ?? 0) + 1;
-  AppStorage.setOrCreate<number>('marketRev', next);
+  const next = (AppStorage.get<number>(APP_KEY.MARKET_REV) ?? 0) + 1;
+  AppStorage.setOrCreate<number>(APP_KEY.MARKET_REV, next);
 }
 
 export function marketRev(): number {
-  return AppStorage.get<number>('marketRev') ?? 0;
+  return AppStorage.get<number>(APP_KEY.MARKET_REV) ?? 0;
 }
 
 export function availableIds(kind: MarketKind): string[] {
@@ -271,28 +272,28 @@ function migrateUnlockedFilms(context: common.UIAbilityContext, hidden: string[]
 }
 
 export function syncHiddenAppStorage(kind: MarketKind, ids: string[]): void {
-  AppStorage.setOrCreate<string>(`market_hidden_${kind}`, ids.join(','));
+  AppStorage.setOrCreate<string>(marketHiddenKey(kind), ids.join(','));
 }
 
 /** 该材料是否被用户隐藏（编辑器用：隐藏项仍在行里，画虚线）。 */
 export function isHidden(kind: MarketKind, id: string): boolean {
-  const cached = AppStorage.get<string>(`market_hidden_${kind}`);
+  const cached = AppStorage.get<string>(marketHiddenKey(kind));
   if (cached === undefined || cached.length === 0) return false;
   return cached.split(',').indexOf(id) >= 0;
 }
 
 /** 把顺序镜像到 AppStorage，让编辑器换页签时不必每次都碰 preferences。 */
 export function syncAppStorage(kind: MarketKind, ids: string[]): void {
-  AppStorage.setOrCreate<string>(`market_order_${kind}`, ids.join(','));
+  AppStorage.setOrCreate<string>(marketOrderKey(kind), ids.join(','));
 }
 
 /** 编辑器用：当前应该显示的 id 列表（顺序 = 用户顺序，内容 = 可见集合）。 */
 export function visibleIds(kind: MarketKind): string[] {
-  const cached = AppStorage.get<string>(`market_order_${kind}`);
+  const cached = AppStorage.get<string>(marketOrderKey(kind));
   if (cached !== undefined && cached.length > 0) {
     const out: string[] = [];
     const parts = cached.split(',');
-    const hidden = AppStorage.get<string>(`market_hidden_${kind}`) ?? '';
+    const hidden = AppStorage.get<string>(marketHiddenKey(kind)) ?? '';
     for (let i = 0; i < parts.length; i++) {
       const id = parts[i];
       if (id.length === 0) continue;
@@ -314,7 +315,7 @@ export function warmUp(context: common.UIAbilityContext): void {
   syncHiddenAppStorage('film', loadHidden(context, 'film'));
   syncHiddenAppStorage('paper', loadHidden(context, 'paper'));
   syncHiddenAppStorage('frame', loadHidden(context, 'frame'));
-  AppStorage.setOrCreate<boolean>('liveCards', loadLiveCards(context));
+  AppStorage.setOrCreate<boolean>(APP_KEY.LIVE_CARDS, loadLiveCards(context));
 }
 
 // ---------------------------------------------------------------------------
@@ -342,12 +343,12 @@ export function saveLiveCards(context: common.UIAbilityContext, on: boolean): vo
   } catch (error) {
     // 存不下不影响本次会话
   }
-  AppStorage.setOrCreate<boolean>('liveCards', on);
+  AppStorage.setOrCreate<boolean>(APP_KEY.LIVE_CARDS, on);
   // 预览开关也是配置：关掉后编辑器要重建卡片行，不能等下次进页面。
   bumpMarketRev();
 }
 
 /** 页面内部用：AppStorage 里没有值时按"开"处理（与 loadLiveCards 缺省一致）。 */
 export function liveCardsEnabled(): boolean {
-  return AppStorage.get<boolean>('liveCards') ?? true;
+  return AppStorage.get<boolean>(APP_KEY.LIVE_CARDS) ?? true;
 }

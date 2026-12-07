@@ -167,7 +167,8 @@ export function memoryGrowthExceeded(
  */
 export function filmStockDelta(engineFilmId: string, committedEngineFilmId: string): string {
   if (engineFilmId.length === 0 || engineFilmId === committedEngineFilmId) return '';
-  return `{"film_stock":"${engineFilmId}"}`;
+  // 审核 R2：胶片 id 走 JSON.stringify，手改配方里的引号不能注入额外引擎键。
+  return `{"film_stock":${JSON.stringify(engineFilmId)}}`;
 }
 
 /**

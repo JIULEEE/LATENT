@@ -98,6 +98,87 @@ note "type=${P_TYPE}  bundle=${P_BUNDLE}  acls=${P_ACLS} 项"
 [[ "${P_BUNDLE}" == "com.latentfilm.app" ]] || die "profile 绑定的包名是 ${P_BUNDLE}，应与 app.json5 的 com.latentfilm.app 一致"
 [[ "${P_ACLS}" == "0" ]] || die "profile 声明了 ${P_ACLS} 条 ACL；本应用零权限，不应有（见 设计文档）"
 
+# ---- 2b. 构建互斥 + 引擎/Shader 过期防呆 -----------------------------------
+log "等待其他构建任务结束（互斥锁）"
+bash "${SCRIPT_DIR}/wait-no-build.sh"
+
+ENGINE_LIB="${ROOT}/build-verify/arm64/engine/libspektralab_engine.a"
+SPV_DIR="${ROOT}/build-verify/arm64/engine/resources/vulkan"
+RAW_SPK="${APP_DIR}/entry/src/main/resources/rawfile/spk"
+NEED_ENGINE_REBUILD=0
+REBUILD_REASON=""
+
+if [[ ! -f "${ENGINE_LIB}" ]]; then
+    NEED_ENGINE_REBUILD=1
+    REBUILD_REASON="缺少引擎静态库 ${ENGINE_LIB#"${ROOT}"/}"
+elif [[ ! -d "${SPV_DIR}" ]] || ! compgen -G "${SPV_DIR}/*.spv" >/dev/null; then
+    NEED_ENGINE_REBUILD=1
+    REBUILD_REASON="缺少编译产出的 SPIR-V（${SPV_DIR#"${ROOT}"/}）"
+else
+    # 1) C++ 源码（src / include / CMakeLists.txt）最新 mtime vs libspektralab_engine.a
+    cpp_src_roots=()
+    for d in "${ROOT}/upstream/engine/src" \
+             "${ROOT}/upstream/engine/include" \
+             "${ROOT}/upstream/engine/CMakeLists.txt"; do
+        [[ -e "$d" ]] && cpp_src_roots+=("$d")
+    done
+    if (( ${#cpp_src_roots[@]} > 0 )); then
+        newest_cpp=$(find "${cpp_src_roots[@]}" -type f \
+            \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \
+               -o -name '*.h' -o -name '*.hh' -o -name '*.hpp' \
+               -o -name 'CMakeLists.txt' \) \
+            -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 || true)
+        if [[ -n "${newest_cpp}" ]]; then
+            cpp_sec="${newest_cpp%% *}"
+            cpp_sec="${cpp_sec%%.*}"
+            cpp_file="${newest_cpp#* }"
+            eng_lib_sec="$(stat -c %Y "${ENGINE_LIB}" 2>/dev/null || echo 0)"
+            if [[ "${cpp_sec}" -gt "${eng_lib_sec}" ]]; then
+                NEED_ENGINE_REBUILD=1
+                REBUILD_REASON="C++ 源码 ${cpp_file#"${ROOT}"/}（$(date -d "@${cpp_sec}" '+%Y-%m-%d %H:%M:%S')）新于 ${ENGINE_LIB#"${ROOT}"/}（$(date -d "@${eng_lib_sec}" '+%Y-%m-%d %H:%M:%S')）"
+            fi
+        fi
+    fi
+
+    # 2) Shader 源码（src/shaders / resources/shaders）最新 mtime vs SPV_DIR 中最新 .spv
+    if [[ "${NEED_ENGINE_REBUILD}" == "0" ]]; then
+        shader_src_roots=()
+        for d in "${ROOT}/upstream/engine/src/shaders" \
+                 "${ROOT}/upstream/engine/resources/shaders"; do
+            [[ -d "$d" ]] && shader_src_roots+=("$d")
+        done
+        if (( ${#shader_src_roots[@]} > 0 )); then
+            newest_shader=$(find "${shader_src_roots[@]}" -type f \
+                \( -name '*.comp' -o -name '*.vert' -o -name '*.frag' -o -name '*.glsl' -o -name '*.inc' \) \
+                -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 || true)
+            if [[ -n "${newest_shader}" ]]; then
+                sh_sec="${newest_shader%% *}"
+                sh_sec="${sh_sec%%.*}"
+                sh_file="${newest_shader#* }"
+                newest_spv=$(find "${SPV_DIR}" -maxdepth 1 -name '*.spv' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 || true)
+                spv_sec="${newest_spv%% *}"
+                spv_sec="${spv_sec%%.*}"
+                spv_sec="${spv_sec:-0}"
+                spv_file="${newest_spv#* }"
+                if [[ "${sh_sec}" -gt "${spv_sec}" ]]; then
+                    NEED_ENGINE_REBUILD=1
+                    REBUILD_REASON="Shader 源码 ${sh_file#"${ROOT}"/}（$(date -d "@${sh_sec}" '+%Y-%m-%d %H:%M:%S')）新于 ${spv_file#"${ROOT}"/}（$(date -d "@${spv_sec}" '+%Y-%m-%d %H:%M:%S')）"
+                fi
+            fi
+        fi
+    fi
+fi
+
+if [[ "${NEED_ENGINE_REBUILD}" == "1" ]]; then
+    log "自动增量重建引擎（${REBUILD_REASON}）"
+    bash "${SCRIPT_DIR}/build-engine.sh" --abi arm64 --build-type Release
+else
+    note "引擎静态库与 SPIR-V 均为最新，跳过引擎重编"
+fi
+
+log "同步并校验 SPIR-V（sync-shaders.sh）"
+bash "${SCRIPT_DIR}/sync-shaders.sh" --raw "${RAW_SPK}" --spv "${SPV_DIR}"
+
 # ---- 3. 出包（hvigor 产出未签名 hap）--------------------------------------
 log "hvigor release 构建（product=release, buildMode=release）"
 # MSYS 路径转换开关只在本子 shell 内生效：泄漏给 verify-release.sh 会让 python/unzip 收到 /d/... 这种

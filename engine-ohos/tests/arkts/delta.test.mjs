@@ -12,6 +12,7 @@ const load = (f) => import(pathToFileURL(join(HERE, '.build', f)).href);
 
 const S = await load('shootParams.ts');
 const P = await load('printParams.ts');
+const R = await load('renderLifecycle.ts');
 
 let pass = 0;
 const fails = [];
@@ -31,7 +32,7 @@ const FIELDS = new Map();
 
 const keysOf = (json) => Object.keys(JSON.parse(json));
 
-console.log('\n1. 前期层（SHOOT，17 键）');
+console.log('\n1. 前期层（SHOOT）');
 ok('shootJson 的键全部存在且都是 SHOOT 层', () => {
   const ks = keysOf(S.shootJson(S.NEUTRAL_SHOOT));
   assert.deepEqual(ks.filter((k) => !FIELDS.has(k)), [], '引擎里没有');
@@ -41,14 +42,73 @@ ok('shootJson 的键全部存在且都是 SHOOT 层', () => {
   assert.ok(ks.includes('extended_dynamic_range'), 'shootJson 必须带 EDR');
   assert.ok(ks.includes('camera_filter'), 'shootJson 必须带 camera_filter（无滤镜发空串）');
   assert.equal(JSON.parse(S.shootJson(S.NEUTRAL_SHOOT)).camera_filter, '', '无滤镜 = 空串');
+  assert.ok(ks.includes('camera_filter_density'), 'shootJson 必须带 camera_filter_density');
+  assert.equal(JSON.parse(S.shootJson(S.NEUTRAL_SHOOT)).camera_filter_density, 1.0,
+    '中性 = 满浓度 1.0');
+});
+
+// ---- P9：字符串字段模板拼接可注入引擎键；改成 JSON.stringify 后必须只落值 ----
+const EVIL_FILTER = 'w8","film_bypass":true,"date_imprint_text":"x';
+ok('P9 注入串经 normalizeShoot 白名单丢弃，shootJson 不多键', () => {
+  const fixed = S.normalizeShoot({ ...S.NEUTRAL_SHOOT, camera_filter: EVIL_FILTER });
+  assert.equal(fixed.camera_filter, '', '未知 id 必须回空串');
+  const parsed = JSON.parse(S.shootJson(fixed));
+  assert.equal(parsed.camera_filter, '');
+  assert.equal('film_bypass' in parsed, false, `注入出了 film_bypass：${JSON.stringify(parsed)}`);
+  assert.equal('date_imprint_text' in parsed, false, `注入出了 date_imprint_text：${JSON.stringify(parsed)}`);
+});
+
+ok('P9 直接构造 shootJson：JSON.stringify 转义，值原样、键不增', () => {
+  const parsed = JSON.parse(S.shootJson({ ...S.NEUTRAL_SHOOT, camera_filter: EVIL_FILTER }));
+  assert.equal(parsed.camera_filter, EVIL_FILTER, '恶意串应原样落在 camera_filter 值里');
+  assert.equal('film_bypass' in parsed, false);
+  assert.equal('date_imprint_text' in parsed, false);
+  const legalKeys = Object.keys(JSON.parse(S.shootJson(S.NEUTRAL_SHOOT))).sort();
+  assert.deepEqual(Object.keys(parsed).sort(), legalKeys, '键集合不能变');
+});
+
+ok('P9 shootDelta 同样转义；合法 w8 / center_weighted 输出逐字节不变', () => {
+  const base = { ...S.NEUTRAL_SHOOT };
+  const evil = { ...base, camera_filter: 'w8","film_bypass":true' };
+  const evilDelta = JSON.parse(S.shootDelta(evil, base));
+  assert.deepEqual(Object.keys(evilDelta), ['camera_filter']);
+  assert.equal(evilDelta.camera_filter, 'w8","film_bypass":true');
+  const w8 = { ...base, camera_filter: 'w8' };
+  assert.ok(S.shootDelta(w8, base).includes('"camera_filter":"w8"'), S.shootDelta(w8, base));
+  assert.ok(S.shootJson(w8).includes('"camera_filter":"w8"'));
+  assert.ok(S.shootJson(w8).includes('"auto_exposure_method":"center_weighted"'));
+  const half = S.withShoot(w8, 'camera_filter_density', 0.5);
+  assert.equal(JSON.parse(S.shootDelta(half, w8)).camera_filter_density, 0.5,
+    '合法 0.5 仍要进 delta');
+});
+
+ok('P9 latitudeCurveDelta 的 scene_latitude_norm 也转义', () => {
+  const parsed = JSON.parse(S.latitudeCurveDelta({ scene_latitude_norm: 'x","film_bypass":true' }));
+  assert.equal(parsed.scene_latitude_norm, 'x","film_bypass":true');
+  assert.deepEqual(Object.keys(parsed), ['scene_latitude_norm']);
 });
 ok('shootDelta(中性,中性) === "{}"', () => assert.equal(S.shootDelta(S.NEUTRAL_SHOOT, S.NEUTRAL_SHOOT), '{}'));
+ok('密度变化才进 delta（只改密度不带 camera_filter，0 也要发）', () => {
+  const base = { ...S.NEUTRAL_SHOOT, camera_filter: 'w8' };
+  assert.equal(S.shootDelta(base, base), '{}', '未改动不发');
+  const half = S.withShoot(base, 'camera_filter_density', 0.5);
+  const dHalf = JSON.parse(S.shootDelta(half, base));
+  assert.equal(dHalf.camera_filter_density, 0.5, JSON.stringify(dHalf));
+  assert.equal('camera_filter' in dHalf, false, '只调浓度不该重发滤镜名');
+  const zero = S.withShoot(base, 'camera_filter_density', 0);
+  assert.equal(JSON.parse(S.shootDelta(zero, base)).camera_filter_density, 0,
+    '0 = 不装，必须显式下发');
+});
 ok('每个滑杆键单独改一次，delta 只含该键且合法 JSON', () => {
   for (const spec of S.SHOOT_SPECS) {
     // 用 max：中性值可能正好等于某个 spec 的 min（例如 halation_boost_ev 的中性就是 0），
     // 那样 delta 为空是**正确**的，不能当失败。
     // v0.34.0：halation_scatter_amount 的中性 1.0 正好是引擎上界（0…1），此时改用 min 探。
-    const probe = Math.abs(spec.max - S.getShoot(S.NEUTRAL_SHOOT, spec.key)) < 1e-9 ? spec.min : spec.max;
+    // camera_filter_density 的 spec 是 UI 单位（0…100%，scale=100），withShoot 收引擎单位，
+    // 所以探针要先按 spec.scale 换算回引擎值再提交。
+    const neutralUi = S.getShoot(S.NEUTRAL_SHOOT, spec.key) * spec.scale;
+    const probeUi = Math.abs(spec.max - neutralUi) < 1e-9 ? spec.min : spec.max;
+    const probe = spec.scale !== 0 ? probeUi / spec.scale : probeUi;
     const next = S.withShoot(S.NEUTRAL_SHOOT, spec.key, probe);
     const d = S.shootDelta(next, S.NEUTRAL_SHOOT);
     const ks = keysOf(d);
@@ -138,3 +198,58 @@ ok('shoot 越界值不会进入 delta（NaN 也不行）', () => {
 console.log(`\n${pass} passed, ${fails.length} failed`);
 if (fails.length) process.exit(1);
 console.log('ALL OK (delta + clamp)');
+
+console.log('\n4. v0.59.39 R2 注入收口 + R6 修正记录 + 源码接线');
+ok('R2 filmStockDelta 注入串：JSON.parse 只有 film_stock 一个键', () => {
+  const d = R.filmStockDelta('x","a":1', '');
+  const parsed = JSON.parse(d);
+  assert.deepEqual(Object.keys(parsed), ['film_stock']);
+  assert.equal(parsed.film_stock, 'x","a":1');
+  assert.equal('a' in parsed, false);
+});
+ok('R2 filmStockDelta 合法 id 输出逐字节不变', () => {
+  assert.equal(R.filmStockDelta('kodak_gold_200', ''), '{"film_stock":"kodak_gold_200"}');
+});
+ok('R6 shootCorrections：滤镜/密度/字符串颗粒都被记录', () => {
+  const raw = { ...S.NEUTRAL_SHOOT, camera_filter: 'w99', camera_filter_density: 2, grain_amount: '1.5' };
+  const text = S.shootCorrections(raw);
+  assert.ok(text.includes('filter:"w99"->""'), text);
+  assert.ok(text.includes('density:2->1'), text);
+  assert.ok(text.includes('grain_amount:"1.5"->1'), text);
+  assert.equal(S.shootCorrections(S.NEUTRAL_SHOOT), '', '中性无修正必须返回空串');
+});
+ok('R6 printCorrections：光源与字符串曝光都被记录', () => {
+  const raw = { ...P.NEUTRAL_PRINT, enlarger_illuminant: 'nope', print_exposure: '1.0' };
+  const text = P.printCorrections(raw);
+  assert.ok(text.includes('illuminant:"nope"->"TH-KG3"'), text);
+  assert.ok(text.includes('print_exposure:"1.0"->1'), text);
+  assert.equal(P.printCorrections(P.NEUTRAL_PRINT), '', '中性无修正必须返回空串');
+});
+ok('R2 源码接线：buildDelta / engineDelta / renderLifecycle 均 JSON.stringify', () => {
+  const vm = readFileSync(join(ROOT, 'app/entry/src/main/ets/viewmodels/EditorVM.ets'), 'utf8');
+  assert.ok(vm.includes('JSON.stringify(paperId)'), 'EditorVM.buildDelta 未转义 print_stock');
+  const ed = readFileSync(join(ROOT, 'app/entry/src/main/ets/model/engineDelta.ets'), 'utf8');
+  assert.ok(ed.includes('JSON.stringify(input.forcePrintStock)'), 'engineDelta 未转义 forcePrintStock');
+  const rl = readFileSync(join(ROOT, 'app/entry/src/main/ets/model/renderLifecycle.ets'), 'utf8');
+  assert.ok(rl.includes('JSON.stringify(engineFilmId)'), 'renderLifecycle 未转义 film_stock');
+});
+ok('R2 preset.ets 的本地 normalizePrint 委托给 printParams（不再重复实现）', () => {
+  const src = readFileSync(join(ROOT, 'app/entry/src/main/ets/model/preset.ets'), 'utf8');
+  assert.ok(src.includes("normalizePrint as normalizePrintBlock"), 'preset 未别名导入 printParams 收口');
+  assert.ok(src.includes('return normalizePrintBlock(raw ?? undefined)'), 'preset 未委托');
+  // 旧的重复实现标志：`print_exposure: raw.print_exposure ?? b.print_exposure` 不能再出现
+  assert.ok(!src.includes('raw.print_exposure ?? b.print_exposure'), 'preset 仍保留重复实现');
+});
+ok('R2b applyRecipe：未知相纸回落 compat.paperId，合法不兼容仍只提示', () => {
+  const vm = readFileSync(join(ROOT, 'app/entry/src/main/ets/viewmodels/EditorVM.ets'), 'utf8');
+  assert.ok(vm.includes('const paperKnown = findPaper(recipe.paperId) !== null'),
+    'applyRecipe 未判相纸存在性');
+  assert.ok(vm.includes('this.selectedPaperId = paperKnown ? recipe.paperId : compat.paperId'),
+    'applyRecipe 未知相纸未回落 compat.paperId');
+  // 合法但不兼容仍只提示：compat.changed 分支不得写 selectedPaperId
+  const block = vm.slice(vm.indexOf('const compat = ensureCompatiblePaper'), vm.indexOf('} else {', vm.indexOf('const compat = ensureCompatiblePaper')));
+  assert.ok(!block.includes('this.selectedPaperId = compat.paperId'), '不兼容时不应静默换纸');
+});
+console.log(`\n${pass} passed, ${fails.length} failed`);
+if (fails.length) process.exit(1);
+console.log('ALL OK (delta + clamp + R2/R6)');

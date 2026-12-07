@@ -17,6 +17,11 @@ constexpr double kSqrt2Pi = 2.50662827463100050242;
 // `_HANATOS2025_MAX_CORRECTION_STOPS`, the bound the surface fit was made with.
 constexpr double kMaxCorrectionStops = 2.0;
 
+// The transmittance tables use 0 for "below the measurement floor". A finite
+// floor lets a hard cut-off open up at low densities; s >= 1 uses the table
+// untouched, so the default render stays bit-for-bit identical.
+constexpr double kFilterDensityFloor = 1e-4;
+
 double clip01(double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
 
 // Jakob & Hanika 2019's algebraic sigmoid, bounded to +/- max_val.
@@ -170,16 +175,22 @@ bool film_sensitivity(const Colour& colour, const Blob& blob, const Profile& fil
     // 18 % grey keeps its exposure -- the filter factor is given.
     for (const CameraFilter& f : kCameraFilters) {
         if (camera.filter != f.name) continue;
+        double s = camera.filter_density;
+        if (!std::isfinite(s) || s < 0.0) s = 0.0;
+        else if (s > 1.0) s = 1.0;
         Vec light;
         if (!standard_illuminant(colour, blob, film.info.reference_illuminant, light, error)) return false;
         double num = 0.0, den = 0.0;
         for (size_t i = 0; i < n; ++i) {
-            num += out[3 * i + 1] * f.t[i] * light[i];
+            const double t = (s >= 1.0) ? f.t[i] : std::pow(std::max(f.t[i], kFilterDensityFloor), s);
+            num += out[3 * i + 1] * t * light[i];
             den += out[3 * i + 1] * light[i];
         }
         const double factor = (den > 0.0 && num > 0.0) ? num / den : 1.0;
-        for (size_t i = 0; i < n; ++i)
-            for (int c = 0; c < 3; ++c) out[3 * i + size_t(c)] *= f.t[i] / factor;
+        for (size_t i = 0; i < n; ++i) {
+            const double t = (s >= 1.0) ? f.t[i] : std::pow(std::max(f.t[i], kFilterDensityFloor), s);
+            for (int c = 0; c < 3; ++c) out[3 * i + size_t(c)] *= t / factor;
+        }
     }
     if (!(camera.filter_uv[0] > 0.0 || camera.filter_ir[0] > 0.0)) return true;
 

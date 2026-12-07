@@ -188,8 +188,8 @@ PASSED=0; FAILED=0; MANUALC=0; SKIPPED=0
 log()  { printf '%s\n' "$*"; }
 h()    { "$HDC" -t "$SERIAL" "$@"; }
 wpath() {
-  if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else
-    if [[ $1 == /?/* ]]; then printf '%s:/%s' "${1:1:1}" "${1:3}"; else printf '%s' "$1"; fi
+  if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else
+    if [[ $1 == /?/* ]]; then printf '%s:\\%s' "${1:1:1}" "${1:3//\//\\}"; else printf '%s' "$1"; fi
   fi
 }
 

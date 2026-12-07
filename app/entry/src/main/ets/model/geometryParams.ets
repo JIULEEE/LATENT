@@ -1005,7 +1005,7 @@ export const CROP_RATIO_CARDS: CropRatioCard[] = [
 ];
 
 /** 半格双帧的 37:24（竖幅时自动取 24:37，见 `pairCropAspect`）。 */
-export const PAIR_RATIO = 37 / 24;
+export const PAIR_LANDSCAPE_RATIO = 37 / 24;
 
 /**
  * v0.49.0 审查 M2：双帧开启时只允许「整幅 / 37:24」。
@@ -1013,7 +1013,7 @@ export const PAIR_RATIO = 37 / 24;
  */
 export const PAIR_CROP_RATIO_CARDS: CropRatioCard[] = [
   { label: '整幅', aspect: 0, gate: '135_half' },
-  { label: '37:24', aspect: PAIR_RATIO, gate: '135_half' }
+  { label: '37:24', aspect: PAIR_LANDSCAPE_RATIO, gate: '135_half' }
 ];
 
 export function cropRatioCards(pairActive: boolean): CropRatioCard[] {
@@ -1022,7 +1022,7 @@ export function cropRatioCards(pairActive: boolean): CropRatioCard[] {
 
 /** 拼版画布朝向跟随源图：横幅 37:24，竖幅 24:37。 */
 export function pairCropAspect(width: number, height: number): number {
-  return width >= height ? PAIR_RATIO : 1 / PAIR_RATIO;
+  return width >= height ? PAIR_LANDSCAPE_RATIO : 1 / PAIR_LANDSCAPE_RATIO;
 }
 
 /**

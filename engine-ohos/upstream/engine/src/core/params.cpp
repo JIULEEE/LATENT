@@ -206,6 +206,10 @@ const SchemaField kFields[] = {
     // The lens's colour filter (B&W research, 2026-10-07). Native only. SHOOT:
     // it changes the light the negative is made of.
     {"camera_filter",            "camera.filter",                         S, SHOOT, false, 0, 0, false},
+    // The dye density of that filter: 0 = none, 1 = the nominal Wratten
+    // transmittance, in between scales the density. Native only, SHOOT, and
+    // not live: it changes the negative.
+    {"camera_filter_density",    "camera.filter_density",                 F, SHOOT, true, 0.0, 1.0, false},
     // The stops a recorded highlight is taken to have been clipped by, for the
     // back-reflection halo only (a film with no anti-halation layer). Native
     // only, SHOOT, after `camera_filter`. Every film with a layer ignores it.
@@ -276,6 +280,7 @@ double* float_slot(Params& p, const std::string& path) {
     if (path == "camera.exposure_compensation_ev") return &p.camera.exposure_compensation_ev;
     if (path == "camera.film_format_mm") return &p.camera.film_format_mm;
     if (path == "camera.lens_blur_um") return &p.camera.lens_blur_um;
+    if (path == "camera.filter_density") return &p.camera.filter_density;
     if (path == "film_render.halation.halation_amount") return &p.film_render.halation.halation_amount;
     if (path == "film_render.halation.boost_ev") return &p.film_render.halation.boost_ev;
     if (path == "film_render.halation.headroom_ev") return &p.film_render.halation.headroom_ev;

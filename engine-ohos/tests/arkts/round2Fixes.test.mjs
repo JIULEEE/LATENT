@@ -21,6 +21,8 @@ const ED = read('pages/S2Editor.ets');
 const HOME = read('pages/S1Home.ets');
 const MKT = read('pages/S7Market.ets');
 const EXP = read('services/exportService.ets');
+const EXP_JPEG_CODEC = read('services/export/jpegCodec.ets');
+const EXP_COORD = read('viewmodels/editorExportCoordinator.ets');
 const BATCH = read('services/batchExport.ets');
 const PREV = read('services/presetPreviewService.ets');
 const STORE = read('services/projectStore.ets');
@@ -69,12 +71,14 @@ ok('P3 编辑器每帧内存统计改 TaskPool，不再同步等 g_mu', () => {
 
 console.log('\n导出');
 ok('E1 JPEG 导出前会话不在就先重建（12/24MP 导出后再导一张）', () => {
-  const body = between(VM, '  async exportJpeg(', '      await this.flushPendingEdits();');
-  assert.ok(body.includes('needsSessionRebuild(this.sessionOpen, this.token)'));
-  assert.ok(body.includes('await this.rebuildShoot();'));
+  assert.ok(VM.includes('this.exporter.exportJpeg(tier, gallery)'), 'EditorVM 未委托 exportJpeg');
+  const body = between(EXP_COORD, '  async exportJpeg(', '      await this.host.flushPendingEdits();');
+  assert.ok(body.includes('needsSessionRebuild(this.host.isSessionOpen(), this.host.getToken())'));
+  assert.ok(body.includes('await this.host.rebuildShoot();'));
 });
 ok('E2 ICC 标签按输出色域（sRGB），不按输入色域', () => {
-  const body = between(EXP, 'function iccForExport(', '\n}\n');
+  assert.ok(EXP.includes('iccForExport'), 'exportService 门面须重导出 iccForExport');
+  const body = between(EXP_JPEG_CODEC, 'function iccForExport(', '\n}\n');
   assert.ok(body.includes('profileForSpace(context, OUTPUT_COLOR_SPACE)'));
   assert.ok(!code(body).includes("AppStorage.get<string>('inputSpace')"));
 });
@@ -97,8 +101,8 @@ ok('H1 frameForEngine：开关关闭时边框与背印都关', () => {
 ok('H1 编辑器 / 批量 / 配方预览下发边框都过 frameForEngine', () => {
   assert.ok(VM.includes('frameJson(this.engineFrame(this.frame))'));
   assert.ok(VM.includes('frameForEngine(this.committedFrame, this.committedFrameOn)'));
-  assert.ok(BATCH.includes("frameJson(frameForEngine(frame, AppStorage.get<boolean>('experimentalUi') ?? true))"));
-  assert.ok(PREV.includes("frameJson(frameForEngine(frame, AppStorage.get<boolean>('experimentalUi') ?? true))"));
+  assert.ok(BATCH.includes("frameForEngine(frame, AppStorage.get<boolean>('experimentalUi') ?? true)"));
+  assert.ok(PREV.includes("frameForEngine(frame, AppStorage.get<boolean>('experimentalUi') ?? true)"));
   assert.ok(ED.includes('this.vm.syncFrameSetting();'), '从设置页回来要补提交');
 });
 ok('H2 编辑器写 editorProjectId 并消费 pendingPresetApply', () => {
@@ -194,7 +198,7 @@ ok('A9 宽容度曲线随配方保存、读回，批量也下发', () => {
   assert.ok(STORE.includes('latitudeCurve?: string;') && STORE.includes('latitudeCurve: recipe.latitudeCurve,'));
   assert.ok(between(VM, '  currentRecipe(): Recipe {', '  async closeSession()').includes('latitudeCurve:'));
   assert.ok(VM.includes('isLatitudeCurve(recipe.latitudeCurve)'));
-  assert.ok(BATCH.includes('const curve = recipe.latitudeCurve;'));
+  assert.ok(BATCH.includes('latitudeCurve: recipe.latitudeCurve'));
 });
 ok('A10 saveRecipe 没带 sourceBits 时沿用盘上的值', () => {
   const body = between(STORE, 'async saveRecipe(', 'async savePreview(');

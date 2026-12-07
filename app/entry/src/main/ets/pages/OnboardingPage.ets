@@ -23,6 +23,7 @@ import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPE
 import { saveOnboardingSeen } from '../services/debugService';
 import { DARK, FONT_FAMILY, METRICS, RADIUS, SPACE, TYPE } from '../theme/tokens';
 import { pageCurve } from '../components/motion';
+import { APP_KEY } from '../model/appKeys';
 
 /** 从设置重看时传 `{ replay: true }`，结束时 back() 而不是 replace 到首页。 */
 interface OnboardingParams {
@@ -83,7 +84,7 @@ struct OnboardingPage {
   aboutToAppear(): void {
     const params = router.getParams() as OnboardingParams;
     this.replay = params !== undefined && params !== null && params.replay === true;
-    this.hasImmersive = (AppStorage.get<number>('materialTypes') ?? -1) > 0;
+    this.hasImmersive = (AppStorage.get<number>(APP_KEY.MATERIAL_TYPES) ?? -1) > 0;
   }
 
   /**

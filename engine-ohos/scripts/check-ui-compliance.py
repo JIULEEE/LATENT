@@ -1152,36 +1152,57 @@ def check_badge_ring(root, results):
                            len(BADGE_RING_BASES) * len(PALETTE_OBJECTS), BADGE_RING_MIN)))
 
 
-def parse_palettes(root):
-    """解析 theme/palettes.ets 的四个 `export const X: ColorTokens = {...}`。
-
-    返回 {对象名: {字段: (色值, 行号)}}；文件不存在返回 None。
-    """
-    path = Path(root) / PALETTE_REL
+def _parse_color_token_objects(path):
+    """解析单个文件中的 `export const X: ColorTokens = {...}` 与别名 `= Y`。"""
     if not path.is_file():
-        return None
+        return None, {}
     try:
         lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
     except OSError:
-        return None
+        return None, {}
     objects = {}
+    aliases = {}
     i = 0
     while i < len(lines):
         m = re.match(r'\s*export\s+const\s+([A-Za-z_]\w*)\s*:\s*ColorTokens\s*=\s*\{',
                      lines[i])
-        if not m:
-            i += 1
+        if m:
+            name = m.group(1)
+            fields = {}
+            j = i + 1
+            while j < len(lines) and '};' not in lines[j]:
+                fm = re.match(r"\s*([A-Za-z_]\w*)\s*:\s*'([^']*)'\s*,?", lines[j])
+                if fm:
+                    fields[fm.group(1)] = (fm.group(2), j + 1)
+                j += 1
+            objects[name] = fields
+            i = j + 1
             continue
-        name = m.group(1)
-        fields = {}
-        j = i + 1
-        while j < len(lines) and '};' not in lines[j]:
-            fm = re.match(r"\s*([A-Za-z_]\w*)\s*:\s*'([^']*)'\s*,?", lines[j])
-            if fm:
-                fields[fm.group(1)] = (fm.group(2), j + 1)
-            j += 1
-        objects[name] = fields
-        i = j + 1
+        am = re.match(r'\s*export\s+const\s+([A-Za-z_]\w*)\s*:\s*ColorTokens\s*=\s*([A-Za-z_]\w*)\s*;',
+                      lines[i])
+        if am:
+            aliases[am.group(1)] = am.group(2)
+        i += 1
+    return objects, aliases
+
+
+def parse_palettes(root):
+    """解析 theme/palettes.ets 的四个 `export const X: ColorTokens = {...}`（含复用 default.ets 的别名）。
+
+    返回 {对象名: {字段: (色值, 行号)}}；文件不存在返回 None。
+    """
+    palette_path = Path(root) / PALETTE_REL
+    objects, aliases = _parse_color_token_objects(palette_path)
+    if objects is None:
+        return None
+    if aliases:
+        default_objects, _ = _parse_color_token_objects(palette_path.parent / 'default.ets')
+        pool = dict(objects)
+        if default_objects:
+            pool.update(default_objects)
+        for name, target in aliases.items():
+            if target in pool:
+                objects[name] = pool[target]
     return objects
 
 

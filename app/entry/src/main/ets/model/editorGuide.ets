@@ -407,9 +407,15 @@ const SHOOT_ENTRIES: GuideEntry[] = [
   ),
   new GuideEntry(
     'Wratten 档位',
-    '九档：无 / W8 / W11 / W12 / W15 / W21 / W25 / W47 / W58，编号与 Kodak Wratten 一致，id 与引擎 camera_filters.hpp 的 kCameraFilters[].name 逐字匹配（不认识的 id 会被整包拒绝）。',
+    '九档 + 密度 0–100%：无 / W8 / W11 / W12 / W15 / W21 / W25 / W47 / W58，编号与 Kodak Wratten 一致，id 与引擎 camera_filters.hpp 的 kCameraFilters[].name 逐字匹配（不认识的 id 会被整包拒绝）。',
     'W8 黄（轻暖、压蓝）；W11 黄绿（暖、压蓝紫）；W12 深黄（更强压蓝）；W15 深黄（更暖、天空更暗）；W21 橙（强压蓝绿、暖调重）；W25 红（只透长波，蓝天几乎全黑）；W47 蓝（压黄红，暖调变暗）；W58 绿（压品红，绿叶更亮）。',
     '彩色片日常 W8/W11；黑白分色按想要的天空深浅选 W12/W15（黄）、W25（红）、W47（蓝），W58 让绿叶与肤色分离。'
+  ),
+  new GuideEntry(
+    '滤镜密度',
+    '镜头前 Wratten 滤镜的染料浓度；0% = 不装，100% = 该档标称浓度，中间按光学密度缩放（不是图像透明度）。',
+    '只改负片的光谱曝光，不改颗粒 / 相纸 / 扫描 / 调色；和「配方强度」不是一回事。',
+    '先选 W8…W58，再拉密度；常用 50–100%；0% 等于没装滤镜；改档或改密度都会重建负片。'
   ),
   new GuideEntry(
     '光晕',
@@ -1288,8 +1294,9 @@ const GUIDE_VISUALS: GuideVisual[] = [
   vis('眩光开关', VISUAL_SWITCH, $r('sys.symbol.sun_max'), 0, 0, 0, '', '建议：关'),
   vis('边距', VISUAL_SLIDER, $r('sys.symbol.square_dashed'), 0, 10, 3, '0 – 10 mm', '建议 3.0 / 2.4 mm'),
   vis('高动态范围', VISUAL_SWITCH, $r('sys.symbol.sun_max'), 0, 0, 0, '', '默认：关 · 需相纸标定'),
-  vis('滤镜', VISUAL_CHOICE, $r('sys.symbol.camera_filters'), 0, 0, 2, '', '9 档'),
+  vis('滤镜', VISUAL_CHOICE, $r('sys.symbol.camera_filters'), 0, 0, 2, '', '9 档 + 密度'),
   vis('Wratten 档位', VISUAL_CHOICE, $r('sys.symbol.camera_filters'), 0, 0, 2, '', 'W8 – W58'),
+  vis('滤镜密度', VISUAL_SLIDER, $r('sys.symbol.camera_filters'), 0.5, 1, 0, '0 – 100 %', '默认 100 %'),
   vis('局部调整', VISUAL_SWITCH, $r('sys.symbol.circle_dashed'), 0, 0, 0, '', '建议：关'),
   vis('线性渐变', VISUAL_CHOICE, $r('sys.symbol.arrow_left_arrow_right'), 0, 0, 0, '', '有方向'),
   vis('圆形渐变', VISUAL_CHOICE, $r('sys.symbol.circle_dashed'), 0, 0, 0, '', '成团主体'),

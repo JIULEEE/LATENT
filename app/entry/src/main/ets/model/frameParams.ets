@@ -11,7 +11,7 @@
  * 仍不暴露：`overscan_gate`/`overscan_carrier`/`date_imprint_text_b`/`date_imprint_data_text`。
  * 单位：inset 两条是 mm（引擎 kFields 0…30，UI 只放到 10）。
  */
-import { SliderSpec } from './paramSpec';
+import type { SliderSpec } from './paramSpec';
 
 export type FrameKey =
   | 'overscan_active'
@@ -151,7 +151,7 @@ export const PAIR_GATE_ALONG_MM = 18;
 /** 两格之间的缝 1 mm。 */
 export const PAIR_GAP_MM = 1;
 /** 整幅比例（宽/高，竖送）：24 / 37 ≈ 0.6486。 */
-export const PAIR_RATIO = PAIR_ACROSS_MM / PAIR_ALONG_MM;
+export const PAIR_PORTRAIT_RATIO = PAIR_ACROSS_MM / PAIR_ALONG_MM;
 
 /**
  * 片门比例（宽/高，引擎 `across/along` 口径）。
@@ -159,7 +159,7 @@ export const PAIR_RATIO = PAIR_ACROSS_MM / PAIR_ALONG_MM;
  * 那 4 处单窗调用会跟着一起变。
  */
 export function frameGateRatio(format: string, pair: boolean): number {
-  if (pair && format === '135_half') return PAIR_RATIO;
+  if (pair && format === '135_half') return PAIR_PORTRAIT_RATIO;
   return frameRatioFor(format);
 }
 

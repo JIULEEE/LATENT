@@ -113,7 +113,8 @@ function shootHasNoDirectibleEffect(shoot: ShootParams): boolean {
     numEq(shoot.lens_blur_um, 0) &&
     numEq(shoot.density_curve_gamma, 1) &&
     !shoot.extended_dynamic_range &&
-    shoot.camera_filter.length === 0;
+    // 选了滤镜但密度 0%：光学上是恒等，允许直出；中间/满浓度都要走负片链。
+    (shoot.camera_filter.length === 0 || numEq(shoot.camera_filter_density, 0));
 }
 
 /** 唯一判定入口。 */

@@ -38,8 +38,11 @@ function between(src, from, to) {
 }
 
 const VM = code(read('viewmodels/EditorVM.ets'));
+const GEO_WORKER = code(read('viewmodels/editorGeoPreviewWorker.ets'));
+const HIST = code(read('viewmodels/editorHistoryStore.ets'));
 const S2 = code(read('pages/S2Editor.ets'));
 const S1 = code(read('pages/S1Home.ets'));
+const PIPE = code(read('services/importPipeline.ets'));
 
 // ---------- A：默认态 ----------
 ok('A 默认态 = 无胶片 + 其默认相纸 + 印相中性 + 该胶片前期默认', () => {
@@ -77,9 +80,11 @@ ok('A 新建项目与重置同源：materialDefaultsFor(无) 就是默认态的�
   }
 });
 ok('A S1Home.createFrom() 用 materialDefaultsFor，不再手写四项', () => {
-  assert.match(S1, /const defaults: MaterialDefaults = materialDefaultsFor\(film\);/);
-  assert.match(S1, /filmId: defaults\.filmId,\s+paperId: defaults\.paperId,\s+print: defaults\.print,\s+shoot: defaults\.shoot,/);
+  assert.match(S1, /return createProjectFromPrepared\(context, this\.store\(\), prepared, film,/);
+  assert.match(PIPE, /const defaults: MaterialDefaults = materialDefaultsFor\(film\);/);
+  assert.match(PIPE, /filmId: defaults\.filmId,\s+paperId: defaults\.paperId,\s+print: defaults\.print,\s+shoot: defaults\.shoot,/);
   assert.equal(/paperId: defaultPaperFor\(film\)\.id/.test(S1), false);
+  assert.equal(/paperId: defaultPaperFor\(film\)\.id/.test(PIPE), false);
 });
 ok('A VM：initialSnapshot / resetToInitial 已删除，重置走 defaultEditState + 可撤销的 shoot 层', () => {
   assert.equal(/initialSnapshot/.test(VM), false, 'initialSnapshot 残留');
@@ -90,14 +95,15 @@ ok('A VM：initialSnapshot / resetToInitial 已删除，重置走 defaultEditSta
   assert.match(body, /this\.pushHistory\(\{ snapshot: before, layer: 'shoot', label: '重置' \}\);/);
   assert.match(body, /await this\.applySnapshot\(target, 'shoot'\);/);
   assert.ok(body.indexOf('return false;') < body.indexOf('this.pushHistory('), '早退必须在压历史之前');
-  const snap = between(VM, 'private defaultSnapshot(): Snapshot {', '\n  }\n');
+  assert.match(VM, /private defaultSnapshot\(\): Snapshot \{\s*return this\.history\.defaultSnapshot\(\);/);
+  const snap = between(HIST, '  defaultSnapshot(): Snapshot {', '\n  }\n');
   assert.match(snap, /const d = defaultEditState\(\);/);
-  assert.match(snap, /print: engineBaselinePrint\(this\.cNeutral, this\.mNeutral, this\.yNeutral\)/, '中性滤镜不写死');
+  assert.match(snap, /print: engineBaselinePrint\(this\.host\.getCNeutral\(\), this\.host\.getMNeutral\(\), this\.host\.getYNeutral\(\)\)/, '中性滤镜不写死');
   assert.equal(/sourceExif|sourceUri|sourceWidth/.test(snap), false, '源图信息不进快照');
 });
 ok('A 重置后引擎重查中性滤镜表：neutralRedigest 强制带 print_stock 且阻止跳过重建', () => {
   const sync = between(VM, 'const sentCurve = this.latitudeCurve;', "if (delta === '{}') {");
-  assert.match(sync, /if \(this\.neutralRedigest && !delta\.includes\('"print_stock"'\)\)/);
+  assert.match(sync, /forcePrintStock: this\.neutralRedigest \? this\.selectedPaperId : ''/);
   assert.match(sync, /this\.neutralRedigest = false;/);
   const skip = between(VM, 'private canSkipRebuild(): boolean {', '\n  }\n');
   assert.match(skip, /!this\.neutralRedigest/);
@@ -129,7 +135,9 @@ ok('C latitudeCurveOr / isLatitudeCurve：老数据缺项或损坏一律落默�
     'scene_latitude_norm', 'scene_latitude_shadow_knee']);
 });
 ok('C Snapshot 带 latitudeCurve / neutralManual，取 / 还 / 比 / 历史补缺四处都接了', () => {
-  const iface = between(VM, 'interface Snapshot {', '\n}\n');
+  assert.match(VM, /from '\.\/editorHistoryStore'/);
+  assert.match(VM, /export type \{[^}]*\bSnapshot\b[^}]*\};/);
+  const iface = between(HIST, 'export interface Snapshot {', '\n}\n');
   assert.match(iface, /latitudeCurve: string;/);
   assert.match(iface, /neutralManual: boolean;/);
   const take = between(VM, 'private stateSnapshot(): Snapshot {', '\n  }\n');
@@ -140,27 +148,32 @@ ok('C Snapshot 带 latitudeCurve / neutralManual，取 / 还 / 比 / 历史补�
   assert.match(apply, /this\.latitudeCurvePending = curveChanged \? nextCurve : '';/, '增量路径要把曲线带进引擎');
   assert.match(apply, /this\.neutralManual = snap\.neutralManual === true;/);
   assert.match(apply, /\|\| reframed \|\| curveChanged;/, '曲线变了必须进引擎');
-  const same = between(VM, 'function sameSnapshot(', '\n}\n');
+  const same = between(HIST, 'export function sameSnapshot(', '\n}\n');
   assert.match(same, /latitudeCurveOr\(a\.latitudeCurve\) === latitudeCurveOr\(b\.latitudeCurve\)/);
   assert.match(same, /\(a\.neutralManual === true\) === \(b\.neutralManual === true\)/);
-  const san = between(VM, 'private sanitizeHistory(', '\n  }\n');
+  assert.match(VM, /private restoreHistory\(\): void \{\s*this\.history\.restore\(\);/);
+  const san = between(HIST, 'private sanitizeHistory(', '\n  }\n');
   assert.match(san, /latitudeCurve/);
   assert.match(san, /neutralManual/);
 });
 
 // ---------- D：对比基准 ----------
 ok('D 对比基准从 prepared 出发，换图即失效', () => {
-  const key = between(VM, 'private geoSourceKeyOf(): string {', '\n  }\n');
+  assert.match(VM, /private geoSourceKeyOf\(\): string \{\s*return this\.geoPreview\.geoSourceKeyOf\(\);/);
+  assert.match(VM, /private async buildGeoSource\(\): Promise<void> \{\s*await this\.geoPreview\.buildGeoSource\(\);/);
+  const key = between(GEO_WORKER, 'geoSourceKeyOf(): string {', '\n  }\n');
   assert.equal(/uncroppedPrepared/.test(key), false);
-  assert.match(key, /const src = this\.prepared;/);
-  assert.match(key, /`p\$\{this\.preparedGen\}\|/);
-  const build = between(VM, 'const builtKey = this.geoSourceKeyOf();', 'this.geoSourceBusy = false;');
+  assert.match(key, /const src = this\.host\.getPrepared\(\);/);
+  assert.match(key, /`p\$\{this\.host\.getPreparedGen\(\)\}\|/);
+  const build = between(GEO_WORKER, 'const builtKey = this.geoSourceKeyOf();', 'this.geoSourceBusy = false;');
   assert.equal(/uncroppedPrepared/.test(build), false);
-  assert.match(build, /const src = this\.prepared;/);
+  assert.match(build, /const src = this\.host\.getPrepared\(\);/);
   assert.match(build, /this\.geoSourceKey = builtKey;/);
   const adopt = between(VM, 'private adoptPrepared(prepared: PreparedImage): void {', '\n  }\n');
   assert.match(adopt, /this\.preparedGen\+\+;/);
-  assert.match(adopt, /this\.geoSourceKey = '';/);
+  assert.match(adopt, /this\.geoPreview\.clearKey\(\);/);
+  const clearKey = between(GEO_WORKER, 'clearKey(): void {', '\n  }\n');
+  assert.match(clearKey, /this\.geoSourceKey = '';/);
 });
 
 // ---------- E / F：调色基线 ----------
@@ -268,7 +281,7 @@ ok('K 背印字形：led 与未知值归一到 lcd，引擎认识的三种原样
   assert.equal(style('data'), 'data');
 });
 ok('L sameSnapshot 比 LGG / 曲线 / HSL；冲刷与切后台覆盖边框 / 几何定时器；开关基线成功后才写', () => {
-  const same = between(VM, 'function sameSnapshot(', '\n}\n');
+  const same = between(HIST, 'export function sameSnapshot(', '\n}\n');
   assert.match(same, /sameLgg\(parseLgg\(a\.lgg\), parseLgg\(b\.lgg\)\)/);
   assert.match(same, /sameCurves\(parseCurves\(a\.curves\), parseCurves\(b\.curves\)\)/);
   assert.match(same, /sameHsl\(parseHsl\(a\.hsl\), parseHsl\(b\.hsl\)\)/);

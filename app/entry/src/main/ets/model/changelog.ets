@@ -18,9 +18,41 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '0.59.39',
+    date: '2026-12-07',
+    current: true,
+    items: [
+      '修复导入异常数值导致配方打不开',
+      '修复手改配方可注入额外渲染参数',
+      '参数卡保留画幅与光源信息',
+      '导入时被修正的参数会写入日志'
+    ]
+  },
+  {
+    version: '0.59.38',
+    date: '2026-11-30',
+    current: false,
+    items: [
+      '修复导入滤镜密度为异常值时的问题',
+      '参数卡显示滤镜名称与浓度',
+      '浓度 0% 换滤镜时提示画面不变',
+      '说明页补充滤镜密度常用范围'
+    ]
+  },
+  {
+    version: '0.59.37',
+    date: '2026-11-30',
+    current: false,
+    items: [
+      '镜头 Wratten 滤镜新增 0–100% 密度调节',
+      '0% 等于不装滤镜，100% 为该档标称浓度',
+      '只影响滤镜的负片曝光，不改变颗粒与相纸'
+    ]
+  },
+  {
     version: '0.59.36',
     date: '2026-11-20',
-    current: true,
+    current: false,
     items: [
       '内部维护：移除不再使用的旧构图面板',
       '裁切、透视的取消、重置与应用行为不变',

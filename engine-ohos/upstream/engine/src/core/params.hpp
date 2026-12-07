@@ -333,6 +333,9 @@ struct CameraParams {
     /// else: the film's edge print, fog and date back never pass the lens.
     /// The filter factor is given (18 % grey keeps its exposure). Native only.
     std::string filter;
+    /// 0..1; 1 = the nominal Wratten transmittance, lower values scale the
+    /// dye density (t^s, i.e. by optical density). Native only.
+    double filter_density = 1.0;
     DiffusionFilterParams diffusion_filter;
     SceneLatitudeParams scene_latitude;
 };

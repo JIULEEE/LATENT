@@ -10,16 +10,17 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '../../..');
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
 
-const CPP = read('app/entry/src/main/cpp/napi_init.cpp');
+const CPP = read('app/entry/src/main/cpp/napi_session.cpp');
 const DTS = read('app/entry/src/main/cpp/types/liblatent/Index.d.ts');
 const GK = read('app/entry/src/main/cpp/grade_kernel.h');
 const ES = read('app/entry/src/main/ets/services/engineService.ets');
 const VM = read('app/entry/src/main/ets/viewmodels/EditorVM.ets');
+const HIST = read('app/entry/src/main/ets/viewmodels/editorHistoryStore.ets');
 const ED = read('app/entry/src/main/ets/pages/S2Editor.ets');
 const HOME = read('app/entry/src/main/ets/pages/S1Home.ets');
 const IMG = read('app/entry/src/main/ets/services/imageService.ets');
 const SHEET = read('app/entry/src/main/ets/components/PresetSheet.ets');
-const MARKET = read('app/entry/src/main/ets/pages/S7Market.ets');
+const PRESET_VIEW = read('app/entry/src/main/ets/components/MarketPresetView.ets');
 
 let pass = 0;
 const fails = [];
@@ -103,15 +104,16 @@ ok('胶片卡预览闸门改成首帧触发 + 1.5 s 兜底', () => {
   assert.match(ED, /\}, 1500\);/);
 });
 ok('history.json 改成防抖写 + 离场 flush', () => {
-  assert.match(VM, /const HISTORY_PERSIST_MS = 600;/);
-  assert.match(VM, /private flushHistory\(\): void \{/);
+  assert.match(HIST, /export const HISTORY_PERSIST_MS = 600;/);
+  assert.match(HIST, /flush\(\): void \{/);
+  assert.match(VM, /private flushHistory\(\): void \{\s*this\.history\.flush\(\);/);
   assert.match(VM, /this\.persistRecipeNow\(\);/);
   const close = VM.slice(VM.indexOf('async closeSession(): Promise<void> {'));
   assert.match(close, /this\.flushHistory\(\);/);
 });
 ok('配方列表改走 listAsync（两个入口都换了）', () => {
   assert.match(SHEET, /await presetService\(\)\.listAsync\(this\.ctx\(\)\)/);
-  assert.match(MARKET, /await presetService\(\)\.listAsync\(context\)/);
+  assert.match(PRESET_VIEW, /await presetService\(\)\.listAsync\(context\)/);
 });
 ok('B5 冷渲染先出 800 快帧，再恢复 1600 正式档', () => {
   assert.match(VM, /const QUICK_EDGE = 800;/);

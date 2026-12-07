@@ -17,7 +17,7 @@ const {
 } = half;
 const {
   NEUTRAL_FRAME, withFrame, normalizeFrame, sameFrame, frameJson, frameGateRatio,
-  frameRatioFor, PAIR_RATIO, PAIR_ACROSS_MM, PAIR_ALONG_MM, PAIR_GATE_ALONG_MM, PAIR_GAP_MM
+  frameRatioFor, PAIR_PORTRAIT_RATIO, PAIR_ACROSS_MM, PAIR_ALONG_MM, PAIR_GATE_ALONG_MM, PAIR_GAP_MM
 } = fp;
 
 let pass = 0;
@@ -36,10 +36,10 @@ ok('37 × 24 mm、单窗 18 mm、缝 1 mm', () => {
   assert.equal(PAIR_ACROSS_MM, 24);
   assert.equal(PAIR_GATE_ALONG_MM, 18);
   assert.equal(PAIR_GAP_MM, 1);
-  assert.equal(PAIR_RATIO, 24 / 37);
+  assert.equal(PAIR_PORTRAIT_RATIO, 24 / 37);
 });
 ok('frameGateRatio：pair 走 24/37，非 pair 退回画幅表', () => {
-  assert.equal(frameGateRatio('135_half', true), PAIR_RATIO);
+  assert.equal(frameGateRatio('135_half', true), PAIR_PORTRAIT_RATIO);
   assert.equal(frameGateRatio('135_half', false), frameRatioFor('135_half'));
   assert.equal(frameGateRatio('135', true), frameRatioFor('135'), 'pair 只对 135_half 生效');
 });

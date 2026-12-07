@@ -67,6 +67,7 @@ commits.
 | §13 date back | `date_imprint_{active,text,text_b,data_text,style,corner,placement,size,ev,inset_x,inset_y}` | **refused** when `active` | refused |
 | §14 `filter_shift_scale` | `filter_shift_scale` | implemented (portable `printing.cpp`) | implemented, untested here |
 | §15 `camera_filter` (2026-10-07) | `camera_filter` | — | implemented (portable `hanatos.cpp`, `params.cpp`; table in `camera_filters.hpp`), untested here; `desktop/mock-host/schema-fields.json` does not list it yet |
+| `camera_filter_density` (native) | `camera_filter_density` | — | implemented (portable `hanatos.cpp` `film_sensitivity`; 0..1 density scaling; Linux x86_64 / Vulkan lavapipe `bw_checks.py` exercises both black-and-white Tri-X 400 on Multigrade and colour negative Kodak Portra 400 on Kodak Portra Endura; measured max abs diff **0.000000** for density 0 vs none and density 1 vs omitted (bound relaxed to `<= 1e-4` for real-device driver differences); **56 PASS / 0 FAIL**; not device) |
 | `io.digital_intermediate` (Cineon DI file) | | refused | refused |
 | anti-halation switch, highlight boost (9fa3b0d) | `halation`/`boost` fields | implemented via `spk_boost` | implemented, untested here |
 

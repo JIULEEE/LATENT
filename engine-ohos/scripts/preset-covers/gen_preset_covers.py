@@ -49,7 +49,7 @@ FRAME_RATIO_TABLE = {
     "4x5": 1.25,
     "8x10": 1.25,
 }
-PAIR_RATIO = 37.0 / 24.0
+PAIR_LANDSCAPE_RATIO = 37.0 / 24.0
 
 
 def parse_args():
@@ -85,11 +85,11 @@ def load_frame_ratios():
 def crop_ratio(frame_id, frame, parsed):
     """Width/height of the gate the engine will validate.
 
-    135_half in pair mode is the whole 37 x 24 mm pair (PAIR_RATIO); single
+    135_half in pair mode is the whole 37 x 24 mm pair (PAIR_LANDSCAPE_RATIO); single
     half-frame is 24 x 18 = 0.75.
     """
     if frame_id == "135_half" and frame.get("overscan_pair"):
-        return PAIR_RATIO
+        return PAIR_LANDSCAPE_RATIO
     if frame_id in parsed:
         return parsed[frame_id]
     return FRAME_RATIO_TABLE.get(frame_id, 0.0)

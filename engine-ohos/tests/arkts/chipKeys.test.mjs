@@ -30,13 +30,13 @@ const KEYS = [
   'imprint', 'rotate', 'crop', 'perspective',
   'local_active', 'local_linear', 'local_radial', 'local_ev', 'local_temp', 'local_sat',
   'local_center_x', 'local_center_y', 'local_angle', 'local_length', 'local_feather',
-  'edr', 'camera_filter',
+  'edr', 'camera_filter', 'camera_filter_density',
   // G9：RAW 白平衡（只在 RAW 源图上出现）。
   'raw_wb_temp', 'raw_wb_tint'
 ];
 
 console.log('1. 对照表条数与 key 唯一性');
-ok('条数 = 57', chipEntryCount() === 57);
+ok('条数 = 58', chipEntryCount() === 58);
 ok('测试清单覆盖全部条目', KEYS.length === chipEntryCount());
 const seen = new Set();
 for (const key of KEYS) {

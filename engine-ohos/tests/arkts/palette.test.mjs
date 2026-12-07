@@ -4,15 +4,20 @@
 //         overlayText / overlayTextDim 是压在深色遮罩上的固定浅色字，四套皮肤都不能缺。
 // 用法：由 run.sh 拷成 .build/{default,palettes}.ts 后 `node palette.test.mjs`。
 import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const PALETTES_TS = join(HERE, '.build/palettes.ts');
+// palettes.ets 复用 ./default 的 NEGATIVE_DEFAULT；Node ESM 需显式 .ts 扩展名。
+writeFileSync(PALETTES_TS,
+  readFileSync(PALETTES_TS, 'utf8').replace(/from '\.\/default'/g, "from './default.ts'"));
 const { NEGATIVE_DEFAULT } = await import(pathToFileURL(join(HERE, '.build/default.ts')).href);
 const {
   THEME_ORDER, THEME_META, paletteOf, NEGATIVE, SAFELIGHT, PROOF, LIGHTBOX
-} = await import(pathToFileURL(join(HERE, '.build/palettes.ts')).href);
+} = await import(pathToFileURL(PALETTES_TS).href);
 
 let passed = 0;
 const fails = [];

@@ -152,9 +152,10 @@ ok('项3 接线：boot 在 prepareBorderFrame 之前迁移一次；标记随配�
 // ---------------------------------------------------------------------------- 项 4
 const strip = (t) => t.replace(/\r\n/g, '\n').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
 ok('项4 全工程 ets 不再有同步 engineStatus( / memoryReport( 调用（engineService 定义除外）', () => {
-  const files = ['pages/DiagnosticsPage.ets', 'services/sampleMatrixService.ets', 'viewmodels/EditorVM.ets',
+  const files = ['pages/DiagnosticsPage.ets', 'services/diagnosticsRunner.ets', 'services/sampleMatrixService.ets', 'viewmodels/EditorVM.ets',
     'pages/S2Editor.ets', 'pages/S1Home.ets', 'pages/S6Settings.ets', 'services/batchExport.ets',
-    'services/presetPreviewService.ets', 'services/marketPreviewService.ets', 'services/filmPreviewService.ets'];
+    'services/presetPreviewService.ets', 'services/marketPreviewService.ets', 'services/filmPreviewService.ets',
+    'services/previewBase.ets'];
   for (const f of files) {
     const c = strip(src(f));
     assert.ok(!/[^A-Za-z.]engineStatus\(/.test(c), `${f} engineStatus(`);
@@ -163,6 +164,7 @@ ok('项4 全工程 ets 不再有同步 engineStatus( / memoryReport( 调用（en
 });
 ok('项4 诊断页：refresh 异步、带代次与占位；spv 计数异步；不再同步 ensureResources / listFileSync', () => {
   const d = strip(src('pages/DiagnosticsPage.ets'));
+  const dr = strip(src('services/diagnosticsRunner.ets'));
   assert.ok(d.includes('private async refresh(): Promise<void> {'));
   assert.ok(d.includes('engineStatusAsync()') && d.includes('memoryReportAsync()'));
   assert.ok(d.includes('const seq = ++this.refreshSeq;'));
@@ -172,11 +174,13 @@ ok('项4 诊断页：refresh 异步、带代次与占位；spv 计数异步；�
   assert.ok(d.includes('withTimeout<string[]>(fs.listFile(dir)'));
   assert.ok(!d.includes('listFileSync'));
   assert.ok(!/[^A-Za-z]ensureResources\(/.test(d));
+  assert.ok(!/[^A-Za-z]ensureResources\(/.test(dr));
   assert.ok(!d.includes('spvCount('));
   // diagfix：spv 文案抽到 model/asyncGuard，失败落「读取失败：…」。
   assert.ok(d.includes('spvCountNote(this.spvError, this.spvTotal)'));
   assert.ok(d.includes('statusNote(this.status === null, this.refreshing, this.failed,'));
-  assert.ok(d.includes('const mem = await memoryReportAsync();'), 'probe step 12');
+  assert.ok(d.includes('await executeProbeStages('), 'DiagnosticsPage delegates probe stages to diagnosticsRunner');
+  assert.ok(dr.includes('const mem = await memoryReportAsync();'), 'probe step 12 in diagnosticsRunner');
 });
 ok('项4 样张矩阵 engineReady 走 engineStatusAsync', () => {
   const m = strip(src('services/sampleMatrixService.ets'));
@@ -233,7 +237,7 @@ ok('项6b regradeCacheTag：ok → hit；stage=cache → miss；其它失败 →
   assert.equal(RL.regradeCacheTag(undefined, undefined), 'error');
 });
 ok('项6b 回包形状：native Regrade 成功 JSON 不含 cache 字段（旧判据必然 miss）；engineService 改用 regradeCacheTag', () => {
-  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_session.cpp'), 'utf8');
   const at = cpp.indexOf('napi_value Regrade(');
   const end = cpp.indexOf('napi_value GradeRgba8(', at);
   const body = cpp.slice(at, end);
@@ -242,14 +246,15 @@ ok('项6b 回包形状：native Regrade 成功 JSON 不含 cache 字段（旧判
   const es = strip(src('services/engineService.ets'));
   assert.ok(es.includes('regrade:${tier}:${regradeCacheTag(report.ok, report.stage)}'));
   assert.ok(!es.includes("report.cache === 'cache'"));
-  assert.ok(strip(src('pages/DiagnosticsPage.ets')).includes('cache=${regradeCacheTag(report.ok, report.stage)}'));
+  assert.ok(strip(src('pages/DiagnosticsPage.ets')).includes('await executeProbeStages('));
+  assert.ok(strip(src('services/diagnosticsRunner.ets')).includes('cache=${regradeCacheTag(report.ok, report.stage)}'));
 });
 ok('项6b 降级重印日志措辞：不再写 "no 16-bit cache, falling back"，写明是预期的补缓存', () => {
   const vm = src('viewmodels/EditorVM.ets');
   assert.ok(!vm.includes('no 16-bit cache, falling back to one reprint'));
   assert.ok(vm.includes('live 16-bit cache empty (expected after an export/share render or '));
   // native：非 live 档渲染确实会清缓存（预期行为的依据）
-  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_session.cpp'), 'utf8');
   assert.ok(cpp.includes('result.reprint == 1 && tier == "live" && !slot.grade16.empty()'));
   assert.ok(cpp.includes('if (wrote && tier == "live" && result.rgba16 != nullptr &&'));
 });

@@ -74,9 +74,13 @@ ok('分享准备中 → 返回拒绝原因；空闲 → 放行', () => {
   assert.equal(typeof sharePrepBlockReason(true), 'string');
   assert.equal(sharePrepBlockReason(false), null);
 });
-ok('JPG / DI / CUBE 都查 sharePrepBlockReason', () => {
+ok('JPG / DI / CUBE 都查 sharePrepBlockReason（EditorVM 委托 + editorExportCoordinator 实现）', () => {
   const root = join(HERE, '..', '..', '..', 'app', 'entry', 'src', 'main', 'ets');
-  const src = readFileSync(join(root, 'viewmodels', 'EditorVM.ets'), 'utf8');
+  const vm = readFileSync(join(root, 'viewmodels', 'EditorVM.ets'), 'utf8');
+  for (const method of ['exportJpeg', 'exportDI', 'exportLUT']) {
+    assert.ok(vm.includes(`this.exporter.${method}(`), `EditorVM 缺 ${method} 委托`);
+  }
+  const src = readFileSync(join(root, 'viewmodels', 'editorExportCoordinator.ets'), 'utf8');
   assert.ok(src.includes("DI rejected reason=share-prep-busy"), 'DI 缺忙门');
   assert.ok(src.includes("CUBE rejected reason=share-prep-busy"), 'CUBE 缺忙门');
   const jpeg = src.slice(src.indexOf('async exportJpeg('), src.indexOf('async exportDI('));
@@ -84,10 +88,10 @@ ok('JPG / DI / CUBE 都查 sharePrepBlockReason', () => {
 });
 ok('DI 的 running 在 await rebuildShoot() 之前置位', () => {
   const root = join(HERE, '..', '..', '..', 'app', 'entry', 'src', 'main', 'ets');
-  const src = readFileSync(join(root, 'viewmodels', 'EditorVM.ets'), 'utf8');
+  const src = readFileSync(join(root, 'viewmodels', 'editorExportCoordinator.ets'), 'utf8');
   const di = src.slice(src.indexOf('async exportDI('), src.indexOf('async exportLUT('));
-  const running = di.indexOf("this.exportState = 'running'");
-  const firstAwait = di.indexOf('await this.rebuildShoot()');
+  const running = di.indexOf("this.host.setExportState('running')");
+  const firstAwait = di.indexOf('await this.host.rebuildShoot()');
   assert.ok(running >= 0, 'DI 未置 running');
   assert.ok(firstAwait >= 0, 'DI 未调 rebuildShoot');
   assert.ok(running < firstAwait, `running@${running} 必须早于 rebuildShoot@${firstAwait}`);

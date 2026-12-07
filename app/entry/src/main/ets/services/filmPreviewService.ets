@@ -19,16 +19,24 @@
  *
  * 调用方：`pages/S2Editor.ets`（可见区间 → `ensure`），页面销毁 → `dispose`。
  */
-import { fileIo as fs } from '@kit.CoreFileKit';
-import { image } from '@kit.ImageKit';
-import { closeSession, openSession, renderSession, setSessionParams } from './engineService';
+import { openSession } from './engineService';
 import { DEFAULT_FILM_ID, defaultPaperFor, findFilm, findPaper, isCompatible } from '../model/materials';
 import { shootDefaultsFor } from '../model/shootParams';
 import { PreparedImage, scalePrepared } from './imageService';
-import { FRAME_FORMATS, FrameFormat, frameGateRatio } from '../model/frameParams';
 import { pairCanvasRgba } from './pairCompose';
 import { LogService } from './logService';
 import { RenderParams } from '../model/types';
+import {
+  clearDirFiles,
+  closeSessionSafe,
+  cropPreparedForPreview,
+  ensureDirSync,
+  frameCropRatio,
+  listDirSafe,
+  messageOf,
+  renderTokenToJpeg,
+  shortHash
+} from './previewBase';
 
 const TAG = 'film_preview';
 /** 预览源图长边：卡片只有 54×66 vp，320 px 已经足够，再大只是浪费一次重印。 */
@@ -39,20 +47,6 @@ const PREVIEW_LONG_EDGE = 320;
  */
 const PREVIEW_PARAM_LONG_EDGE = 800;
 const JPEG_QUALITY = 80;
-
-function messageOf(error: Object): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-/** FNV-1a 的短哈希：只用来做缓存键，不需要抗碰撞。 */
-function shortHash(text: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    hash = hash ^ text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, '0');
-}
 
 class FilmPreviewService {
   /** 当前照片（VM 那份，只读）与其像素尺寸；用来判断是否换了图。 */
@@ -162,7 +156,7 @@ class FilmPreviewService {
     }
     if (this.pruneOnNextEnsure) {
       this.pruneOnNextEnsure = false;
-      this.purgeDisk();
+      clearDirFiles(this.dir);
     }
     const wanted: string[] = [];
     for (let i = 0; i < filmIds.length; i++) {
@@ -293,40 +287,36 @@ class FilmPreviewService {
   private async run(id: string, epoch: number, rev: string): Promise<void> {
     const base = this.smallSource();
     if (base === null) return;
-    // 边框：先裁到片门形状，否则引擎拒渲染（见 frameRatio 注释）。
+    // 边框：先裁到片门形状，否则引擎拒渲染（见 frameCropRatio 注释）。
     // 135 半格双帧：拼成 37:24 的两格图，不能把整图直接缩进片门（见 halfFrame.ets 头注）。
     const small = this.mode === 'frame'
-      ? (this.pair && id === '135_half' ? pairPrepared(base) : cropPrepared(base, frameRatio(id)))
+      ? (this.pair && id === '135_half' ? pairPrepared(base) : cropPreparedForPreview(base, frameCropRatio(id)))
       : base;
-    try {
-      fs.mkdirSync(this.dir, true);
-    } catch (error) {
-      // 目录已存在
-    }
+    ensureDirSync(this.dir);
     const started = Date.now();
     const token = await this.ensureSession(id, small);
     if (token.length === 0) return;
-    const report = await renderSession(token, 'live', false, this.logPath);
-    if (!report.ok) {
-      throw new Error(`${report.stage ?? 'render'}: ${report.error ?? 'failed'}`);
+    const res = await renderTokenToJpeg(
+      token,
+      this.logPath,
+      (width: number, height: number): string => `${this.dir}/${id}_${width}x${height}_${rev}.jpg`,
+      { quality: JPEG_QUALITY },
+      { isCancelled: (): boolean => epoch !== this.epoch }
+    );
+    if (res.cancelled) return;   // 用户已经换图/离开，结果不留用
+    if (!res.ok) {
+      const msg = res.stage === 'exception' || res.error === 'render 未返回像素'
+        ? res.error : `${res.stage}: ${res.error}`;
+      throw new Error(msg);
     }
-    const width = report.width ?? 0;
-    const height = report.height ?? 0;
-    const rgbaPath = report.rgba_path ?? '';
-    if (width <= 0 || height <= 0 || rgbaPath.length === 0) {
-      throw new Error('render 未返回像素');
-    }
-    const path = `${this.dir}/${id}_${width}x${height}_${rev}.jpg`;
-    await this.writeJpeg(rgbaPath, width, height, path);
-    if (epoch !== this.epoch) return;   // 用户已经换图/离开，结果不留用
-    this.paths.set(this.keyOf(rev, id), path);
-    this.notify(id, path);
+    this.paths.set(this.keyOf(rev, id), res.path);
+    this.notify(id, res.path);
     LogService.append(this.logPath, TAG,
-      `${this.mode}=${id} ${width}x${height} elapsed_ms=${(report.elapsed_ms ?? 0).toFixed(1)} ` +
-      `wall_ms=${Date.now() - started} path=${path}`);
+      `${this.mode}=${id} ${res.width}x${res.height} elapsed_ms=${res.elapsedMs.toFixed(1)} ` +
+      `wall_ms=${Date.now() - started} path=${res.path}`);
   }
 
-/**
+  /**
    * 每支胶片**重开会话**：params.cpp 里 `film_stock`/`print_stock` 在 set_params 时被显式跳过
    * （`if (kv.first == "film_stock" || kv.first == "print_stock") continue; // the caller loads profiles`），
    * 只发增量根本不会换胶片 —— 27 张预览会长得一模一样（用户 2026-11-04：「感觉这几个没什么区别」）。
@@ -381,12 +371,7 @@ class FilmPreviewService {
   private async dropSession(): Promise<void> {
     const token = this.token;
     this.token = '';
-    if (token.length === 0) return;
-    try {
-      await closeSession(token);
-    } catch (error) {
-      LogService.append(this.logPath, TAG, `close ignored ${messageOf(error)}`);
-    }
+    await closeSessionSafe(token, this.logPath, TAG);
   }
 
   private closeSessionAsync(): void {
@@ -400,48 +385,6 @@ class FilmPreviewService {
     if (this.source === null) return null;
     this.small = scalePrepared(this.source, PREVIEW_LONG_EDGE);
     return this.small;
-  }
-
-  // -------------------------------------------------------------------------
-  // 落盘
-  // -------------------------------------------------------------------------
-
-  private async writeJpeg(rgbaPath: string, width: number, height: number, path: string): Promise<void> {
-    const size = fs.statSync(rgbaPath).size;
-    if (size <= 0) throw new Error('render rgba 为空');
-    const buffer = new ArrayBuffer(size);
-    const source = fs.openSync(rgbaPath, fs.OpenMode.READ_ONLY);
-    try {
-      fs.readSync(source.fd, buffer);
-    } finally {
-      fs.closeSync(source);
-    }
-    const pixelMap = image.createPixelMapSync(buffer, {
-      size: { width, height },
-      srcPixelFormat: image.PixelMapFormat.RGBA_8888,
-      pixelFormat: image.PixelMapFormat.RGBA_8888,
-      editable: false
-    });
-    const packer = image.createImagePacker();
-    let out: fs.File | null = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-    try {
-      await packer.packToFile(pixelMap, out.fd, { format: 'image/jpeg', quality: JPEG_QUALITY });
-    } catch (error) {
-      if (out !== null) {
-        fs.closeSync(out);
-        out = null;
-      }
-      try {
-        fs.unlinkSync(path);
-      } catch (inner) {
-        // 文件可能还没建出来
-      }
-      throw new Error(`jpeg: ${messageOf(error)}`);
-    } finally {
-      if (out !== null) fs.closeSync(out);
-      await packer.release();
-      pixelMap.release();
-    }
   }
 
   // -------------------------------------------------------------------------
@@ -470,41 +413,16 @@ class FilmPreviewService {
   /** 同一 rev 下沿用磁盘成品（文件名带尺寸，所以只能前缀+后缀匹配）。 */
   private findOnDisk(id: string): string {
     if (this.rev.length === 0 || this.dir.length === 0) return '';
-    try {
-      const prefix = `${id}_`;
-      const suffix = `_${this.rev}.jpg`;
-      const names: string[] = fs.listFileSync(this.dir);
-      for (let i = 0; i < names.length; i++) {
-        const name = names[i];
-        if (name.startsWith(prefix) && name.endsWith(suffix)) {
-          return `${this.dir}/${name}`;
-        }
+    const prefix = `${id}_`;
+    const suffix = `_${this.rev}.jpg`;
+    const names = listDirSafe(this.dir);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (name.startsWith(prefix) && name.endsWith(suffix)) {
+        return `${this.dir}/${name}`;
       }
-    } catch (error) {
-      // 目录不存在：还没有任何成品
     }
     return '';
-  }
-
-  /**
-   * 清空整个预览目录：只在**源图或相纸变了**时调用（`pruneOnNextEnsure`）。
-   * ★ v0.29.0：原来的 `pruneOthers(keepRev)` 会删掉所有不属于当前 rev 的文件 ——
-   *   而「当前 rev」里带着 mode/filmId，于是切一次页签就把别的模式的成品删光。
-   *   现在一个目录里的文件都属于同一次 source/paper 世代，整代作废时全删才是对的。
-   */
-  private purgeDisk(): void {
-    try {
-      const names: string[] = fs.listFileSync(this.dir);
-      for (let i = 0; i < names.length; i++) {
-        try {
-          fs.unlinkSync(`${this.dir}/${names[i]}`);
-        } catch (error) {
-          // 单个文件删不掉就留着，下一次再试
-        }
-      }
-    } catch (error) {
-      // 目录还不存在：第一次运行，没什么可清
-    }
   }
 
   private notify(id: string, path: string): void {
@@ -515,59 +433,6 @@ class FilmPreviewService {
 
 /** 全局单例：预览是编辑器级别的资源，页面来回进出也只该有一份。 */
 export const filmPreviewService: FilmPreviewService = new FilmPreviewService();
-
-/**
- * 片门形状：引擎要求「送进来的画幅」与片门同形，否则直接拒渲染
- * （`overscan: a 214 x 320 frame is not the 135_half gate's shape (24 x 18); crop the picture to the gate first`）。
- * 这里的 ratio 是引擎口径：**宽/高 = across / along**（135 是 0.67，即竖着送）。
- */
-function frameRatio(frameId: string): number {
-  for (let i = 0; i < FRAME_FORMATS.length; i++) {
-    const fmt: FrameFormat = FRAME_FORMATS[i];
-    if (fmt.id === frameId && fmt.ratio > 0) return 1 / fmt.ratio;
-  }
-  return 0;
-}
-
-/** 居中裁到 `ratio = 宽/高`（两边取偶）；已经同形时原样返回。 */
-function cropPrepared(prepared: PreparedImage, ratio: number): PreparedImage {
-  if (ratio <= 0) return prepared;
-  const w = prepared.width;
-  const h = prepared.height;
-  if (w <= 0 || h <= 0) return prepared;
-  let cw = w;
-  let ch = Math.round(w / ratio);
-  if (ch > h) {
-    ch = h;
-    cw = Math.round(h * ratio);
-  }
-  cw -= cw % 2;
-  ch -= ch % 2;
-  if (cw <= 0 || ch <= 0 || (cw >= w && ch >= h)) return prepared;
-  const x0 = Math.floor((w - cw) / 2);
-  const y0 = Math.floor((h - ch) / 2);
-  const out = new ArrayBuffer(cw * ch * 4);
-  const src = new Uint8Array(prepared.rgba);
-  const dst = new Uint8Array(out);
-  const rowBytes = cw * 4;
-  for (let y = 0; y < ch; y++) {
-    const from = ((y0 + y) * w + x0) * 4;
-    dst.set(src.subarray(from, from + rowBytes), y * rowBytes);
-  }
-  return {
-    rgba: out,
-    width: cw,
-    height: ch,
-    sourcePixels: prepared.sourcePixels,
-    budgetPixels: prepared.budgetPixels,
-    downscaled: prepared.downscaled,
-    // 这里裁的是 8bit 预览（胶片行卡片），引擎输入永远不来自这份数据：
-    // 所以 token 必须清空，否则会拿一份裁过的预览去开 16bit 会话。
-    bits: 8,
-    nativeToken: '',
-    dynamicRange: 'sdr8'
-  };
-}
 
 /** 卡片预览的拼版：复用 services/pairCompose 的唯一实现（失败时退回原图，不崩预览）。 */
 function pairPrepared(prepared: PreparedImage): PreparedImage {

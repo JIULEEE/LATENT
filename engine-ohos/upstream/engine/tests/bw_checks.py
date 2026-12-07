@@ -32,8 +32,13 @@ PATCHES = {"grey": (.184, .184, .184), "red": (.45, .04, .03), "green": (.08, .2
 P = 64
 
 
-def overlay(tmp):
-    """engine/resources with the product's profiles laid over it, by symlink."""
+def overlay(tmp, shaders=None):
+    """engine/resources with the product's profiles laid over it, by symlink.
+
+    Off Apple the engine renders through Vulkan and reads its SPIR-V from a
+    `vulkan` directory beside the built library, which the source tree does
+    not contain, so that directory is linked in when it exists.
+    """
     res = Path(tmp) / "resources"
     (res / "profiles").mkdir(parents=True)
     for f in (ENGINE / "resources").iterdir():
@@ -42,6 +47,8 @@ def overlay(tmp):
     for d in (ENGINE / "resources" / "profiles", ENGINE / "resources_product" / "profiles"):
         for f in d.glob("*.json"):
             os.symlink(f, res / "profiles" / f.name)
+    if shaders is not None and Path(shaders).is_dir():
+        os.symlink(shaders, res / "vulkan")
     return res
 
 
@@ -76,12 +83,67 @@ def density(enc):
     return -np.log10(np.maximum(lin, 1e-6))
 
 
+def filter_density_checks(e, check, pack, film="kodak_tri_x_400"):
+    """The lens filter's dye density: 0 is no filter, 1 is the nominal
+    transmittance (the default), half sits between on a real patch.
+
+    The density scales the filter's transmittance by optical density (`t^s`),
+    so 0 must leave the light untouched and reproduce the no-filter frame,
+    while 1 must reproduce a request that omits the parameter. Both ends are
+    compared within a tolerance: on the host's software Vulkan (lavapipe) the
+    measured difference is 0.000000, but a real device may differ across
+    drivers, so the bound is 1e-4 rather than exact equality. The middle is
+    held to moving the frame and to a monotonic order on the patch and channel
+    it moves most.
+    """
+    names = list(PATCHES)
+    none = render(e, chart(), {**pack("2", film), "camera_filter": ""})
+    for f in ("w25", "w8"):
+        base = {**pack("2", film), "camera_filter": f}
+        r0 = render(e, chart(), {**base, "camera_filter_density": 0.0})
+        r05 = render(e, chart(), {**base, "camera_filter_density": 0.5})
+        r1 = render(e, chart(), {**base, "camera_filter_density": 1.0})
+        rdef = render(e, chart(), base)
+
+        d0 = np.abs(r0 - none).max()
+        check(d0 <= 1e-4, f"{film}: {f} at density 0 is no filter", f"max abs diff {d0:.6f}")
+        d1 = np.abs(r1 - rdef).max()
+        check(d1 <= 1e-4, f"{film}: {f} at density 1 is the omitted default", f"max abs diff {d1:.6f}")
+
+        lo = np.abs(r05 - r0)
+        hi = np.abs(r05 - r1)
+        check(lo.max() > 0 and hi.max() > 0, f"{film}: {f} at density 0.5 moves the frame",
+              f"vs 0 mean {lo.mean():.5f} max {lo.max():.5f}; vs 1 mean {hi.mean():.5f} max {hi.max():.5f}")
+
+        # The density must order the three renders on the patch/channel it
+        # moves most; the direction is the measured one, not assumed.
+        c0, c05, c1 = (cells(r, len(names)) for r in (r0, r05, r1))
+        i, ch = np.unravel_index(np.abs(c1 - c0).argmax(), c0.shape)
+        v = [float(c[i, ch]) for c in (c0, c05, c1)]
+        ordered = v[0] < v[1] < v[2] or v[0] > v[1] > v[2]
+        check(ordered, f"{film}: {f} density is monotonic from 0 through 0.5 to 1",
+              f"{names[i]} ch{ch} {v[0]:.4f} -> {v[1]:.4f} -> {v[2]:.4f}")
+
+    # Out of range and non-numeric values are refused by the delta schema.
+    for value, token in ((2, "outside"), ("0.5", "expects")):
+        try:
+            render(e, chart(), {**pack("2", film), "camera_filter": "w25", "camera_filter_density": value})
+            check(False, f"camera_filter_density {value!r} is refused", "no error")
+        except spk.EngineError as ex:
+            text = str(ex)
+            check("camera_filter_density" in text and token in text,
+                  f"camera_filter_density {value!r} is refused", text[:100])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dylib", type=Path, default=None)
     a = ap.parse_args()
     grades = json.loads((ENGINE / "resources_product" / "paper_grades.json").read_text())["grades"]
     pack = lambda g, film: {"film_stock": film, "c_filter_neutral": 0.0, **grades[g]}
+    # A colour negative has no Multigrade grades: it prints on a colour paper,
+    # so the grade argument is ignored to keep the signature the same.
+    color_pack = lambda g, film: {"film_stock": film, "print_stock": "kodak_portra_endura", "c_filter_neutral": 0.0}
     fails = 0
 
     def check(ok, what, detail=""):
@@ -89,7 +151,10 @@ def main():
         print(("PASS " if ok else "FAIL ") + what + (" -- " + detail if detail else ""))
         fails += 0 if ok else 1
 
-    with tempfile.TemporaryDirectory() as tmp, spk.Engine(dylib=a.dylib, resources=overlay(tmp)) as e:
+    library = spk.resolve_library(a.dylib)
+    shaders = Path(library).parent / "resources" / "vulkan"
+    with tempfile.TemporaryDirectory() as tmp, spk.Engine(
+            library=library, resources=overlay(tmp, shaders)) as e:
         for film in FILMS:
             names = list(PATCHES)
             base = cells(render(e, chart(), pack("2", film)), len(names))
@@ -153,7 +218,14 @@ def main():
             check("camera_filter" in str(ex), "an unknown filter is refused", str(ex)[:60])
 
 
-        # 6. HP5 Plus carries a DX code, turned half a turn against Kodak's: it
+        # 6. the lens filter's dye density: 0 is no filter, 1 is the default,
+        #    and half scales the transmittance in optical density. It applies to
+        #    the tone path, so a black-and-white film on Multigrade and a colour
+        #    negative on colour paper are both exercised.
+        filter_density_checks(e, check, pack)
+        filter_density_checks(e, check, color_pack, "kodak_portra_400")
+
+        # 7. HP5 Plus carries a DX code, turned half a turn against Kodak's: it
         #    reads back with the print turned, and not as it lies. Tri-X prints none.
         from overscan_checks import decode_dx, frame
         img, px = frame(1200, 800), 36.25 / 1200

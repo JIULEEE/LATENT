@@ -15,9 +15,8 @@ import type { ColorTokens, LiveTokens } from './tokens';
 import { paletteOf, THEME_META } from './palettes';
 import type { ThemeId } from './palettes';
 
-/** AppStorage 键：当前皮肤 id；rev 每次切换自增，页面靠它触发刷新。 */
+/** AppStorage 键：当前皮肤 id（UI 刷新靠 `tokens.ets#DARK` 的 @ObservedV2 / @Trace）。 */
 const ID_KEY = 'themeId';
-const REV_KEY = 'themeRev';
 
 /** preferences 库与键（仿 services/watermark.ets）。 */
 const THEME_STORE = 'latent_theme';
@@ -66,12 +65,10 @@ export function currentThemeId(): ThemeId {
   return 'negative';
 }
 
-/** 应用皮肤：写活对象 → 记 id → rev 自增（页面据此刷新）。 */
+/** 应用皮肤：写活对象 → 记 id。 */
 export function applyTheme(id: ThemeId): void {
   copyInto(DARK, paletteOf(id));
   AppStorage.setOrCreate(ID_KEY, id);
-  const rev = AppStorage.get<number>(REV_KEY);
-  AppStorage.setOrCreate<number>(REV_KEY, (rev ?? 0) + 1);
 }
 
 /** 该皮肤是否为深色（从 THEME_META 查，未知值按深色处理）。 */

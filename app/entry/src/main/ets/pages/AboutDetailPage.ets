@@ -29,6 +29,7 @@ import { stageBundledSample } from '../services/bundledSample';
 import { openUrl } from '../services/openUrl';
 import { PRIVACY_URL } from '../services/privacyService';
 import { DARK, FONT_FAMILY, METRICS, RADIUS, SPACE, TYPE } from '../theme/tokens';
+import { APP_KEY } from '../model/appKeys';
 
 /** 上游署名：许可要求保留，与 AboutPage 同一口径（那边是全文，这边是摘要）。 */
 const LICENSE_LINES: string[] = [
@@ -81,7 +82,7 @@ struct AboutDetailPage {
   @Local exportState: string = '';
 
   aboutToAppear(): void {
-    this.hasImmersive = AppStorage.get<boolean>('hasImmersive') ?? false;
+    this.hasImmersive = AppStorage.get<boolean>(APP_KEY.HAS_IMMERSIVE) ?? false;
     this.crashLogPath = findCrashLog((getContext(this) as common.UIAbilityContext).filesDir);
     try {
       const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);

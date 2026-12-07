@@ -12,7 +12,7 @@ const ROOT = join(HERE, '../../..');
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
 
 const L = await import(pathToFileURL(join(HERE, '.build', 'localAdjust.ts')).href);
-const CPP = read('app/entry/src/main/cpp/napi_init.cpp');
+const CPP = read('app/entry/src/main/cpp/napi_session.cpp');
 const ENGINE_CPP = read('engine-ohos/upstream/engine/src/core/params.cpp');
 const ENGINE_HPP = read('engine-ohos/upstream/engine/src/core/params.hpp');
 const PIPELINE = read('engine-ohos/upstream/engine/src/pipeline/pipeline.cpp');

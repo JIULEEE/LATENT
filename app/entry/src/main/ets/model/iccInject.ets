@@ -1,6 +1,6 @@
 /**
  * 做什么：把元数据段拼进 JPEG 字节流 —— APP2 的 ICC 配置文件 + APP1 的 EXIF。
- * 依赖谁：无（纯函数，Node 可直接测：这个文件不许 import @kit）。
+ * 依赖谁：model/jpegBinary（纯函数，无 @kit import，Node 可直接测）。
  * 被谁用：services/exportService（导出成片写 sRGB ICC 与 EXIF），tests/arkts/iccInject.test.mjs。
  *
  * ★ 为什么需要 ICC：HarmonyOS 的 `ImagePacker` 只能给 `format`/`quality`，
@@ -16,29 +16,41 @@
  *   `inspectJpeg` 是给「高级与诊断」用的只读回读，导出后立刻自检。
  */
 
-/** APP2 标记。 */
-const MARKER_APP2 = 0xE2;
-/** APP1 标记。 */
-const MARKER_APP1 = 0xE1;
-/** APP0 标记（JFIF）。 */
-const MARKER_APP0 = 0xE0;
+import {
+  EXIF_HEADER,
+  MARKER_APP0,
+  MARKER_APP1,
+  MARKER_APP2,
+  TYPE_ASCII,
+  TYPE_LONG,
+  TYPE_RATIONAL,
+  TYPE_SHORT,
+  TYPE_UNDEFINED,
+  asciiZ,
+  assembleJpeg,
+  buildTiffFromIfds,
+  extractExifTiff,
+  forEachSegment,
+  isJpeg as isJpegHeader,
+  le16,
+  le32,
+  matchAt,
+  parseExifIfds,
+  readExifShort,
+  readExifString,
+  userCommentData,
+  wrapExifApp1
+} from './jpegBinary';
+import type { IfdEntry, ParsedExifEntry } from './jpegBinary';
+
 /** 段内标识：12 字节 `ICC_PROFILE\0` + 1 字节序号 + 1 字节总数。 */
-const ICC_HEADER = [0x49, 0x43, 0x43, 0x5F, 0x50, 0x52, 0x4F, 0x46, 0x49, 0x4C, 0x45, 0x00];
-/** 段内标识：6 字节 `Exif\0\0`。 */
-const EXIF_HEADER = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00];
+const ICC_HEADER: number[] = [0x49, 0x43, 0x43, 0x5F, 0x50, 0x52, 0x4F, 0x46, 0x49, 0x4C, 0x45, 0x00];
 /** 单段 payload 上限：段长字段 16 位，减去长度自身 2 字节 = 65533；再减 14 字节 ICC 头。 */
 const MAX_CHUNK = 65533 - 14;
 
-/** TIFF 字段类型（EXIF 2.32 表 5）。 */
-const TYPE_ASCII = 2;
-const TYPE_SHORT = 3;
-const TYPE_LONG = 4;
-const TYPE_RATIONAL = 5;
-const TYPE_UNDEFINED = 7;
-
 /** 是否已经是 JPEG（SOI `FF D8`）。 */
 export function isJpeg(bytes: Uint8Array): boolean {
-  return bytes.length > 3 && bytes[0] === 0xFF && bytes[1] === 0xD8;
+  return isJpegHeader(bytes);
 }
 
 /** 是否已经带 ICC_PROFILE 段（用于幂等：不要重复插入）。 */
@@ -67,51 +79,6 @@ function startsWithAt(bytes: Uint8Array, needle: number[]): number {
   return -1;
 }
 
-/** 某个偏移处的字节是否等于 needle。 */
-function matchAt(bytes: Uint8Array, at: number, needle: number[]): boolean {
-  if (at + needle.length > bytes.length) {
-    return false;
-  }
-  for (let k = 0; k < needle.length; k++) {
-    if (bytes[at + k] !== needle[k]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/**
- * 顺着段链走一遍 JPEG 头：对每个段回调 (marker, 段起点, 段长含长度字段)。
- * 返回尾部起点（SOS / EOI / 遇到非 0xFF 时的偏移），到那里之后是熵编码数据或脏字节。
- */
-function forEachSegment(jpeg: Uint8Array,
-  fn: (marker: number, at: number, segLen: number) => void): number {
-  let at = 2;
-  while (at + 4 <= jpeg.length) {
-    if (jpeg[at] !== 0xFF) {
-      break;
-    }
-    const marker = jpeg[at + 1];
-    if (marker === 0xD8 || marker === 0xD9 || marker === 0xDA) {
-      // SOI/EOI/SOS：SOS 之后是熵编码数据，不再按段解析
-      break;
-    }
-    if (marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
-      // 无长度的独立标记
-      fn(marker, at, 0);
-      at += 2;
-      continue;
-    }
-    const segLen = (jpeg[at + 2] << 8) | jpeg[at + 3];
-    if (segLen < 2 || at + 2 + segLen > jpeg.length) {
-      break;
-    }
-    fn(marker, at, segLen);
-    at += 2 + segLen;
-  }
-  return at;
-}
-
 // ————————————————————————— EXIF 拼装 —————————————————————————
 
 /**
@@ -128,155 +95,6 @@ export interface ExifInput {
   width: number;
   height: number;
   userComment: string;
-}
-
-interface IfdEntry {
-  tag: number;
-  kind: number;
-  count: number;
-  data: number[];
-}
-
-/** UTF-8 编码（手写：ArkTS 无全局 TextEncoder，Node 里又要能跑）。 */
-function utf8Bytes(s: string): number[] {
-  const out: number[] = [];
-  for (let i = 0; i < s.length; i++) {
-    let c = s.charCodeAt(i);
-    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
-      const low = s.charCodeAt(i + 1);
-      if (low >= 0xDC00 && low <= 0xDFFF) {
-        c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
-        i++;
-      }
-    }
-    if (c < 0x80) {
-      out.push(c);
-    } else if (c < 0x800) {
-      out.push(0xC0 | (c >> 6), 0x80 | (c & 0x3F));
-    } else if (c < 0x10000) {
-      out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F));
-    } else {
-      out.push(0xF0 | (c >> 18), 0x80 | ((c >> 12) & 0x3F),
-        0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F));
-    }
-  }
-  return out;
-}
-
-/** UTF-8 解码（回读用；遇到坏字节退化成 0x3F，不抛）。 */
-function utf8String(bytes: Uint8Array, count: number): string {
-  let s = '';
-  let i = 0;
-  while (i < count) {
-    const b = bytes[i];
-    let c = 0;
-    let need = 0;
-    if (b < 0x80) {
-      c = b;
-    } else if ((b & 0xE0) === 0xC0) {
-      c = b & 0x1F;
-      need = 1;
-    } else if ((b & 0xF0) === 0xE0) {
-      c = b & 0x0F;
-      need = 2;
-    } else if ((b & 0xF8) === 0xF0) {
-      c = b & 0x07;
-      need = 3;
-    } else {
-      s += '\uFFFD';
-      i++;
-      continue;
-    }
-    if (i + need >= bytes.length) {
-      break;
-    }
-    for (let k = 1; k <= need; k++) {
-      c = (c << 6) | (bytes[i + k] & 0x3F);
-    }
-    i += need + 1;
-    if (c > 0xFFFF) {
-      const v = c - 0x10000;
-      s += String.fromCharCode(0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF));
-    } else {
-      s += String.fromCharCode(c);
-    }
-  }
-  return s;
-}
-
-/** ASCII 值必须 NUL 结尾（EXIF 规范），count 含结尾。 */
-function asciiZ(s: string): number[] {
-  const b = utf8Bytes(s);
-  b.push(0);
-  for (let i = 0; i < b.length; i++) {
-    if (b[i] === 0) {
-      // 内嵌 NUL 会让读者提前截断，替换成空格
-      b[i] = 0x20;
-    }
-  }
-  b[b.length - 1] = 0;
-  return b;
-}
-
-function le16(v: number): number[] {
-  return [v & 0xFF, (v >> 8) & 0xFF];
-}
-
-function le32(v: number): number[] {
-  return [v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >>> 24) & 0xFF];
-}
-
-/** 一条 IFD 的长度：条目表 + next 指针 + 溢出区的值（奇数补 1 字节对齐）。 */
-function ifdSize(entries: IfdEntry[]): number {
-  let tail = 0;
-  for (let i = 0; i < entries.length; i++) {
-    const n = entries[i].data.length;
-    if (n > 4) {
-      tail += n + (n % 2);
-    }
-  }
-  return 2 + entries.length * 12 + 4 + tail;
-}
-
-/**
- * 序列化一个 IFD。值 ≤ 4 字节内联，否则写偏移（相对 TIFF 头，即 `at` 是绝对偏移）。
- * 条目按 tag 升序 —— EXIF 规范要求，读者（PIL/exiftool）不排序也能读，但别赌。
- */
-function serializeIfd(entries: IfdEntry[], at: number, next: number): number[] {
-  const sorted = entries.slice();
-  sorted.sort((a: IfdEntry, b: IfdEntry): number => a.tag - b.tag);
-  const out: number[] = [];
-  const tail: number[] = [];
-  const base = at + 2 + sorted.length * 12 + 4;
-  const count16 = le16(sorted.length);
-  out.push(count16[0], count16[1]);
-  for (let i = 0; i < sorted.length; i++) {
-    const e = sorted[i];
-    const tag = le16(e.tag);
-    const kind = le16(e.kind);
-    const cnt = le32(e.count);
-    out.push(tag[0], tag[1], kind[0], kind[1], cnt[0], cnt[1], cnt[2], cnt[3]);
-    if (e.data.length <= 4) {
-      for (let k = 0; k < 4; k++) {
-        out.push(k < e.data.length ? e.data[k] : 0);
-      }
-    } else {
-      const off = le32(base + tail.length);
-      out.push(off[0], off[1], off[2], off[3]);
-      for (let k = 0; k < e.data.length; k++) {
-        tail.push(e.data[k]);
-      }
-      if (e.data.length % 2 === 1) {
-        tail.push(0);
-      }
-    }
-  }
-  const nx = le32(next);
-  out.push(nx[0], nx[1], nx[2], nx[3]);
-  for (let k = 0; k < tail.length; k++) {
-    out.push(tail[k]);
-  }
-  return out;
 }
 
 /**
@@ -305,12 +123,7 @@ export function buildExif(meta: ExifInput): Uint8Array {
       ifd0[i].count = ifd0[i].data.length;
     }
   }
-  // UserComment 是 UNDEFINED + 8 字节字符集头，按规范写 "ASCII\0\0\0" 后接正文。
-  const comment: number[] = [0x41, 0x53, 0x43, 0x49, 0x49, 0, 0, 0];
-  const body = utf8Bytes(meta.userComment);
-  for (let i = 0; i < body.length; i++) {
-    comment.push(body[i]);
-  }
+  const comment = userCommentData(meta.userComment);
   const exifIfd: IfdEntry[] = [
     { tag: 0x9000, kind: TYPE_UNDEFINED, count: 4, data: [0x30, 0x32, 0x33, 0x32] },
     { tag: 0x9003, kind: TYPE_ASCII, count: 0, data: asciiZ(meta.dateTime) },
@@ -324,52 +137,7 @@ export function buildExif(meta: ExifInput): Uint8Array {
       exifIfd[i].count = exifIfd[i].data.length;
     }
   }
-  const ifd0At = 8;
-  const exifAt = ifd0At + ifdSize(ifd0);
-  for (let i = 0; i < ifd0.length; i++) {
-    if (ifd0[i].tag === 0x8769) {
-      ifd0[i].data = le32(exifAt);
-    }
-  }
-  const head = serializeIfd(ifd0, ifd0At, 0);
-  const sub = serializeIfd(exifIfd, exifAt, 0);
-  const out = new Uint8Array(8 + head.length + sub.length);
-  // TIFF 头：'II'（小端）+ 42 + 第一个 IFD 的偏移
-  out[0] = 0x49;
-  out[1] = 0x49;
-  out[2] = 42;
-  out[3] = 0;
-  const first = le32(ifd0At);
-  out[4] = first[0];
-  out[5] = first[1];
-  out[6] = first[2];
-  out[7] = first[3];
-  for (let i = 0; i < head.length; i++) {
-    out[8 + i] = head[i];
-  }
-  for (let i = 0; i < sub.length; i++) {
-    out[8 + head.length + i] = sub[i];
-  }
-  return out;
-}
-
-/** 把 TIFF 块包成完整 APP1 段；超过一段上限时返回 null（正常 < 1 KB，不会发生）。 */
-function buildExifSegment(meta: ExifInput): Uint8Array | null {
-  const tiff = buildExif(meta);
-  const total = 2 + EXIF_HEADER.length + tiff.length;
-  if (total > 0xFFFF) {
-    return null;
-  }
-  const out = new Uint8Array(2 + total);
-  out[0] = 0xFF;
-  out[1] = MARKER_APP1;
-  out[2] = (total >> 8) & 0xFF;
-  out[3] = total & 0xFF;
-  for (let k = 0; k < EXIF_HEADER.length; k++) {
-    out[4 + k] = EXIF_HEADER[k];
-  }
-  out.set(tiff, 4 + EXIF_HEADER.length);
-  return out;
+  return buildTiffFromIfds(ifd0, exifIfd);
 }
 
 /** 把 ICC 切成若干 APP2 段（>64KB 的大 profile 必须分片）。 */
@@ -412,7 +180,7 @@ export function injectMetadata(jpeg: Uint8Array, icc: Uint8Array | null,
     return jpeg;
   }
   const iccSegs = icc !== null && icc.length > 0 ? buildIccSegments(icc) : [];
-  const exifSeg = exif !== null ? buildExifSegment(exif) : null;
+  const exifSeg = exif !== null ? wrapExifApp1(buildExif(exif)) : null;
   // exif 传 null 表示「只补 ICC」：保留已有 APP1，避免覆盖 injectExif 刚写的段。
   const keepOldExif = exifSeg === null;
   if (iccSegs.length === 0 && exifSeg === null) {
@@ -442,42 +210,14 @@ export function injectMetadata(jpeg: Uint8Array, icc: Uint8Array | null,
       post.push(seg);
     }
   });
-  const rest = jpeg.subarray(tail);
-  let size = 2 + rest.length;
-  for (let i = 0; i < pre.length; i++) {
-    size += pre[i].length;
-  }
-  for (let i = 0; i < post.length; i++) {
-    size += post[i].length;
+  const inserted: Uint8Array[] = [];
+  if (exifSeg !== null) {
+    inserted.push(exifSeg);
   }
   for (let i = 0; i < iccSegs.length; i++) {
-    size += iccSegs[i].length;
+    inserted.push(iccSegs[i]);
   }
-  if (exifSeg !== null) {
-    size += exifSeg.length;
-  }
-  const out = new Uint8Array(size);
-  out[0] = 0xFF;
-  out[1] = 0xD8;
-  let at = 2;
-  for (let i = 0; i < pre.length; i++) {
-    out.set(pre[i], at);
-    at += pre[i].length;
-  }
-  if (exifSeg !== null) {
-    out.set(exifSeg, at);
-    at += exifSeg.length;
-  }
-  for (let i = 0; i < iccSegs.length; i++) {
-    out.set(iccSegs[i], at);
-    at += iccSegs[i].length;
-  }
-  for (let i = 0; i < post.length; i++) {
-    out.set(post[i], at);
-    at += post[i].length;
-  }
-  out.set(rest, at);
-  return out;
+  return assembleJpeg(pre, inserted, post, jpeg.subarray(tail));
 }
 
 /**
@@ -493,102 +233,27 @@ export function injectIcc(jpeg: Uint8Array, icc: Uint8Array): Uint8Array {
 
 // ————————————————————————— EXIF 回读 —————————————————————————
 
-function readU16(b: Uint8Array, o: number, le: boolean): number {
-  return le ? (b[o] | (b[o + 1] << 8)) : ((b[o] << 8) | b[o + 1]);
-}
-
-function readU32(b: Uint8Array, o: number, le: boolean): number {
-  if (le) {
-    return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
-  }
-  return (((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0);
-}
-
 /** 一个已解析的 EXIF 字段。`raw` 是值字节（内联值也已切好）。 */
-export interface ExifEntry {
-  tag: number;
-  kind: number;
-  count: number;
-  raw: Uint8Array;
-}
+export type ExifEntry = ParsedExifEntry;
 
 /** 读第一个 APP1/Exif 的 TIFF 块（不含 `Exif\0\0`）；没有返回 null。 */
 export function firstExifTiff(jpeg: Uint8Array): Uint8Array | null {
-  let found: Uint8Array | null = null;
-  forEachSegment(jpeg, (marker: number, at: number, segLen: number): void => {
-    if (found !== null) {
-      return;
-    }
-    if (marker === MARKER_APP1 && matchAt(jpeg, at + 4, EXIF_HEADER)) {
-      found = jpeg.subarray(at + 4 + EXIF_HEADER.length, at + 2 + segLen);
-    }
-  });
-  return found;
+  return extractExifTiff(jpeg);
 }
 
 /** 解析 IFD0 + Exif 子 IFD 的全部字段（按出现顺序，不排序）。 */
 export function parseExif(tiff: Uint8Array): ExifEntry[] {
-  const out: ExifEntry[] = [];
-  if (tiff.length < 8) {
-    return out;
-  }
-  const le = tiff[0] === 0x49;
-  const ifd0 = readU32(tiff, 4, le);
-  const readIfd = (at: number): number => {
-    if (at + 2 > tiff.length) {
-      return 0;
-    }
-    const n = readU16(tiff, at, le);
-    let exifPointer = 0;
-    for (let i = 0; i < n; i++) {
-      const e = at + 2 + i * 12;
-      if (e + 12 > tiff.length) {
-        break;
-      }
-      const tag = readU16(tiff, e, le);
-      const kind = readU16(tiff, e + 2, le);
-      const count = readU32(tiff, e + 4, le);
-      const unit = kind === TYPE_SHORT ? 2 : (kind === TYPE_LONG ? 4 : 1);
-      const size = kind === TYPE_RATIONAL ? 8 * count : unit * count;
-      const vAt = size <= 4 ? e + 8 : readU32(tiff, e + 8, le);
-      const raw = tiff.subarray(vAt, Math.min(tiff.length, vAt + size));
-      out.push({ tag: tag, kind: kind, count: count, raw: raw });
-      if (tag === 0x8769) {
-        exifPointer = readU32(tiff, e + 8, le);
-      }
-    }
-    return exifPointer;
-  };
-  const sub = readIfd(ifd0);
-  if (sub > 0) {
-    readIfd(sub);
-  }
-  return out;
+  return parseExifIfds(tiff);
 }
 
 /** 取字符串字段（ASCII/UNDEFINED 都按 UTF-8 解，去掉结尾 NUL）。 */
 export function exifString(entries: ExifEntry[], tag: number): string {
-  for (let i = 0; i < entries.length; i++) {
-    if (entries[i].tag === tag) {
-      const raw = entries[i].raw;
-      let n = raw.length;
-      while (n > 0 && raw[n - 1] === 0) {
-        n--;
-      }
-      return utf8String(raw, n);
-    }
-  }
-  return '';
+  return readExifString(entries, tag);
 }
 
 /** 取 SHORT 字段（Orientation/ColorSpace/ResolutionUnit）。 */
 export function exifShort(entries: ExifEntry[], tag: number): number {
-  for (let i = 0; i < entries.length; i++) {
-    if (entries[i].tag === tag && entries[i].raw.length >= 2) {
-      return readU16(entries[i].raw, 0, true);
-    }
-  }
-  return -1;
+  return readExifShort(entries, tag);
 }
 
 // ————————————————————————— 导出自检 —————————————————————————

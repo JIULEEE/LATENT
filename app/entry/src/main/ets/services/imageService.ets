@@ -29,10 +29,13 @@ import {
   importLimitPixels,
   normalizeImportLimit,
   RAM_FALLBACK_MB,
-  ramMbFromKb,
-  resolveImportLimit
+  ramMbFromKb
 } from '../model/imageBudget';
 import type { ImportLimit } from '../model/imageBudget';
+import {
+  loadImportLimit as loadImportLimitPref,
+  saveImportLimit as saveImportLimitPref
+} from './settingsService';
 import {
   inspectPrepared as inspectPreparedNative,
   prepareRawNative,
@@ -169,19 +172,10 @@ export function openPixelBudget(): number {
 }
 
 /**
- * 读持久化的导入上限。冷启动由 `EntryAbility.onCreate` 回填 AppStorage（同一个库、同一个键、
- * 同一条迁移规则 `resolveImportLimit`），设置页 aboutToAppear 再读一次用于显示。
- * 没有新键时按老布尔键迁移；`legacyOriginal` 由调用方从 debugService 读出。
+ * 读持久化的导入上限。委托给 `services/settingsService.ets`（与冷启动回填共用同一份实现）。
  */
 export function loadImportLimit(context: common.UIAbilityContext, legacyOriginal: boolean): ImportLimit {
-  try {
-    const prefs = preferences.getPreferencesSync(context, { name: IMPORT_STORE });
-    const stored = prefs.getSync(IMPORT_LIMIT_KEY, '') as string;
-    return resolveImportLimit(stored, legacyOriginal);
-  } catch (error) {
-    // 读不到就按迁移规则走，不影响本次会话
-  }
-  return resolveImportLimit('', legacyOriginal);
+  return loadImportLimitPref(context, legacyOriginal);
 }
 
 /** 设备物理内存（MB），进程内只读一次。0 = 还没读。 */
@@ -206,18 +200,9 @@ export function deviceRamMb(): number {
   }
 }
 
-/** 持久化导入上限；失败不影响本次会话。 */
+/** 持久化导入上限；委托给 `services/settingsService.ets`，失败不影响本次会话。 */
 export function saveImportLimit(context: common.UIAbilityContext, limit: ImportLimit): void {
-  try {
-    const prefs = preferences.getPreferencesSync(context, { name: IMPORT_STORE });
-    prefs.putSync(IMPORT_LIMIT_KEY, limit);
-    // flush 是异步的：不 catch 会变成未处理的 Promise rejection。
-    prefs.flush().catch((): void => {
-      // 落盘失败只影响下次冷启动的档位
-    });
-  } catch (error) {
-    // 存不下也不影响本次会话
-  }
+  saveImportLimitPref(context, limit);
 }
 
 /** 源图像素尺寸（探测失败时抛错，由调用方决定是否跳过预算）。 */

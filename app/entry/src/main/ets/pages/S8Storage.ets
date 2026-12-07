@@ -24,6 +24,7 @@ import { DARK, FONT_FAMILY, FONT_TABULAR, METRICS, RADIUS, SPACE, TYPE } from '.
 import { pageCurve } from '../components/motion';
 import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPES, glassTitleBar } from '../components/GlassTopBar';
 import { EdgeFadeBottom } from '../components/EdgeFade';
+import { APP_KEY } from '../model/appKeys';
 
 @Entry
 @ComponentV2
@@ -40,7 +41,7 @@ struct S8Storage {
   @Local hasImmersive: boolean = false;
 
   aboutToAppear(): void {
-    this.hasImmersive = (AppStorage.get<number>('materialTypes') ?? -1) > 0;
+    this.hasImmersive = (AppStorage.get<number>(APP_KEY.MATERIAL_TYPES) ?? -1) > 0;
     this.refresh();
   }
 
@@ -190,7 +191,7 @@ struct S8Storage {
 
   /** 让设置页入口行重算数字（V2 组件没有 @StorageLink，用版本号 + @Monitor 传下去）。 */
   private bumpRev(): void {
-    AppStorage.setOrCreate<number>('storageRev', Date.now());
+    AppStorage.setOrCreate<number>(APP_KEY.STORAGE_REV, Date.now());
   }
 
   @Builder

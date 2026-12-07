@@ -43,6 +43,7 @@ import {
   glassTitleBar
 } from '../components/GlassTopBar';
 import { pageCurve } from '../components/motion';
+import { APP_KEY } from '../model/appKeys';
 import { GroupHelpSheet } from '../components/GroupHelpSheet';
 import { hapticBoundary, hapticTick } from '../services/haptics';
 import {
@@ -168,7 +169,7 @@ struct EditorGuidePage {
   private scrolledGuide: boolean[] = [];
 
   aboutToAppear(): void {
-    this.hasImmersive = (AppStorage.get<number>('materialTypes') ?? -1) > 0;
+    this.hasImmersive = (AppStorage.get<number>(APP_KEY.MATERIAL_TYPES) ?? -1) > 0;
     console.info(`[MOTION] enter EditorGuidePage t=${Date.now()}`);
   }
 

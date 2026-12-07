@@ -1,7 +1,8 @@
 /**
  * 做什么：给「官方配方」卡片渲染 320 px 缩略图 —— 内置样张（sample/default_scene.jpg）
  *         × 该配方的胶片/相纸/曝光/调色/片门，真实过一遍引擎，落盘复用。
- * 依赖谁：engineService（open/render/close）、imageService.prepareImage、model 的 normalize/序列化函数。
+ * 依赖谁：previewBase（会话渲染/写盘/引擎就绪/裁切/短哈希）、engineService（setSessionParams）、
+ *         imageService.prepareImage、model 的 normalize/序列化函数。
  * 被谁用：`pages/S7Market.ets` 的配方页签。
  *
  * 与 `marketPreviewService` 的差异：
@@ -13,29 +14,41 @@
 import { normalizeSpace } from '../model/colorSpace';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { image } from '@kit.ImageKit';
-import { closeSession, engineStatusAsync, initEngine, openSession, renderSession, setSessionParams } from './engineService';
+import { setSessionParams } from './engineService';
 import { pairCanvasRgba } from './pairCompose';
-import { DEFAULT_FILM_ID, defaultPaperFor, findFilm, isCompatible, findPaper } from '../model/materials';
+import { defaultPaperFor, findFilm, isCompatible, findPaper } from '../model/materials';
 import { PreparedImage, prepareImage } from './imageService';
-import { frameForEngine, NEUTRAL_FRAME, normalizeFrame, frameJson, frameGateRatio, FrameParams } from '../model/frameParams';
-import { geometryJson, isNeutralGeometry, parseGeometry } from '../model/geometryParams';
+import { frameForEngine, NEUTRAL_FRAME, normalizeFrame, FrameParams } from '../model/frameParams';
+import { parseGeometry } from '../model/geometryParams';
 import type { GeometryParams } from '../model/geometryParams';
-import { localJson, normalizeLocalAdjust } from '../model/localAdjust';
+import { normalizeLocalAdjust } from '../model/localAdjust';
 import type { LocalAdjustParams } from '../model/localAdjust';
-import { FILTER_SHIFT_SCALE } from '../model/printParams';
+import { FILTER_SHIFT_SCALE, normalizePrint } from '../model/printParams';
 import type { PrintParams } from '../model/printParams';
 import { sessionPrintJson } from '../model/batchMath';
+import { buildEngineParamsDelta, resolveFilmFlags } from '../model/engineDelta';
+import { shouldSourceDirect } from '../model/sourceDirect';
 import { PreviewFile, pickPresetPreview } from '../model/previewCache';
-import { NEUTRAL_SHOOT, normalizeShoot, shootJson } from '../model/shootParams';
+import { NEUTRAL_SHOOT, normalizeShoot } from '../model/shootParams';
 import type { ShootParams } from '../model/shootParams';
 import { parseCurves, parseGrade, parseHsl, parseLgg, curveToArray, gradeToArray, hslToArray, lggToArray } from '../model/gradeParams';
 import type { CurvesParams, GradeParams, HslParams, LggParams } from '../model/gradeParams';
 import { PresetBody } from '../model/preset';
-import { ensureResourcesAsync } from './resourceService';
 import { LogService } from './logService';
 import { RenderParams } from '../model/types';
 import { beginTempWrite, endTempWrite } from './storageService';
+import {
+  cropPreparedForPreview,
+  ensureDirSync,
+  ensureEngineReady,
+  gateCropRatio,
+  listDirSafe,
+  messageOf,
+  readRawFileBuffer,
+  renderPreviewSession,
+  shortHash,
+  unlinkSafe
+} from './previewBase';
 
 const TAG = 'preset_preview';
 /** 卡片缩略图长边：需求 320 px；引擎不放大，源图就直接切到 320。 */
@@ -121,20 +134,6 @@ interface PreviewKeyBody {
   localAdjust?: LocalAdjustParams;
 }
 
-function messageOf(error: Object): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-/** FNV-1a 短哈希：只做缓存键。 */
-function shortHash(text: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    hash = hash ^ text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, '0');
-}
-
 /**
  * 缓存键用的确定性序列化：对象键名递归排序，数组保持原顺序，undefined 键按
  * `JSON.stringify` 的语义跳过。
@@ -189,54 +188,6 @@ export function previewKeyBody(body: PresetBody): string {
     localAdjust: body.localAdjust
   };
   return canonicalJson(projected);
-}
-
-/**
- * 片门裁切比例（宽/高）。必须走 `frameGateRatio`：135 半格双帧（pair）的整幅是
- * 37:24，不是单片门的 24:18；只按 `FRAME_FORMATS.ratio` 会裁出 24:18 的画幅，
- * 引擎直接拒渲染（`a 284 x 214 frame is not the 135_half gate's shape (37 x 24)`）。
- */
-function frameCropRatio(frameId: string, pair: boolean): number {
-  const ratio = frameGateRatio(frameId, pair);
-  return ratio > 0 ? 1 / ratio : 0;
-}
-
-/** 居中裁到 `ratio = 宽/高`（取偶）；已经同形时原样返回。 */
-function cropPrepared(prepared: PreparedImage, ratio: number): PreparedImage {
-  if (ratio <= 0) return prepared;
-  const w = prepared.width;
-  const h = prepared.height;
-  if (w <= 0 || h <= 0) return prepared;
-  let cw = w;
-  let ch = Math.round(w / ratio);
-  if (ch > h) {
-    ch = h;
-    cw = Math.round(h * ratio);
-  }
-  cw -= cw % 2;
-  ch -= ch % 2;
-  if (cw <= 0 || ch <= 0 || (cw >= w && ch >= h)) return prepared;
-  const x0 = Math.floor((w - cw) / 2);
-  const y0 = Math.floor((h - ch) / 2);
-  const out = new ArrayBuffer(cw * ch * 4);
-  const src = new Uint8Array(prepared.rgba);
-  const dst = new Uint8Array(out);
-  const rowBytes = cw * 4;
-  for (let y = 0; y < ch; y++) {
-    const from = ((y0 + y) * w + x0) * 4;
-    dst.set(src.subarray(from, from + rowBytes), y * rowBytes);
-  }
-  return {
-    rgba: out,
-    width: cw,
-    height: ch,
-    sourcePixels: prepared.sourcePixels,
-    budgetPixels: prepared.budgetPixels,
-    downscaled: prepared.downscaled,
-    bits: 8,
-    nativeToken: '',
-    dynamicRange: 'sdr8'
-  };
 }
 
 class PresetPreviewService {
@@ -320,20 +271,11 @@ class PresetPreviewService {
   invalidate(key: string): void {
     this.paths.delete(key);
     if (this.dir.length === 0) return;
-    let names: string[] = [];
-    try {
-      names = fs.listFileSync(this.dir);
-    } catch (error) {
-      return;
-    }
+    const names = listDirSafe(this.dir);
     // 复用严格文件名解析：`abc` 不会误删 `abc_def_…` 的图。
     const pick = pickPresetPreview(names, safeKey(key), '');
     for (let i = 0; i < pick.stale.length; i++) {
-      try {
-        fs.unlinkSync(`${this.dir}/${pick.stale[i].name}`);
-      } catch (error) {
-        // 删不掉不影响下次重渲
-      }
+      unlinkSafe(`${this.dir}/${pick.stale[i].name}`);
     }
   }
 
@@ -361,7 +303,6 @@ class PresetPreviewService {
 
   private async run(task: PreviewTask): Promise<void> {
     const started = Date.now();
-    let token = '';
     try {
       const base = this.prepareSource();
       if (base === null) throw new Error(this.sourceError.length > 0 ? this.sourceError : 'no source');
@@ -380,50 +321,67 @@ class PresetPreviewService {
         if (frame.overscan_pair && frame.overscan_format === '135_half') {
           const paired = pairCanvasRgba(base);
           small = paired !== null
-            ? paired : cropPrepared(base, frameCropRatio(frame.overscan_format, true));
+            ? paired : cropPreparedForPreview(base, gateCropRatio(frame.overscan_format, true));
         } else {
-          small = cropPrepared(base, frameCropRatio(frame.overscan_format, frame.overscan_pair));
+          small = cropPreparedForPreview(base, gateCropRatio(frame.overscan_format, frame.overscan_pair));
         }
       }
-      try {
-        fs.mkdirSync(this.dir, true);
-      } catch (error) {
-        // 已存在
-      }
+      ensureDirSync(this.dir);
+      const flags = resolveFilmFlags(task.body.filmId);
+      const engineFrame = frameForEngine(frame, AppStorage.get<boolean>('experimentalUi') ?? true);
+      const geom = parseGeometry(task.body.geometry);
+      const direct = shouldSourceDirect({
+        noFilm: flags.filmBypass,
+        paperId: printId,
+        frame: engineFrame,
+        print: normalizePrint(task.body.print),
+        neutralManual: false,
+        grade: parseGrade(task.body.grade),
+        lgg: parseLgg(task.body.lgg),
+        curves: parseCurves(task.body.curves),
+        hsl: parseHsl(task.body.hsl),
+        local: normalizeLocalAdjust(task.body.localAdjust),
+        shoot: normalizeShoot(task.body.shoot ?? NEUTRAL_SHOOT),
+        geometry: geom
+      });
       const params: RenderParams = {
         // v0.54.0 审计 A11：与编辑器 / 批量一致，按用户设置的输入色域开会话。
         input_color_space: normalizeSpace(AppStorage.get<string>('inputSpace')),
         output_color_space: 'sRGB',
-        film_stock: task.body.filmId === 'none' ? DEFAULT_FILM_ID : task.body.filmId,
-        film_bypass: task.body.filmId === 'none',
+        film_stock: flags.engineFilmId,
+        film_bypass: flags.filmBypass,
         print_stock: printId,
+        source_direct: direct,
         preview_long_edge: PREVIEW_PARAM_LONG_EDGE,
         filter_shift_scale: FILTER_SHIFT_SCALE
       };
-      const opened = await openSession(small.rgba, small.width, small.height, this.logPath, params);
-      if (!opened.ok || (opened.token ?? '').length === 0) {
-        throw new Error(`${opened.stage ?? 'open'}: ${opened.error ?? 'failed'}`);
+      const res = await renderPreviewSession({
+        image: small,
+        logPath: this.logPath,
+        params: params,
+        isCancelled: (): boolean => task.epoch !== this.epoch,
+        beforeRender: async (token: string): Promise<void> => {
+          // 全量下发：新会话里引擎是默认值，只发差异会带着上一次的残留。
+          await this.applyDelta(token, task.body, engineFrame, geom, direct);
+        },
+        regrade: true,
+        gradeArrays: {
+          grade: gradeToArray(parseGrade(task.body.grade)),
+          lgg: lggToArray(parseLgg(task.body.lgg)),
+          curves: curveToArray(parseCurves(task.body.curves)),
+          hsl: hslToArray(parseHsl(task.body.hsl))
+        },
+        resolveOutputPath: (width: number, height: number): string =>
+          `${this.dir}/${this.keyStem(task.key, task.body)}_${width}x${height}.jpg`,
+        jpegOptions: { quality: JPEG_QUALITY, atomicTemp: true, trackTempWrite: true }
+      });
+      if (res.cancelled) return;
+      if (!res.ok) {
+        const msg = res.stage === 'exception' || res.error === 'render 未返回像素'
+          ? res.error : `${res.stage}: ${res.error}`;
+        throw new Error(msg);
       }
-      token = opened.token ?? '';
-      if (task.epoch !== this.epoch) return;
-      // 全量下发：新会话里引擎是默认值，只发差异会带着上一次的残留。
-      await this.applyDelta(token, task.body, frame);
-      const report = await renderSession(token, 'live', true, this.logPath,
-        gradeToArray(parseGrade(task.body.grade)),
-        lggToArray(parseLgg(task.body.lgg)),
-        curveToArray(parseCurves(task.body.curves)),
-        hslToArray(parseHsl(task.body.hsl)));
-      if (!report.ok) throw new Error(`${report.stage ?? 'render'}: ${report.error ?? 'failed'}`);
-      // m8：退出页签/切页后不再编码写盘（白烧一次 320px 渲染）。
-      if (task.epoch !== this.epoch) return;
-      const width = report.width ?? 0;
-      const height = report.height ?? 0;
-      const rgbaPath = report.rgba_path ?? '';
-      if (width <= 0 || height <= 0 || rgbaPath.length === 0) throw new Error('render 未返回像素');
-      const path = `${this.dir}/${this.keyStem(task.key, task.body)}_${width}x${height}.jpg`;
-      await this.writeJpeg(rgbaPath, width, height, path);
-      if (task.epoch !== this.epoch) return;
-      const entry: CachedEntry = { path: path, width: width, height: height };
+      const entry: CachedEntry = { path: res.path, width: res.width, height: res.height };
       this.paths.set(task.key, entry);
       LogService.append(this.logPath, TAG,
         `id=${task.key} stage=cache reason=rendered wall_ms=${Date.now() - started}`);
@@ -459,30 +417,25 @@ class PresetPreviewService {
           width: 0, height: 0, cached: false, error: msg
         });
       }
-    } finally {
-      if (token.length > 0) {
-        try {
-          await closeSession(token);
-        } catch (error) {
-          // 关会话失败不影响用户可见状态
-        }
-      }
     }
   }
 
-  private async applyDelta(token: string, body: PresetBody, frame: FrameParams): Promise<void> {
-    const parts: string[] = [];
+  private async applyDelta(token: string, body: PresetBody, engineFrame: FrameParams,
+    geom: GeometryParams, direct: boolean): Promise<void> {
     // 配方正文没有 neutralManual：套用后编辑器按「没手调」处理、中性滤镜跟引擎查表走，
     // 预览也一样——不把正文里存的中性读数当用户值下发（与批量同一个纯函数）。
-    pushObject(parts, sessionPrintJson(body.print, false, Number.NaN, Number.NaN, Number.NaN));
-    pushObject(parts, shootJson(normalizeShoot(body.shoot ?? NEUTRAL_SHOOT)));
-    pushObject(parts, frameJson(frameForEngine(frame, AppStorage.get<boolean>('experimentalUi') ?? true)));
-    // M5：卡片预览必须反映局部调整与几何（与「套用后」一致）；关闭/中性时零开销。
-    pushObject(parts, localJson(normalizeLocalAdjust(body.localAdjust)));
-    const geom = parseGeometry(body.geometry);
-    if (!isNeutralGeometry(geom)) pushObject(parts, geometryJson(geom));
-    parts.push(`"film_bypass":${body.filmId === 'none'}`);
-    await setSessionParams(token, `{${parts.join(',')}}`);
+    const delta = buildEngineParamsDelta({
+      filmId: body.filmId,
+      printDeltaJson: sessionPrintJson(body.print, false, Number.NaN, Number.NaN, Number.NaN),
+      shoot: body.shoot ?? NEUTRAL_SHOOT,
+      frame: engineFrame,
+      geometry: geom,
+      skipNeutralGeometry: true,
+      localAdjust: body.localAdjust,
+      latitudeCurve: body.latitudeCurve,
+      sourceDirect: direct
+    });
+    await setSessionParams(token, delta);
   }
 
   private ensureSource(): void {
@@ -492,11 +445,9 @@ class PresetPreviewService {
       if (this.raw === null) {
         const context = this.context;
         if (context === null) throw new Error('no context');
-        const raw = context.resourceManager.getRawFileContentSync(SAMPLE_RAWFILE);
-        this.raw = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+        this.raw = readRawFileBuffer(context, SAMPLE_RAWFILE);
       }
-      const buffer = this.raw;
-      this.source = prepareImage(buffer, SOURCE_EDGE);
+      this.source = prepareImage(this.raw, SOURCE_EDGE);
     } catch (error) {
       this.sourceError = messageOf(error);
       LogService.append(this.logPath, TAG, `source fail ${this.sourceError}`);
@@ -528,11 +479,7 @@ class PresetPreviewService {
         // 文件被清掉了，下面重写
       }
     }
-    try {
-      fs.mkdirSync(this.dir, true);
-    } catch (error) {
-      // 已存在
-    }
+    ensureDirSync(this.dir);
     const tmp = `${path}.tmp`;
     beginTempWrite();
     let out: fs.File | null = null;
@@ -546,11 +493,7 @@ class PresetPreviewService {
       this.fallbackPath = path;
       return path;
     } catch (error) {
-      try {
-        fs.unlinkSync(tmp);
-      } catch (inner) {
-        // tmp 可能还没建出来
-      }
+      unlinkSafe(tmp);
       LogService.append(this.logPath, TAG, `fallback fail ${messageOf(error)}`);
       return '';
     } finally {
@@ -562,24 +505,8 @@ class PresetPreviewService {
   /** 市场页/配方页可能没进过编辑器，引擎没 init 就自己补一次。 */
   private async ensureEngine(): Promise<void> {
     if (this.engineChecked) return;
-    let ready = false;
-    try {
-      // 审计 10b：engineStatus 要拿 native 的 g_mu，首页预热持锁约 1 s；同步调会卡 UI。
-      ready = (await engineStatusAsync()).ok;
-    } catch (error) {
-      ready = false;
-    }
-    if (ready) {
-      this.engineChecked = true;
-      return;
-    }
-    const context = this.context;
-    if (context === null) throw new Error('engine 未 init，且没有 context');
-    if (this.resourcesDir.length === 0) this.resourcesDir = (await ensureResourcesAsync(context)).dir;
-    const init = await initEngine(this.resourcesDir);
-    if (!init.ok) throw new Error(`engine init ${init.stage ?? '?'}: ${init.error ?? 'failed'}`);
+    this.resourcesDir = await ensureEngineReady(this.context, this.resourcesDir, this.logPath, TAG);
     this.engineChecked = true;
-    LogService.append(this.logPath, TAG, `engine init resources=${this.resourcesDir}`);
   }
 
   /**
@@ -595,22 +522,12 @@ class PresetPreviewService {
     return `${safeKey(key)}_${this.bodyHash(key, body)}`;
   }
 
-  private listDir(): string[] {
-    if (this.dir.length === 0) return [];
-    try {
-      return fs.listFileSync(this.dir);
-    } catch (error) {
-      // 目录还不存在
-      return [];
-    }
-  }
-
   /**
    * 精确键命中才算缓存；同一 id 的旧正文缓存只作为占位返回（由 `preview()` 决定怎么用）。
    * 判定是纯函数 `pickPresetPreview`：按字段拆文件名，`abc` 不会再捡到 `abc_def` 的图。
    */
   private findOnDisk(key: string, body: PresetBody): DiskLookup {
-    const pick = pickPresetPreview(this.listDir(), safeKey(key), this.bodyHash(key, body));
+    const pick = pickPresetPreview(listDirSafe(this.dir), safeKey(key), this.bodyHash(key, body));
     const exact = pick.exact !== null ? this.usable(pick.exact) : null;
     let stale: CachedEntry | null = null;
     if (exact === null) {
@@ -629,11 +546,7 @@ class PresetPreviewService {
       ok = false;
     }
     if (!ok) {
-      try {
-        fs.unlinkSync(full);
-      } catch (error) {
-        // 删不掉就跳过
-      }
+      unlinkSafe(full);
       return null;
     }
     return { path: full, width: file.width, height: file.height };
@@ -641,72 +554,13 @@ class PresetPreviewService {
 
   /** 精确键的新图已落盘后，清掉同一 id 的旧正文缓存。 */
   private pruneStale(key: string, body: PresetBody): void {
-    const pick = pickPresetPreview(this.listDir(), safeKey(key), this.bodyHash(key, body));
+    const pick = pickPresetPreview(listDirSafe(this.dir), safeKey(key), this.bodyHash(key, body));
     if (pick.exact === null) return;
     for (let i = 0; i < pick.stale.length; i++) {
-      try {
-        fs.unlinkSync(`${this.dir}/${pick.stale[i].name}`);
-      } catch (error) {
-        // 删不掉不影响显示
-      }
+      unlinkSafe(`${this.dir}/${pick.stale[i].name}`);
     }
     if (pick.stale.length > 0) {
       LogService.append(this.logPath, TAG, `id=${key} pruned_stale=${pick.stale.length}`);
-    }
-  }
-
-  private async writeJpeg(rgbaPath: string, width: number, height: number, path: string): Promise<void> {
-    // MA-5：写盘期间登记忙门，存储页清「配方预览缓存」时必须等这次 tmp+rename 结束。
-    beginTempWrite();
-    try {
-      await this.writeJpegInner(rgbaPath, width, height, path);
-    } finally {
-      endTempWrite();
-    }
-  }
-
-  private async writeJpegInner(rgbaPath: string, width: number, height: number, path: string): Promise<void> {
-    const size = fs.statSync(rgbaPath).size;
-    if (size <= 0) throw new Error('render rgba 为空');
-    const buffer = new ArrayBuffer(size);
-    const source = fs.openSync(rgbaPath, fs.OpenMode.READ_ONLY);
-    try {
-      fs.readSync(source.fd, buffer);
-    } finally {
-      fs.closeSync(source);
-    }
-    const pixelMap = image.createPixelMapSync(buffer, {
-      size: { width: width, height: height },
-      srcPixelFormat: image.PixelMapFormat.RGBA_8888,
-      pixelFormat: image.PixelMapFormat.RGBA_8888,
-      editable: false
-    });
-    const packer = image.createImagePacker();
-    // M6：先写 `.tmp` 再 rename，进程中途被杀不会留下半张最终缓存。
-    // m10：openSync 放进 try，失败也能在 finally 里 release packer/pixelMap。
-    const tmp = `${path}.tmp`;
-    let out: fs.File | null = null;
-    try {
-      out = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      await packer.packToFile(pixelMap, out.fd, { format: 'image/jpeg', quality: JPEG_QUALITY });
-      fs.closeSync(out);
-      out = null;
-      fs.renameSync(tmp, path);
-    } catch (error) {
-      if (out !== null) {
-        fs.closeSync(out);
-        out = null;
-      }
-      try {
-        fs.unlinkSync(tmp);
-      } catch (inner) {
-        // tmp 可能还没建出来
-      }
-      throw new Error(`jpeg: ${messageOf(error)}`);
-    } finally {
-      if (out !== null) fs.closeSync(out);
-      await packer.release();
-      pixelMap.release();
     }
   }
 
@@ -737,10 +591,6 @@ function safeKey(key: string): string {
     out += /[a-zA-Z0-9_-]/.test(ch) ? ch : '_';
   }
   return out.length > 0 ? out : 'preset';
-}
-
-function pushObject(parts: string[], json: string): void {
-  if (json.length > 2) parts.push(json.slice(1, json.length - 1));
 }
 
 /** 全局单例：配方缩略图与市场页同寿命。 */

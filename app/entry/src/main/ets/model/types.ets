@@ -124,9 +124,14 @@ export interface RenderParams {
   /**
    * 镜头彩色滤镜（SHOOT 层，`params.cpp` 的 `camera_filter`）：'' = 无，其余为
    * `camera_filters.hpp` 的 Wratten 名（w8/w11/w12/w15/w21/w25/w47/w58）。
-   * 只有样张矩阵用它；编辑器目前不暴露这组 UI。
+   * 编辑器「光学 › 滤镜」自 v0.52 起暴露这组 UI，样张矩阵也用它。
    */
   camera_filter?: string;
+  /**
+   * Wratten 滤镜的染料浓度（SHOOT 层，`params.cpp` 的 `camera_filter_density`）：
+   * 0 = 不装，1 = 标称，中间为部分浓度。缺省按引擎默认 1.0。
+   */
+  camera_filter_density?: number;
   /**
    * 片门/边框（SHOOT 层）：`overscan_active` + `overscan_format`（id 必须与
    * `FRAME_FORMATS` 与引擎 `overscan_format` 枚举名逐字一致）。

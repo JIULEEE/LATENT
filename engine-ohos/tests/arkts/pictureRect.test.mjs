@@ -217,7 +217,7 @@ ok('不可信的几何一律 null：缺片门 / 3 个片门 / NaN / 画布为 0 
 
 console.log('\n3. 接线（源码）');
 ok('native：片门几何随 render 回包带回，不新增要拿 g_mu 的同步 NAPI', () => {
-  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_session.cpp'), 'utf8');
   assert.match(cpp, /spk_overscan_geometry\(slot\.session, &overscan_json\)/);
   assert.match(cpp, /\\"progress\\":%s,\\"overscan\\":%s,\\"in_memory\\":%s,/);
   assert.equal((cpp.match(/spk_overscan_geometry\(/g) ?? []).length, 1, '只在渲染那一处调用');
@@ -233,7 +233,7 @@ ok('VM：两条真渲染路径在 publishFrame 之前记画面区；换项目清
   assert.match(vm, /pictureRectFromGates\(o\.canvas_w \?\? 0, o\.canvas_h \?\? 0, o\.vertical === true, o\.gates\)/);
 });
 ok('页面：新分支只在 pictureRect !== null 时进；旧分支（Cover + alignW/alignH）一字未动', () => {
-  const s = readFileSync(join(ROOT, 'app/entry/src/main/ets/pages/S2Editor.ets'), 'utf8').replace(/\r\n/g, '\n');
+  const s = readFileSync(join(ROOT, 'app/entry/src/main/ets/components/CanvasStage.ets'), 'utf8').replace(/\r\n/g, '\n');
   assert.match(s, /if \(this\.comparing && this\.vm\.pictureRect !== null\) \{/);
   assert.match(s, /\} else if \(this\.splitMode && this\.stageW > 0 && this\.vm\.pictureRect !== null\) \{/);
   const oldCompare = `        } else if (this.comparing) {

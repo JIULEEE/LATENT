@@ -23,7 +23,8 @@ import {
   saveShowStrip
 } from '../services/debugService';
 import { formatBytes, quickReport } from '../services/storageService';
-import { CARD_ON_EXPORT_KEY, loadCardOnExport, saveCardOnExport } from '../services/cardService';
+import { loadCardOnExport, saveCardOnExport } from '../services/cardService';
+import { APP_KEY } from '../model/appKeys';
 import { loadLiveCards, saveLiveCards } from '../services/marketConfig';
 // v0.49.x：导出水印（服务层早已存在，这里只补开关与文字入口）。
 import {
@@ -44,7 +45,7 @@ import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPE
 import { EdgeFadeBottom } from '../components/EdgeFade';
 import { GlassBottomTail } from '../components/GlassBottomTail';
 import { ThemePicker } from '../components/ThemePicker';
-import { applySystemBarsOf, IMMERSIVE_KEY } from '../services/systemBars';
+import { applySystemBarsOf } from '../services/systemBars';
 // v0.56.1：加入 QQ 群反馈入口，拉起链（QQ 深链 → 浏览器回落）统一走全应用外链出口 services/openUrl。
 import { joinQQGroup, QQ_GROUP_NUMBER } from '../services/openUrl';
 
@@ -172,9 +173,9 @@ export struct S6Settings {
     this.spaceOpen = false;
     if (next === this.inputSpace) return;
     this.inputSpace = next;
-    AppStorage.setOrCreate<string>('inputSpace', next);
+    AppStorage.setOrCreate<string>(APP_KEY.INPUT_SPACE, next);
     saveInputSpace(getContext(this) as common.UIAbilityContext, next);
-    AppStorage.setOrCreate<number>('inputSpaceRev', (AppStorage.get<number>('inputSpaceRev') ?? 0) + 1);
+    AppStorage.setOrCreate<number>(APP_KEY.INPUT_SPACE_REV, (AppStorage.get<number>(APP_KEY.INPUT_SPACE_REV) ?? 0) + 1);
     this.spaceChanged = true;
     // 设置页是从编辑器压栈进来的话，编辑器此刻可能还在（只是被盖住）：直接让它重建，
     // 不等 onPageShow——用户返回时看到的就是新色域渲染好的画面。
@@ -185,15 +186,15 @@ export struct S6Settings {
     const context = getContext(this) as common.UIAbilityContext;
     console.info(`[MOTION] enter S6Settings t=${Date.now()}`);
     // 玻璃条的材质档位由 EntryAbility 探测后写进 AppStorage，构造本页时可能还没写，这里再取一次。
-    this.hasImmersive = AppStorage.get<boolean>('hasImmersive') ?? false;
+    this.hasImmersive = AppStorage.get<boolean>(APP_KEY.HAS_IMMERSIVE) ?? false;
     // 触感：载入开关（preferences 读一次）并记录 context（写回用）。
     initHaptics(context);
     this.hapticsOn = hapticsEnabled();
     // AppStorage 只在进程内有效：首帧为空时从 preferences 捞，再回填给导出面板。
-    const stored24mp = AppStorage.get<boolean>('allow24mp') ?? loadAllow24mp(context);
-    AppStorage.setOrCreate<boolean>('allow24mp', stored24mp);
-    const storedStrip = AppStorage.get<boolean>('showSplitStrip') ?? loadShowStrip(context);
-    AppStorage.setOrCreate<boolean>('showSplitStrip', storedStrip);
+    const stored24mp = AppStorage.get<boolean>(APP_KEY.ALLOW_24MP) ?? loadAllow24mp(context);
+    AppStorage.setOrCreate<boolean>(APP_KEY.ALLOW_24MP, stored24mp);
+    const storedStrip = AppStorage.get<boolean>(APP_KEY.SHOW_SPLIT_STRIP) ?? loadShowStrip(context);
+    AppStorage.setOrCreate<boolean>(APP_KEY.SHOW_SPLIT_STRIP, storedStrip);
     this.showStrip = storedStrip;
     editorVM().setAllow24mp(stored24mp);
     this.allow24mp = stored24mp;
@@ -201,33 +202,33 @@ export struct S6Settings {
     this.watermarkOptions = loadWatermark(context);
     this.watermarkOn = this.watermarkOptions.enabled;
     this.watermarkText = this.watermarkOptions.text;
-    const storedSpace = normalizeSpace(AppStorage.get<string>('inputSpace') ?? null);
-    AppStorage.setOrCreate<string>('inputSpace', storedSpace);
+    const storedSpace = normalizeSpace(AppStorage.get<string>(APP_KEY.INPUT_SPACE) ?? null);
+    AppStorage.setOrCreate<string>(APP_KEY.INPUT_SPACE, storedSpace);
     this.inputSpace = storedSpace;
-    const storedCard = AppStorage.get<boolean>(CARD_ON_EXPORT_KEY) ?? loadCardOnExport(context);
-    AppStorage.setOrCreate<boolean>(CARD_ON_EXPORT_KEY, storedCard);
+    const storedCard = AppStorage.get<boolean>(APP_KEY.CARD_ON_EXPORT) ?? loadCardOnExport(context);
+    AppStorage.setOrCreate<boolean>(APP_KEY.CARD_ON_EXPORT, storedCard);
     editorVM().setCardEnabled(storedCard);
     this.cardOnExport = storedCard;
     // 诊断行只读 AppStorage：键名与 EntryAbility 写入的一致。
-    const storedCopy = AppStorage.get<boolean>('keepExportCopy') ?? loadKeepExportCopy(context);
-    AppStorage.setOrCreate<boolean>('keepExportCopy', storedCopy);
+    const storedCopy = AppStorage.get<boolean>(APP_KEY.KEEP_EXPORT_COPY) ?? loadKeepExportCopy(context);
+    AppStorage.setOrCreate<boolean>(APP_KEY.KEEP_EXPORT_COPY, storedCopy);
     this.keepCopy = storedCopy;
     // v0.44.x：三档导入上限是唯一事实来源；老布尔键只在首次迁移时读一次。
-    const legacyOriginal = AppStorage.get<boolean>('importOriginal') ?? loadImportOriginal(context);
+    const legacyOriginal = AppStorage.get<boolean>(APP_KEY.IMPORT_ORIGINAL) ?? loadImportOriginal(context);
     const storedLimit = loadImportLimit(context, legacyOriginal);
-    AppStorage.setOrCreate<string>('importLimit', storedLimit);
-    AppStorage.setOrCreate<boolean>('importOriginal', storedLimit !== 'memory');
+    AppStorage.setOrCreate<string>(APP_KEY.IMPORT_LIMIT, storedLimit);
+    AppStorage.setOrCreate<boolean>(APP_KEY.IMPORT_ORIGINAL, storedLimit !== 'memory');
     this.importLimit = storedLimit;
     // v0.48.0：「胶片边框与日期背印」默认开（是产品卖点）；用户手动关才落 preferences。
-    this.experimentalUi = AppStorage.get<boolean>('experimentalUi') ?? true;
+    this.experimentalUi = AppStorage.get<boolean>(APP_KEY.EXPERIMENTAL_UI) ?? true;
     // 「沉浸全屏」同理：EntryAbility 冷启动已回填，这里只在直接进入本页（热重启）时兜底读 preferences。
-    this.immersive = AppStorage.get<boolean>(IMMERSIVE_KEY) ?? loadImmersiveFullscreen(context);
-    AppStorage.setOrCreate<boolean>(IMMERSIVE_KEY, this.immersive);
+    this.immersive = AppStorage.get<boolean>(APP_KEY.IMMERSIVE_FULLSCREEN) ?? loadImmersiveFullscreen(context);
+    AppStorage.setOrCreate<boolean>(APP_KEY.IMMERSIVE_FULLSCREEN, this.immersive);
     // 卡片实时预览：AppStorage 里先有值（编辑器 boot 时 warmUp 写的），没有就回落到 preferences。
-    const storedLive = AppStorage.get<boolean>('liveCards') ?? loadLiveCards(context);
-    AppStorage.setOrCreate<boolean>('liveCards', storedLive);
+    const storedLive = AppStorage.get<boolean>(APP_KEY.LIVE_CARDS) ?? loadLiveCards(context);
+    AppStorage.setOrCreate<boolean>(APP_KEY.LIVE_CARDS, storedLive);
     this.liveCards = storedLive;
-    this.frameSupported = AppStorage.get<boolean>('frameSupported') ?? true;
+    this.frameSupported = AppStorage.get<boolean>(APP_KEY.FRAME_SUPPORTED) ?? true;
     this.refreshStorageEntry();
     try {
       const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
@@ -248,7 +249,7 @@ export struct S6Settings {
   }
 
   private setShowStrip(on: boolean): void {
-    AppStorage.setOrCreate<boolean>('showSplitStrip', on);
+    AppStorage.setOrCreate<boolean>(APP_KEY.SHOW_SPLIT_STRIP, on);
     saveShowStrip(getContext(this) as common.UIAbilityContext, on);
     this.showStrip = on;
   }
@@ -264,7 +265,7 @@ export struct S6Settings {
 
   private setAllow24mp(enabled: boolean): void {
     // 真值同时落在 AppStorage（重启后仍在）与 VM（ExportPanel 直接读）。
-    AppStorage.setOrCreate<boolean>('allow24mp', enabled);
+    AppStorage.setOrCreate<boolean>(APP_KEY.ALLOW_24MP, enabled);
     saveAllow24mp(getContext(this) as common.UIAbilityContext, enabled);
     editorVM().setAllow24mp(enabled);
     this.allow24mp = enabled;
@@ -294,7 +295,7 @@ export struct S6Settings {
 
   /** 参数卡开关：同时写 AppStorage（进程内可观察）与 preferences（重启后恢复）。 */
   private setCardOnExport(enabled: boolean): void {
-    AppStorage.setOrCreate<boolean>(CARD_ON_EXPORT_KEY, enabled);
+    AppStorage.setOrCreate<boolean>(APP_KEY.CARD_ON_EXPORT, enabled);
     saveCardOnExport(getContext(this) as common.UIAbilityContext, enabled);
     editorVM().setCardEnabled(enabled);
     this.cardOnExport = enabled;
@@ -309,23 +310,23 @@ export struct S6Settings {
    */
   private setImmersive(enabled: boolean): void {
     this.immersive = enabled;
-    AppStorage.setOrCreate<boolean>(IMMERSIVE_KEY, enabled);
+    AppStorage.setOrCreate<boolean>(APP_KEY.IMMERSIVE_FULLSCREEN, enabled);
     saveImmersiveFullscreen(getContext(this) as common.UIAbilityContext, enabled);
     applySystemBarsOf(getContext(this) as common.UIAbilityContext, enabled);
   }
 
   /** 导出时额外留一份调试副本在应用内 staging；VM 每次导出现读 AppStorage，不用回填。 */
   private setKeepCopy(enabled: boolean): void {
-    AppStorage.setOrCreate<boolean>('keepExportCopy', enabled);
+    AppStorage.setOrCreate<boolean>(APP_KEY.KEEP_EXPORT_COPY, enabled);
     saveKeepExportCopy(getContext(this) as common.UIAbilityContext, enabled);
     this.keepCopy = enabled;
   }
 
   /** 导入上限：下一张导入生效（已导入的照片不会被重解码）。 */
   private setImportLimit(limit: ImportLimit): void {
-    AppStorage.setOrCreate<string>('importLimit', limit);
+    AppStorage.setOrCreate<string>(APP_KEY.IMPORT_LIMIT, limit);
     // 同步老键，给仍在读 importOriginal 的旧路径兜底（不重复开开关）。
-    AppStorage.setOrCreate<boolean>('importOriginal', limit !== 'memory');
+    AppStorage.setOrCreate<boolean>(APP_KEY.IMPORT_ORIGINAL, limit !== 'memory');
     saveImportLimit(getContext(this) as common.UIAbilityContext, limit);
     this.importLimit = limit;
   }
@@ -744,7 +745,7 @@ export struct S6Settings {
               .switchPointColor(DARK.bgBase)
               .onChange((isOn: boolean) => {
                 this.experimentalUi = isOn;
-                AppStorage.setOrCreate<boolean>('experimentalUi', isOn);
+                AppStorage.setOrCreate<boolean>(APP_KEY.EXPERIMENTAL_UI, isOn);
                 saveExperimentalUi(getContext(this) as common.UIAbilityContext, isOn);
               })
             }

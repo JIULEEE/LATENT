@@ -17,6 +17,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { preferences } from '@kit.ArkData';
 import { RecipeSnapshot } from '../viewmodels/EditorVM';
 import { CardStrings, cardStrings, filmTypeLabel, paperTypeLabel } from '../model/cardStrings';
+import { CAMERA_FILTERS } from '../model/cameraFilters';
 import { SaveOutcome } from '../model/saveOutcome';
 import { bindSaveDialogContext, saveToUserLocation } from './saveDialog';
 
@@ -152,10 +153,16 @@ function drawGrid(ctx: OffscreenCanvasRenderingContext2D, snapshot: RecipeSnapsh
   drawCell(ctx, right, rows[0], s.mycc,
     `M ${signed(snapshot.mShift * 40)} · Y ${signed(snapshot.yShift * 40)}`, true, s);
   drawCell(ctx, left, rows[1], s.preflash, snapshot.preflash.toFixed(2), true, s);
-  // v0.48.0：这一格改显示「画幅 / 光源」（机内滤镜当前没有 UI，仍为空）。
+  // v0.48.0：这一格显示「画幅 / 光源」。
+  // R5 修复——画幅/光源常显，滤镜信息追加为第二行，避免信息损失：
+  // v0.59.37/38 曾把整格换成「滤镜 / 密度」，导致画幅与放大机光源被挤掉。
   drawCell(ctx, right, rows[1], s.cameraFilter,
-    snapshot.cameraFilter.length > 0 ? snapshot.cameraFilter
-      : `${snapshot.filmFormat} · ${snapshot.enlarger}`, false, s);
+    `${snapshot.filmFormat} · ${snapshot.enlarger}`, false, s);
+  if (snapshot.cameraFilter.length > 0) {
+    // 值行 24px 占 y+38..y+62，此处从 y+68 起，距下一行标签（y+122）仍有余量。
+    drawText(ctx, `${s.filterPrefix} ${cameraFilterName(snapshot.cameraFilter)} · ${filterDensityText(snapshot.cameraFilterDensity)}`,
+      right, rows[1] + 68, 18, TEXT_SECONDARY, 600);
+  }
   drawCell(ctx, left, rows[2], s.grain,
     snapshot.grain.length > 0 ? snapshot.grain : s.off, snapshot.grain.length > 0, s);
   drawCell(ctx, right, rows[2], s.halation,
@@ -189,6 +196,21 @@ function latitudeText(latitude: string, s: CardStrings): string {
   const parts = latitude.split('/');
   if (parts.length !== 2) return latitude;
   return `${s.highlight} ${parts[0]} · ${s.shadow} ${parts[1]}`;
+}
+
+/** 引擎 id → 人类可读滤镜名；未收录的 id 原样返回，避免卡片出现空行。 */
+function cameraFilterName(id: string): string {
+  for (let i = 0; i < CAMERA_FILTERS.length; i++) {
+    if (CAMERA_FILTERS[i].id === id) return CAMERA_FILTERS[i].name;
+  }
+  return id;
+}
+
+/** 密度 → 百分比：非有限值按 100%，再 clamp [0,1]；如 `50%` / `0%` / `100%`。 */
+function filterDensityText(density: number): string {
+  if (!Number.isFinite(density)) return '100%';
+  const clamped = density < 0 ? 0 : density > 1 ? 1 : density;
+  return `${Math.round(clamped * 100)}%`;
 }
 
 /** 下 1/3：日期、源尺寸、字标与上游署名。 */

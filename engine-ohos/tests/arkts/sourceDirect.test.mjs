@@ -247,6 +247,20 @@ ok('前期会被直出跳过的效果任一开启 → false', () => {
   }
 });
 
+ok('滤镜 + 密度 0（选了滤镜但光学恒等）→ true', () => {
+  const state = defaultState();
+  state.shoot.camera_filter = 'w8';
+  state.shoot.camera_filter_density = 0;
+  assert.equal(S.shouldSourceDirect(state), true);
+});
+
+ok('滤镜 + 密度 0.5（部分浓度仍改变成像）→ false', () => {
+  const state = defaultState();
+  state.shoot.camera_filter = 'w8';
+  state.shoot.camera_filter_density = 0.5;
+  assert.equal(S.shouldSourceDirect(state), false);
+});
+
 // --- 源码接线：键名与调用点必须在 -------------------------------------------
 const engineParams = readFileSync(join(ROOT, 'engine-ohos/upstream/engine/src/core/params.cpp'), 'utf8');
 ok('引擎 schema 注册了 io.source_direct（默认 false）', () => {
@@ -458,7 +472,7 @@ ok('prepare_lut 的两个旧入口都不再谎报负片命中缓存', () => {
   assert.equal(hits.length, 2);
 });
 
-const napi = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+const napi = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_export.cpp'), 'utf8');
 ok('DNG 写盘器仍按 Cineon 解码，且取的是 DI 渲染结果', () => {
   assert.match(napi, /opt\.decode_cineon = true;/);
   const calls = (napi.match(/spk_render_digital_intermediate\(/g) || []).length;
@@ -479,7 +493,7 @@ const batch = readFileSync(
 ok('批量会话带 source_direct（开图参数 + 全量 delta）', () => {
   assert.match(batch, /import \{ shouldSourceDirect \} from '\.\.\/model\/sourceDirect';/);
   assert.match(batch, /source_direct: direct,/);
-  assert.match(batch, /parts\.push\(`"source_direct":\$\{direct\}`\);/);
+  assert.match(batch, /sourceDirect: direct/);
 });
 ok('批量判定复用 shouldSourceDirect，且覆盖配方的印相/调色/边框/局部/前期', () => {
   const from = batch.indexOf('private sourceDirect(');

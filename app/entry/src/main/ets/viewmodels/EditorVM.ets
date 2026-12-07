@@ -9,10 +9,10 @@
  */
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
-import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { promptAction } from '@kit.ArkUI';
-import { logOverscan, logParams, logUndo } from '../services/engineLog';
+import { logOverscan, logParams } from '../services/engineLog';
 import { ensureResourcesAsync } from '../services/resourceService';
 import {
   closeSession,
@@ -34,30 +34,23 @@ import { loadAllow24mp, loadMockRender } from '../services/debugService';
 import { ENGINE_OWNER_EDITOR, engineLock } from '../services/engineLock';
 import {
   bindCardContext,
-  CARD_ON_EXPORT_KEY,
-  loadCardOnExport,
-  renderCard,
-  saveCard,
-  saveCardToFd,
-  systemLanguage
+  loadCardOnExport
 } from '../services/cardService';
+import { APP_KEY } from '../model/appKeys';
 import { bindSaveDialogContext } from '../services/saveDialog';
-import { beginTempWrite, endTempWrite, pruneShareCopies } from '../services/storageService';
+import type { ExportTier, GalleryTarget } from '../services/exportService';
+import { EditorExportCoordinator, ExportHost } from './editorExportCoordinator';
 import {
-  encodeJpeg,
-  exportCube,
-  exportDiTiff,
-  exportDngLinear,
-  exportJpeg as exportJpegFile,
-  ExportSource,
-  ExportTier,
-  GalleryTarget,
-  abandonGalleryAsset,
-  closeGalleryTarget,
-  loadDiTagging,
-  reserveGalleryAsset,
-  RenderPixels
-} from '../services/exportService';
+  EditorHistoryStore,
+  HistoryEntry,
+  HistoryHost,
+  PersistedHistory,
+  Snapshot,
+  UndoLayer,
+  sameSnapshot
+} from './editorHistoryStore';
+import { EditorHistogramWorker, HistogramHost } from './editorHistogramWorker';
+import { EditorGeoPreviewWorker, GeoPreviewHost } from './editorGeoPreviewWorker';
 import type { SourceExif } from '../services/exifReader';
 import {
   BORDER_PIXELS,
@@ -228,7 +221,7 @@ import { frameForEngine,
 } from '../model/frameParams';
 // 135 半格双帧：拼版几何与像素搬运（纯函数，Node 单测覆盖）。
 import { halfPairGeometry } from '../model/halfFrame';
-import { needsSessionRebuild, sharePrepBlockReason, shouldInvalidateShare } from '../model/exportPolicy';
+import { shouldInvalidateShare } from '../model/exportPolicy';
 // 编辑器 / 批量共用的拼版入口（12 MP 预算 + 分块让出 UI 线程）。
 import { composePairPrepared, gatePreparedRect } from '../services/pairCompose';
 // R11：渲染中断这一层的判断（epoch 超车 / 单飞合并 / 防抖阈值 / 重试上限）全在纯函数里，
@@ -253,17 +246,17 @@ import {
   watchdogExpired,
   filmStockDelta
 } from '../model/renderLifecycle';
-import { LATITUDE_DEFAULT_CURVE_DELTA, defaultEditState, isLatitudeCurve, latitudeCurveOr } from '../model/editorDefaults';
+import { LATITUDE_DEFAULT_CURVE_DELTA, isLatitudeCurve, latitudeCurveOr } from '../model/editorDefaults';
+import { buildEngineParamsDelta } from '../model/engineDelta';
 import { formatBytes, formatDimension, formatMs } from '../util/format';
 import { DRAFT_DEBOUNCE_MS, draftChanged } from '../model/draftPolicy';
+
+export type { HistoryEntry, PersistedHistory, Snapshot, UndoLayer };
 
 export type PhaseState = 'pending' | 'running' | 'done' | 'failed' | 'blocked';
 /** idle 没在跑；open 在开负片；render 在重建；reprint 在重印；full 完成；failed 报错；
  *  unsupported 本机跑不了引擎（无 Vulkan / 初始化失败）——**不是**「显影中」，不上锁（FR-102）。 */
 export type RenderState = 'idle' | 'open' | 'render' | 'reprint' | 'full' | 'failed' | 'unsupported';
-/** 撤销分级：PRINT 层即时重印，SHOOT 层整条重建，GRADE 层只重跑调色（不进引擎）。
- *  `geometry` 也是 SHOOT 层（引擎八条 `io.geometry.*` 全是 live=false），单独一级只为日志/文案好读（v0.35.4）。 */
-export type UndoLayer = 'print' | 'shoot' | 'grade' | 'geometry' | 'local' | 'preset';
 /** 导出状态：面板据此在按钮 / 进度 / 完成 / 失败四态间切换。 */
 export type ExportState = 'idle' | 'running' | 'done' | 'failed' | 'canceled';
 
@@ -294,8 +287,10 @@ export interface RecipeSnapshot {
   mShift: number;
   yShift: number;
   preflash: number;
-  /** '' = 无（当前版本没有机内滤镜 UI，字段预留给引擎的 camera_filter）。 */
+  /** 引擎 camera_filter id；'' = 无滤镜。 */
   cameraFilter: string;
+  /** 滤镜染料浓度：0 = 不装，1 = Wratten 标称（引擎 camera_filter_density）。 */
+  cameraFilterDensity: number;
   /** v0.48.0：画幅长边（如 '35 mm'）与放大机光源代号，参数卡右侧格显示。 */
   filmFormat: string;
   enlarger: string;
@@ -342,71 +337,6 @@ function withGeometry(base: GeometryParams, patch: GeometryPatch): GeometryParam
   };
 }
 
-export interface Snapshot {
-  filmId: string;
-  paperId: string;
-  print: PrintParams;
-  shoot: ShootParams;
-  /** 局部调整（LOCAL 层）：形状 / 中心 / 角度 / 范围 / 羽化 / EV。 */
-  localAdjust: LocalAdjustParams;
-  /** 边框 / 日期背印：撤销时要连画幅一起回退，所以也进快照。 */
-  frame: FrameParams;
-  /**
-   * 调色 6 滑杆（FR-105①）。
-   * ★ 为什么必须在快照里：撤销/重做是按快照整体回退的，漏了这一项 → 「拖完调色再撤销一次印相」，
-   *   调色会跟着回到**按下印相之前**那个值（用户会说「撤销怎么把颜色也吃了」）。
-   */
-  grade: GradeParams;
-  /**
-   * LGG 三色轮（v0.38.0 / Sprint B2-1）：9 个逐通道参数。
-   * ★ 与 `grade` 分开存（不是并进 GradeParams）：两者的中性值不同（0 vs 1），
-   *   并进去会把 `isNeutralGrade`/`gradeToArray` 的 ABI 弄乱。进快照的理由与 `grade` 完全一样。
-   */
-  lgg: LggParams;
-  /**
-   * 曲线（v0.39.0 / Sprint B2-2）：主曲线 RGB + R/G/B 三条单通道，各 5 个固定控制点。
-   * ★ 与 `grade` / `lgg` 同一个提交单元、同一个撤销层（'grade'）；进快照的理由同上。
-   */
-  curves: CurvesParams;
-  /**
-   * HSL 八带（v0.41.0 / Sprint B2-3）：8 个带 × 色相/饱和/明度 = 24 个数。
-   * ★ 进快照的理由与 `grade` / `lgg` / `curves` 完全一样：它们是同一个提交单元、
-   *   同一个撤销层（'grade'），漏一项就会“撤印相把颜色也吃了”。
-   */
-  hsl: HslParams;
-  /**
-   * 几何层（v0.35.4 / FR-107）：旋转 / 镜像 / 裁切。
-   * ★ 进快照的理由同 `grade`：撤销是按快照整体回退，漏一项 → 撤印相时几何被一起吃掉。
-   */
-  geometry: GeometryParams;
-  /**
-   * 宽容度「解算键」四项的 JSON 片段（v0.55.0 重置修复）。
-   * ★ 原先不在快照里：撤销「宽容度测量」只把界面四项带回来，knee / norm 仍是测量后的值，
-   *   而 `syncParams()` 每次重建都会把 `this.latitudeCurve` 整份发给引擎 → 画面与撤销前不同。
-   *   老 history.json 没有这一项：`sanitizeHistory()` 补当前工程的曲线，不抛。
-   */
-  latitudeCurve: string;
-  /**
-   * 用户是否手调过 C/M/Y 中性滤镜（v0.55.0 重置修复）。
-   * false = 界面读数跟随引擎按「相纸 × 光源 × 胶片」查表的值；重置 / 撤销必须把它一起带回来，
-   * 否则「重置」后中性滤镜仍被当成手调值，换相纸时会把旧值补发回去。
-   */
-  neutralManual: boolean;
-}
-
-export interface HistoryEntry {
-  snapshot: Snapshot;
-  layer: UndoLayer;
-  label: string;
-}
-
-/** v0.46.3：`history.json` 的磁盘格式（与 recipe.json 分开，避免 30 步快照拖慢项目元数据）。 */
-export interface PersistedHistory {
-  version: number;
-  undo: HistoryEntry[];
-  redo: HistoryEntry[];
-}
-
 /** 带项目进入编辑器时的一次性载荷：项目原图（已按预算缩过）+ 上次的配方。 */
 export interface BootSession {
   prepared: PreparedImage;
@@ -422,26 +352,10 @@ const LIVE_EDGE = 1600;
  * 所以第二帧是一次**完整重渲**，总耗时比原来多约四分之一 —— 换来的是首帧提前约 0.8 s。
  */
 const QUICK_EDGE = 800;
-const HISTORY_DEPTH = 30;
 /** 配方落盘防抖：比渲染防抖长得多，一次重建只写一次 recipe.json（FR-23）。
  *  ★ 参数防抖（`DEBOUNCE_MS`）在 R11 挪到了 `model/renderLifecycle.ets` 并且抬到 180 ms，
  *    这样它能被 Node 单测盯住（拖动期间不渲染 / 松手才渲）。 */
-const HISTORY_PERSIST_MS = 600;
 const RECIPE_DEBOUNCE_MS = 500;
-/** 直方图分箱数（与桌面版一致）。 */
-const HISTO_BINS = 64;
-/** 直方图采样步长：每 4 个像素取 1（水平方向）。 */
-const HISTO_SAMPLE_STEP = 4;
-/** 直方图分块行数：每次 setTimeout(0) 只扫这么多行，避免阻塞出图。 */
-const HISTO_ROWS_PER_TICK = 48;
-/** JPEG 质量：PRD FR-10 默认 92，M3 统一 95（设计文档 08 §3）。 */
-const EXPORT_QUALITY = 95;
-/** 模拟渲染导出的目标长边：画布只有 900 宽，抬到 3400 才像「分享 3400」这一档。 */
-const MOCK_EXPORT_LONG_EDGE = 3400;
-/** 模拟渲染的 24MP 档目标长边（真机走源分辨率，没有这层重采样）。 */
-const MOCK_24MP_LONG_EDGE = 6000;
-/** 项目库 preview.jpg 的编码质量（再交给 projectStore 缩到 1600 长边）。 */
-const PREVIEW_JPEG_QUALITY = 85;
 /** 分享档的长边（引擎 preview 档固定 3400）。 */
 const SHARE_LONG_EDGE = 3400;
 /** 高像素档的像素上限：24 MP（开关打开时才允许），且绝不超过源图。 */
@@ -456,12 +370,6 @@ const MOCK_REPRINT_MS = 348;
 /** mock 假图的尺寸：reagrade（就地调色）要用同一对数字重建同一张图。 */
 const MOCK_WIDTH = 900;
 const MOCK_HEIGHT = 600;
-/**
- * 分屏/长按对比用的「几何预览」长边上限（v0.43.0）。
- * 对比图只用于肉眼比方向与构图，不需要导出尺寸；1600 已足够，且裁切/旋转都是同步拷贝，
- * 24 MP 直接开会把主线程卡住。
- */
-const GEO_PREVIEW_LONG_EDGE = 1600;
 
 function delay(ms: number): Promise<void> {
   return new Promise<void>((resolve) => {
@@ -948,30 +856,15 @@ export class EditorVM {
   private originalPixmap: image.PixelMap | null = null;
   private originalReady: boolean = false;
   /**
-   * v0.43.0：已套用当前几何（裁切 → 90° 步进 → 镜像）的源图，分屏左侧与长按对比用它。
-   * 与 `originalPixmap`（未变换的源图）并存：几何中性时两者画面相同，非中性时只有它能和
-   * 右侧成片同方向。`geoSourceKey` = 源图尺寸 + 几何八项的指纹，避免重复重建。
+   * v0.43.0：已套用当前几何（裁切 → 90° 步进 → 镜像）的源图版本（状态与缓存由 `EditorGeoPreviewWorker` 持有）。
+   * 组件靠它刷新对比图层（换对象不会自动触发 V2 的 @Monitor）。
    */
-  private geoSourcePixmap: image.PixelMap | null = null;
-  private geoSourceKey: string = '';
-  private geoSourceSeq: number = 0;
-  private geoSourceBusy: boolean = false;
-  private geoSourcePending: boolean = false;
-  /** 几何预览帧版本：组件靠它刷新对比图层（换对象不会自动触发 V2 的 @Monitor）。 */
   @Trace geoSourceVersion: number = 0;
   /** 原图帧版本：组件靠它刷新对比图层（对象引用变化触发不了条件渲染）。 */
   @Trace originalVersion: number = 0;
   /** 直方图数据：成片 PixelMap 采样（每 4 像素取 1，亮度 + RGB 三通道，各 64 bin）。 */
   @Trace histoVersion: number = 0;
   @Trace histoMax: number = 0;
-  private histoR: Uint16Array = new Uint16Array(HISTO_BINS);
-  private histoG: Uint16Array = new Uint16Array(HISTO_BINS);
-  private histoB: Uint16Array = new Uint16Array(HISTO_BINS);
-  private histoBuf: ArrayBuffer | null = null;
-  private histoW: number = 0;
-  private histoH: number = 0;
-  private histoTimer: number = -1;
-  private histoJob: number = 0;
   private jobSeq: number = 0;
   /**
    * 重建请求的 epoch：每次换片 / 换参数 / 换画幅都自增，**只有最新一次允许真正出片**。
@@ -1052,20 +945,10 @@ export class EditorVM {
   private sourceUri: string = '';
 
   private token: string = '';
-  private exportTimer: number = -1;
-  private exportSeq: number = 0;
-  /**
-   * v0.57.1：在途导出锁。`cancelExport()` 只把 UI 状态置 canceled，native 渲染仍在跑；
-   * 这个锁跟的是「任务真正 settle」，期间其它导出/分享入口必须被拒，避免抢同一引擎会话。
-   */
-  private inflightJob: number = -1;
-  private jobInFlight: boolean = false;
-  /**
-   * M2：按需分享（prepareShareJpeg）自己的繁忙标志。
-   * 它在 rebuildShoot/flushPendingEdits 期间不占有 `exportState`，若不另设标志，
-   * 用户点「保存到相册」会并发走 renderExportPixels 抢同一个引擎会话。
-   */
-  private prepShareBusy: boolean = false;
+  private readonly exporter: EditorExportCoordinator = new EditorExportCoordinator(this.buildExportHost());
+  private readonly history: EditorHistoryStore = new EditorHistoryStore(this.buildHistoryHost());
+  private readonly histogram: EditorHistogramWorker = new EditorHistogramWorker(this.buildHistogramHost());
+  private readonly geoPreview: EditorGeoPreviewWorker = new EditorGeoPreviewWorker(this.buildGeoPreviewHost());
   /**
    * MA-1：参数提交后让缓存的分享 uri 失效。
    * M1 把按需生成的 uri 回填到 `shareUri` 后，若提交路径不清它，
@@ -1137,8 +1020,6 @@ export class EditorVM {
   private gradeTimer: number = -1;
   private gradePending: Snapshot | null = null;
   private pendingSnapshot: Snapshot | null = null;
-  private undoStack: HistoryEntry[] = [];
-  private redoStack: HistoryEntry[] = [];
   /**
    * 引擎里当前已提交的宽容度曲线；空串 = 没有会话 / 还没同步过。
    * `canSkipRebuild()` 用它判断「撤销 / 重置只改了曲线」时不能跳过重建。
@@ -1167,25 +1048,25 @@ export class EditorVM {
    * 保证首帧不会空白（下一次 `geoSourceVersion` 变化就会换成几何版）。
    */
   getGeoSourcePixelMap(): image.PixelMap | null {
-    return this.geoSourcePixmap !== null ? this.geoSourcePixmap : this.originalPixmap;
+    return this.geoPreview.getGeoSourcePixelMap();
   }
 
   /** 直方图三通道（各 HISTO_BINS 个 bin）。先看 histoVersion 判断是否已算完。 */
   getHistoR(): Uint16Array {
-    return this.histoR;
+    return this.histogram.getR();
   }
 
   getHistoG(): Uint16Array {
-    return this.histoG;
+    return this.histogram.getG();
   }
 
   getHistoB(): Uint16Array {
-    return this.histoB;
+    return this.histogram.getB();
   }
 
   /** 直方图 bin 数（画布按它切列）。 */
   get histoBins(): number {
-    return HISTO_BINS;
+    return this.histogram.getBins();
   }
 
   get film(): FilmStock {
@@ -1368,6 +1249,7 @@ export class EditorVM {
       yShift: this.yFilter,
       preflash: this.preflash,
       cameraFilter: shoot.camera_filter,
+      cameraFilterDensity: shoot.camera_filter_density,
       filmFormat: `${shoot.film_format_mm.toFixed(0)} mm`,
       enlarger: this.illuminant,
       filterNeutral: `${this.cNeutral.toFixed(0)}/${this.mNeutral.toFixed(0)}/${this.yNeutral.toFixed(0)}`,
@@ -1473,16 +1355,21 @@ export class EditorVM {
     const recipeFilm = findFilm(recipe.filmId);
     if (recipeFilm !== null) {
       this.selectedFilmId = recipe.filmId;
-      this.selectedPaperId = recipe.paperId;
+      // R2b（v0.59.39）：未知相纸必须回落到兼容闸给出的默认纸，否则 "print_stock"
+      // 会让引擎整包拒绝。**合法但不兼容**仍按 v0.49.0 M4 只提示、不换，用户历史配方不被静默改。
+      const paperKnown = findPaper(recipe.paperId) !== null;
       const compat = ensureCompatiblePaper(recipe.filmId, recipe.paperId);
+      this.selectedPaperId = paperKnown ? recipe.paperId : compat.paperId;
       if (compat.changed) {
         this.notice = '此工程用了不兼容的相纸，已按当前设置显示';
         promptAction.showToast({ message: this.notice });
         LogService.append(this.logPath, 'materials',
-          `open keep incompatible film=${recipe.filmId} print=${recipe.paperId}`);
+          `open keep incompatible film=${recipe.filmId} print=${recipe.paperId}` +
+            ` known=${paperKnown} use=${this.selectedPaperId}`);
       }
-    } else if (findPaper(recipe.paperId) !== null) {
-      this.selectedPaperId = recipe.paperId;
+    } else {
+      // 胶片未知：未知相纸回 DEFAULT_PAPER_ID，不能把上一个工程的 selectedPaperId 留下来。
+      this.selectedPaperId = findPaper(recipe.paperId) !== null ? recipe.paperId : DEFAULT_PAPER_ID;
     }
     this.exposure = recipe.print.print_exposure;
     this.mFilter = recipe.print.m_filter_shift;
@@ -1542,10 +1429,8 @@ export class EditorVM {
     this.rawWbTemp = wb.temp;
     this.rawWbTint = wb.tint;
     if (!keepHistory) {
-      this.undoStack = [];
-      this.redoStack = [];
       this.pendingSnapshot = null;
-      this.syncHistory();
+      this.history.clear();
     }
     LogService.append(this.logPath, 'recipe',
       `restored film=${this.selectedFilmId} paper=${this.selectedPaperId} ` +
@@ -1563,15 +1448,11 @@ export class EditorVM {
   async applyPreset(recipe: Recipe): Promise<void> {
     // v0.48.2 B2：套用配方必须可撤销——先压入套用前的完整快照（'preset' 层），
     // 再按 keepHistory 恢复字段，不清空撤销栈。落盘仍由 scheduleRecipeSave 防抖完成。
-    this.undoStack.push({
-      snapshot: this.cloneSnapshot(this.stateSnapshot()),
+    this.pushHistory({
+      snapshot: this.history.cloneSnapshot(this.stateSnapshot()),
       layer: 'preset',
       label: '套用配方'
     });
-    if (this.undoStack.length > HISTORY_DEPTH) this.undoStack.shift();
-    this.redoStack = [];
-    this.syncHistory();
-    this.persistHistory();
     this.applyRecipe(recipe, true);
     // 审计 I：配方可能改了边框 / 画幅 / 双帧 / 几何，`prepared` 要先换成与之相符的那份
     // （片门裁切、37:24 拼版或还原未裁图），与 `applySnapshot()` 同一个顺序：先换图、后重建。
@@ -1760,14 +1641,7 @@ export class EditorVM {
       this.originalPixmap = null;
     }
     // v0.43.0：几何预览同样属于这张图，离场一并释放。
-    this.geoSourceSeq++;
-    this.geoSourcePending = false;
-    this.geoSourceKey = '';
-    this.geoSourceVersion++;
-    if (this.geoSourcePixmap !== null) {
-      this.geoSourcePixmap.release();
-      this.geoSourcePixmap = null;
-    }
+    this.geoPreview.reset();
     if (this.frameTimer >= 0) {
       clearTimeout(this.frameTimer);
       this.frameTimer = -1;
@@ -1791,8 +1665,7 @@ export class EditorVM {
     // 直方图分块任务与 creep 的 interval 也必须停：否则离场后每 tick 都在跑同一个 session 的活。
     this.stopCreep();
     this.stopRealProgress();
-    if (this.histoTimer >= 0) { clearTimeout(this.histoTimer); this.histoTimer = -1; }
-    this.histoJob++;
+    this.histogram.cancel();
     await this.closeCurrent();
     // v0.48.2 M9：编辑器会话生命周期结束，放开引擎互斥，批量才能开图。
     engineLock.release(ENGINE_OWNER_EDITOR);
@@ -1821,12 +1694,8 @@ export class EditorVM {
     LogService.truncate(logPath);
     LogService.append(logPath, 'project', `open id=${id} job=${job}`);
     this.stopCreep();
-    if (this.histoTimer >= 0) {
-      clearTimeout(this.histoTimer);
-      this.histoTimer = -1;
-    }
     // 直方图的分块扫描也按 job 作废，旧项目的采样不能再写进新项目。
-    this.histoJob++;
+    this.histogram.cancel();
     // 先摘引用再 release：组件下一帧读不到已经释放的 PixelMap。
     const oldFrame = this.pixmap;
     this.pixmap = null;
@@ -1840,15 +1709,7 @@ export class EditorVM {
       try { oldOriginal.release(); } catch (e) { /* 释放失败忽略 */ }
     }
     // v0.43.0：几何预览也属于上一张图，必须一起释放并清指纹。
-    this.geoSourceSeq++;
-    this.geoSourcePending = false;
-    this.geoSourceKey = '';
-    const oldGeo = this.geoSourcePixmap;
-    this.geoSourcePixmap = null;
-    this.geoSourceVersion++;
-    if (oldGeo !== null) {
-      try { oldGeo.release(); } catch (e) { /* 释放失败忽略 */ }
-    }
+    this.geoPreview.reset();
     // 16bit 的 float 缓冲在 native 里：换项目/换图时必须释放，否则连续导入会一路累积
     // （24 MP × 3 × 4 B ≈ 288 MB 一份）。这里不 await——释放慢不该挡住画布回到加载态。
     if (this.prepared !== null) disposePrepared(this.prepared).catch(() => {});
@@ -1907,11 +1768,7 @@ export class EditorVM {
     this.clearFailNotice();
     this.frameState = 'running';
     this.frameDetail = '读取照片';
-    this.histoR.fill(0);
-    this.histoG.fill(0);
-    this.histoB.fill(0);
-    this.histoMax = 0;
-    this.histoVersion++;
+    this.histogram.reset();
     FrameStore.set(null, null, logPath);
     return job;
   }
@@ -1936,10 +1793,10 @@ export class EditorVM {
     this.mock = loadMockRender(context);
     this.mockReady = this.mock;
     // 设置页的 24MP 开关：AppStorage 供本进程内同步，preferences 供重启后恢复。
-    this.allow24mp = AppStorage.get<boolean>('allow24mp') ?? loadAllow24mp(context);
-    AppStorage.setOrCreate<boolean>('allow24mp', this.allow24mp);
-    this.cardEnabled = AppStorage.get<boolean>(CARD_ON_EXPORT_KEY) ?? loadCardOnExport(context);
-    AppStorage.setOrCreate<boolean>(CARD_ON_EXPORT_KEY, this.cardEnabled);
+    this.allow24mp = AppStorage.get<boolean>(APP_KEY.ALLOW_24MP) ?? loadAllow24mp(context);
+    AppStorage.setOrCreate<boolean>(APP_KEY.ALLOW_24MP, this.allow24mp);
+    this.cardEnabled = AppStorage.get<boolean>(APP_KEY.CARD_ON_EXPORT) ?? loadCardOnExport(context);
+    AppStorage.setOrCreate<boolean>(APP_KEY.CARD_ON_EXPORT, this.cardEnabled);
     if (this.mock) {
       LogService.append(logPath, 'boot', 'MOCK render enabled — engine bypassed');
       await this.bootMock(bootJob, session);
@@ -2021,7 +1878,7 @@ export class EditorVM {
 
     // 能力探测：`unsupported_features` 里有边框/背印就不渲染那两组（S6 显示一行灰字）。
     this.frameSupported = frameSupportedBy(init.capabilities);
-    AppStorage.setOrCreate<boolean>('frameSupported', this.frameSupported);
+    AppStorage.setOrCreate<boolean>(APP_KEY.FRAME_SUPPORTED, this.frameSupported);
     if (!this.frameSupported) {
       LogService.append(logPath, 'frame', 'engine lacks overscan/date_imprint, ui hidden');
     }
@@ -2046,7 +1903,7 @@ export class EditorVM {
         this.rawWbTint = prepared.rawWb.tint;
       }
       // 「关于」页读的是这个值：它来自实际缓冲（prepare 的 bufferBits），不是版本常量。
-      AppStorage.setOrCreate<number>('bufferBits', prepared.bits);
+      AppStorage.setOrCreate<number>(APP_KEY.BUFFER_BITS, prepared.bits);
       LogService.append(logPath, 'image',
         `${session !== null ? 'project' : 'sample'} ${prepared.width}x${prepared.height} ` +
         `bits=${prepared.bits} ${prepared.nativeToken.length > 0 ? 'native-f32' : 'RGBA8888'}`);
@@ -2081,7 +1938,7 @@ export class EditorVM {
   private async bootMock(job: number, session: BootSession | null): Promise<void> {
     // 模拟器上没有能力表：按支持处理，两组控件照常可看可点（不进引擎）。
     this.frameSupported = true;
-    AppStorage.setOrCreate<boolean>('frameSupported', true);
+    AppStorage.setOrCreate<boolean>(APP_KEY.FRAME_SUPPORTED, true);
     this.resourceState = 'done';
     this.resourceDetail = '模拟 · 跳过资源拷贝';
     this.engineState = 'done';
@@ -2113,9 +1970,9 @@ export class EditorVM {
    * 返回 true 表示这次真的发起了重建（宿主/单测用它断言监听生效）。
    */
   syncInputSpace(): boolean {
-    const desired = normalizeSpace(AppStorage.get<string>('inputSpace'));
+    const desired = normalizeSpace(AppStorage.get<string>(APP_KEY.INPUT_SPACE));
     this.inputSpace = desired;
-    this.inputSpaceRev = AppStorage.get<number>('inputSpaceRev') ?? 0;
+    this.inputSpaceRev = AppStorage.get<number>(APP_KEY.INPUT_SPACE_REV) ?? 0;
     // 模拟渲染不过引擎：换档对画面没有意义，不白跑一次重建。
     // 判定走 colorSpace.ets 的纯函数（离线回归见 测试报告）。
     if (!needsSpaceRebuild(this.sessionSpace, desired, this.sessionOpen, this.mock)) return false;
@@ -2134,7 +1991,7 @@ export class EditorVM {
    * 走已有的 commitFrame 增量路径（frameDeltaOrEmpty 已经按开关过滤），不必整条重开会话。
    */
   syncFrameSetting(): boolean {
-    const on = AppStorage.get<boolean>('experimentalUi') ?? true;
+    const on = AppStorage.get<boolean>(APP_KEY.EXPERIMENTAL_UI) ?? true;
     if (on === this.lastFrameSetting) return false;
     const first = this.lastFrameSetting === null;
     this.lastFrameSetting = on;
@@ -2183,10 +2040,8 @@ export class EditorVM {
       this.failImage('image buffer detached');
       return;
     }
-    this.undoStack = [];
-    this.redoStack = [];
     this.pendingSnapshot = null;
-    this.syncHistory();
+    this.history.clear();
     // 先关旧会话：新 PixelMap 进来前把 GPU 侧那块释放掉。
     await this.closeCurrent();
     // 同上：旧负片的 native float 缓冲也要一起还回去。
@@ -2215,7 +2070,7 @@ export class EditorVM {
       this.rawWbTemp = 0;
       this.rawWbTint = 0;
     }
-    AppStorage.setOrCreate<number>('bufferBits', prepared.bits);
+    AppStorage.setOrCreate<number>(APP_KEY.BUFFER_BITS, prepared.bits);
     LogService.append(this.logPath, 'image',
       `replace ${prepared.width}x${prepared.height} bits=${prepared.bits} ` +
       `bytes=${prepared.rgba.byteLength}`);
@@ -2270,7 +2125,7 @@ export class EditorVM {
     this.imageDownscaled = prepared.downscaled;
     this.imageBudgetPixels = prepared.budgetPixels;
     this.imageBits = prepared.bits;
-    AppStorage.setOrCreate<number>('bufferBits', prepared.bits);
+    AppStorage.setOrCreate<number>(APP_KEY.BUFFER_BITS, prepared.bits);
     LogService.append(this.logPath, 'image',
       `raw-wb replace ${prepared.width}x${prepared.height} bits=${prepared.bits} ` +
         `wb=${this.rawWbTemp > 0 ? `${this.rawWbTemp}K/${this.rawWbTint}` : 'camera'}`);
@@ -2562,7 +2417,8 @@ export class EditorVM {
 
   private buildDelta(next: PrintParams, paperId: string, direct: boolean): string {
     const parts: string[] = [];
-    if (paperId !== this.committedPaperId) parts.push(`"print_stock":"${paperId}"`);
+    // 审核 R2：相纸 id 走 JSON.stringify，手改配方的引号不能注入额外引擎键。
+    if (paperId !== this.committedPaperId) parts.push(`"print_stock":${JSON.stringify(paperId)}`);
     const changed = printDelta(next, this.committedPrint);
     if (changed.length > 2) parts.push(changed.slice(1, changed.length - 1));
     // 印相层动一下就可能离开默认态：键必须和印相 delta 同一次发，引擎才会
@@ -3560,7 +3416,7 @@ export class EditorVM {
 
   /** v0.54.0 审计 H1：设置「胶片边框与日期背印」（AppStorage `experimentalUi`，默认开）。 */
   private frameSettingOn(): boolean {
-    return AppStorage.get<boolean>('experimentalUi') ?? true;
+    return AppStorage.get<boolean>(APP_KEY.EXPERIMENTAL_UI) ?? true;
   }
 
   /** 下发给引擎的边框：开关关闭时边框/背印一律关闭（配方本身不改）。 */
@@ -3594,7 +3450,7 @@ export class EditorVM {
     this.prepared = prepared;
     // v0.55.0：对比基准从 `prepared` 出发，换图 = 旧对比图作废（同尺寸的两份也算换）。
     this.preparedGen++;
-    this.geoSourceKey = '';
+    this.geoPreview.clearKey();
     this.imageWidth = prepared.width;
     this.imageHeight = prepared.height;
     this.imageDownscaled = prepared.downscaled;
@@ -3816,37 +3672,8 @@ export class EditorVM {
   // 撤销 / 重做：PRINT 层即时重印，SHOOT 层整条重建；栈深 30（v0.46.3）。
   // -------------------------------------------------------------------------
 
-  /** v0.46.3：快照深拷贝——初始快照/磁盘历史不能与当前可变对象共享引用。 */
-  private cloneSnapshot(snap: Snapshot): Snapshot {
-    return JSON.parse(JSON.stringify(snap)) as Snapshot;
-  }
-
-  /**
-   * 「默认状态」快照 = 新建项目刚打开时的状态（`model/editorDefaults#defaultEditState`，
-   * 与 `S1Home.createFrom()` 的新项目配方同源）：无胶片 + 默认相纸 + 印相中性 + 前期默认 +
-   * 边框 / 调色 / LGG / 曲线 / HSL / 几何 / 局部全中性 + 默认宽容度曲线 + 中性滤镜跟随引擎。
-   *
-   * ★ C/M/Y 中性滤镜不写死 0/65/55：真值由引擎按「相纸 × 光源 × 胶片」查表。这里先填**当前读数**
-   *   （于是 delta 里不带这三个键），再由 `neutralRedigest` 让引擎重查一次表、`reconcileNeutral()`
-   *   把界面读数改成引擎真值——与 `resetPrintBaseline()` 的做法一致。
-   */
   private defaultSnapshot(): Snapshot {
-    const d = defaultEditState();
-    return {
-      filmId: d.filmId,
-      paperId: d.paperId,
-      print: engineBaselinePrint(this.cNeutral, this.mNeutral, this.yNeutral),
-      shoot: d.shoot,
-      localAdjust: d.localAdjust,
-      frame: d.frame,
-      grade: d.grade,
-      lgg: d.lgg,
-      curves: d.curves,
-      hsl: d.hsl,
-      geometry: d.geometry,
-      latitudeCurve: d.latitudeCurve,
-      neutralManual: d.neutralManual
-    };
+    return this.history.defaultSnapshot();
   }
 
   /** 当前是不是已经在默认状态（顶栏「重置」置灰 / 重置早退的判据）。 */
@@ -3891,32 +3718,11 @@ export class EditorVM {
   }
 
   async undo(): Promise<void> {
-    LogService.append(this.logPath, 'undo', `request stack=${this.undoStack.length}`);
-    const entry = this.undoStack.pop();
-    if (entry === undefined) {
-      return;
-    }
-    this.redoStack.push({ snapshot: this.stateSnapshot(), layer: entry.layer, label: entry.label });
-    if (this.redoStack.length > HISTORY_DEPTH) this.redoStack.shift();
-    this.syncHistory();
-    this.persistHistory();
-    LogService.append(this.logPath, 'undo', `${entry.layer} ${entry.label}`);
-    logUndo('pop', `${entry.layer} ${entry.label}`);
-    await this.applySnapshot(entry.snapshot, entry.layer);
+    await this.history.undo();
   }
 
   async redo(): Promise<void> {
-    const entry = this.redoStack.pop();
-    if (entry === undefined) {
-      return;
-    }
-    this.undoStack.push({ snapshot: this.stateSnapshot(), layer: entry.layer, label: entry.label });
-    if (this.undoStack.length > HISTORY_DEPTH) this.undoStack.shift();
-    this.syncHistory();
-    this.persistHistory();
-    LogService.append(this.logPath, 'redo', `${entry.layer} ${entry.label}`);
-    logUndo('redo', `${entry.layer} ${entry.label}`);
-    await this.applySnapshot(entry.snapshot, entry.layer);
+    await this.history.redo();
   }
 
   /** 是否还有 native 渲染在跑（`renderState` 已被 cancel 复位，但仍占着 g_mu）。 */
@@ -4062,777 +3868,92 @@ export class EditorVM {
   }
 
   /**
-   * 早退时收回调用方事先建好的图库资产：有 context 就交给 `abandonGalleryAsset` 删条目，
-   * 没有就只关 fd 并记一条日志（避免永久 0 字节相册条目）。
+   * 导出与分享管线委托到 `editorExportCoordinator.ets`
+   * （含 `exportJpeg` / `exportDNG` / `exportDI` / `exportLUT` / `prepareShareJpeg` /
+   * `autoSaveCard` / `abandonEarlyGallery` / `cancelExport` / `resetExportState`）。
    */
-  private async abandonEarlyGallery(gallery: GalleryTarget | null, logLine: string): Promise<void> {
-    if (gallery === null) return;
-    const ctx = this.context;
-    if (ctx !== null) {
-      await abandonGalleryAsset(ctx, gallery, this.logPath);
-      return;
-    }
-    closeGalleryTarget(gallery);
-    LogService.append(this.logPath, 'export',
-      `${logLine} uri=${gallery.uri} deleted=0 error=context null`);
-  }
-
-  /**
-   * 导出一档 JPG。模拟分支直接用画布像素；真机分支走 `render(token, tier, ...)`。
-   *
-   * `gallery` 由调用方（ExportPanel 的 SaveButton 点击）**在点击回调里**先建好：
-   * 临时授权只覆盖那一小段时间，慢渲染必须放到拿到 fd 之后。为 null 时落 filesDir 兜底。
-   */
-  async exportJpeg(tier: ExportTier, gallery: GalleryTarget | null = null): Promise<void> {
-    // 早退也必须把调用方已经建好的 fd 关掉：fd 的创建方在页面、消费方在这里，
-    // 漏关就是一个永不释放的句柄 + 相册里一条 0 字节的空图（2026-11-04 审查发现）。
-    if (this.exportState === 'running') {
-      await this.abandonEarlyGallery(gallery, 'JPEG rejected reason=running');
-      return;
-    }
-    if (this.jobInFlight) {
-      await this.abandonEarlyGallery(gallery, 'JPEG rejected reason=job-inflight');
-      promptAction.showToast({ message: '上一次导出正在收尾，请稍候' });
-      return;
-    }
-    // M2：分享准备与会话重建在飞时，导出不能同时开跑（共用 renderExportPixels）。
-    const shareBusy = sharePrepBlockReason(this.prepShareBusy);
-    if (shareBusy !== null) {
-      await this.abandonEarlyGallery(gallery, 'JPEG rejected reason=share-prep-busy');
-      promptAction.showToast({ message: shareBusy });
-      return;
-    }
-    const context = this.context;
-    if (context === null) {
-      await this.abandonEarlyGallery(gallery, 'JPEG failed reason=context');
-      this.exportState = 'failed';
-      this.exportError = '应用上下文未就绪';
-      return;
-    }
-    const job = ++this.exportSeq;
-    this.exportState = 'running';
-    this.exportPct = 0;
-    this.exportError = '';
-    this.exportName = '';
-    this.exportPath = '';
-    this.exportVia = '';
-    this.exportFallback = '';
-    this.exportBytes = 0;
-    this.exportMs = 0;
-    this.shareUri = '';
-    this.shareName = '';
-    this.beginJob(job);
-    // 参数卡跟随导出进相册：SaveButton 的临时授权只覆盖点击后的这一小段时间，
-    // 所以必须在这里（与照片同一个授权窗口）把第二个资产预留出来，导出完成后再写字节。
-    let cardTarget: GalleryTarget | null = null;
-    if (this.cardEnabled && gallery !== null) {
-      try {
-        cardTarget = await reserveGalleryAsset(
-          context, `潜影-参数卡_${Date.now()}`, this.logPath);
-      } catch (error) {
-        this.settleJob(job);
-        this.exportState = 'failed';
-        this.exportError = this.messageOf(error);
-        await this.abandonEarlyGallery(gallery, 'JPEG failed reason=card-reserve');
-        return;
-      }
-    }
-    const started = Date.now();
-    LogService.append(this.logPath, 'export',
-      `start tier=${tier} engine=${this.engineTier(tier)} mock=${this.mock ? 1 : 0} ` +
-        `gallery=${gallery !== null ? 1 : 0} ` +
-        `quality=${EXPORT_QUALITY} upscale=${this.exportLongEdge(tier)} ` +
-        `canvas=${this.sourceWidth}x${this.sourceHeight} live=${this.width}x${this.height}`);
-    this.startExportCreep(job);
-    try {
-      // v0.54.0 审计 E1：12/24MP 导出成功后 releaseSessionAfterExport 会关会话（token 置空）。
-      // DNG / DI / 分享都会先重建，唯独 JPEG 没有——同一面板「再导一张」直接拿空 token 去渲染而失败。
-      if (!this.mock && needsSessionRebuild(this.sessionOpen, this.token)) {
-        LogService.append(this.logPath, 'export', 'JPEG session missing -> rebuildShoot');
-        this.markPendingRebuild();
-        await this.rebuildShoot();
-        // cardTarget 由下面的 finally 统一 abandon，这里只关照片的 fd。
-        if (job !== this.exportSeq) { await this.abandonEarlyGallery(gallery, 'JPEG superseded after rebuild'); return; }
-        if (!this.sessionOpen || this.token.length === 0) {
-          this.stopExportCreep();
-          await this.abandonEarlyGallery(gallery, 'JPEG failed reason=session');
-          this.exportState = 'failed';
-          this.exportError = this.renderError.length > 0
-            ? `会话重建失败：${this.renderError}`
-            : '引擎会话未建立，请等首帧渲染完再导出';
-          LogService.append(this.logPath, 'export',
-            `JPEG failed reason=session code=-1 error=rebuild failed ${this.renderError}`);
-          return;
-        }
-      }
-      await this.flushPendingEdits();
-      if (job !== this.exportSeq) { await this.abandonEarlyGallery(gallery, 'JPEG superseded before save'); return; }
-      const source: ExportSource = {
-        pixelMap: this.mock ? this.pixmap : null,
-        width: this.width,
-        height: this.height,
-        filmId: this.selectedFilmId,
-        // EXIF 的「相纸 / 画幅」两段（v0.33.0）：导出时把这两个 id 带下去，
-        // 元数据就不必回头去读全局设置——用户可能在渲染过程中改过它们。
-        paperId: this.selectedPaperId,
-        frameFormat: frameLabelFor(this.frame.overscan_format),
-        // 源图路径：没有存下的 EXIF 时从它实时读（机型/曝光/拍摄时间）。
-        sourceUri: this.sourceUri.length > 0 ? this.sourceUri : this.sourceFilePath(),
-        // 导入时存进 recipe.json 的源图拍摄参数：有就优先写真值。
-        sourceExif: this.sourceExif !== null ? this.sourceExif : undefined,
-        render: this.mock ? null : (): Promise<RenderPixels> => this.renderExportPixels(tier)
-      };
-      const result = await exportJpegFile(context, {
-        tier: tier,
-        inputSpace: this.sessionSpace,
-        quality: EXPORT_QUALITY,
-        upscaleToLongEdge: this.exportLongEdge(tier),
-        gallery: gallery,
-        keepFileCopy: AppStorage.get<boolean>('keepExportCopy') ?? false
-      }, source, this.logPath, (): boolean => job !== this.exportSeq);
-      if (job !== this.exportSeq) return;
-      if (!result.ok) throw new Error(result.error ?? '导出失败');
-      this.stopExportCreep();
-      if (result.canceled === true) {
-        if (cardTarget !== null) {
-          await abandonGalleryAsset(context, cardTarget, this.logPath);
-          cardTarget = null;
-        }
-        this.exportPct = 0;
-        this.exportPath = '';
-        this.exportVia = 'canceled';
-        this.shareUri = '';
-        this.exportName = '';
-        this.exportState = 'canceled';
-        LogService.append(this.logPath, 'export', 'export canceled by picker');
-        return;
-      }
-      this.exportPct = 100;
-      this.exportName = result.name.length > 0 ? result.name : baseName(result.path);
-      this.exportPath = result.uri.length > 0 ? result.uri : result.path;
-      this.exportVia = result.via;
-      this.exportBytes = result.bytes;
-      this.exportMs = Date.now() - started;
-      this.shareUri = result.shareUri;
-      this.shareName = this.exportName;
-      this.exportState = 'done';
-      LogService.append(this.logPath, 'export',
-        `OK tier=${tier} via=${result.via} ms=${this.exportMs} bytes=${result.bytes} ` +
-          `${result.width}x${result.height} target=${this.exportPath}`);
-      if (cardTarget !== null) {
-        await this.autoSaveCard(cardTarget, context);
-        cardTarget = null;   // autoSaveCard 内部已经关闭或回滚了资产
-      }
-      // 成片回写项目库：首页卡片下次显示 preview.jpg（FR-23 验收 ③）。
-      await this.saveProjectPreview();
-      // 裁决 A-2：full 档渲染会额外常驻一份大负片缓存。3400 保留，12/24 MP 成功后销毁会话。
-      if (tier !== 'preview') this.releaseSessionAfterExport();
-    } catch (error) {
-      if (job !== this.exportSeq) return;
-      this.stopExportCreep();
-      this.exportState = 'failed';
-      this.exportError = this.messageOf(error);
-      this.exportMs = Date.now() - started;
-      LogService.append(this.logPath, 'export', `FAILED tier=${tier} ${this.exportError}`);
-    } finally {
-      // 导出失败 / 被新任务顶掉：把已经预留但没写字的参数卡资产收掉，避免 0 字节条目。
-      if (cardTarget !== null) {
-        await abandonGalleryAsset(context, cardTarget, this.logPath);
-      }
-      this.settleJob(job);
-    }
-  }
-
-  /**
-   * 导出成功后的参数卡落盘。图库资产 fd 来自 SaveButton 的授权窗口；写失败或没有资产时
-   * 回退到 filesDir，保证卡片仍然可用。本方法吞掉所有异常，绝不影响导出的成功状态。
-   */
-  /**
-   * 页面会在 `exportJpeg` 返回后立刻弹「已保存到相册」的成片 toast；如果卡片 toast 同时弹，
-   * 会被成片 toast 覆盖。延迟到成片 toast 结束后再提示，用户才看得到卡片的落点。
-   */
-  private toastCard(message: string): void {
-    setTimeout(() => promptAction.showToast({ message }), 2200);
-  }
-
-  private async autoSaveCard(
-    target: GalleryTarget | null, context: common.UIAbilityContext
-  ): Promise<void> {
-    if (!this.cardEnabled) {
-      if (target !== null) await abandonGalleryAsset(context, target, this.logPath);
-      return;
-    }
-    const snapshot = this.snapshotRecipe();
-    if (target !== null) {
-      try {
-        const pixelMap = await renderCard(snapshot, systemLanguage());
-        try {
-          await saveCardToFd(pixelMap, target.fd);
-        } finally {
-          await pixelMap.release();
-        }
-        closeGalleryTarget(target);
-        hilog.info(0xA100, 'LatentCard', 'auto card gallery uri=%{public}s', target.uri);
-        LogService.append(this.logPath, 'card', `auto card gallery uri=${target.uri}`);
-        this.toastCard('参数卡已存到相册');
-        return;
-      } catch (error) {
-        hilog.warn(0xA100, 'LatentCard', 'auto card FAILED gallery %{public}s', `${error}`);
-        await abandonGalleryAsset(context, target, this.logPath);
-      }
-    }
-    try {
-      const pixelMap = await renderCard(snapshot, systemLanguage());
-      let savedUri = '';
-      try {
-        const saved = await saveCard(pixelMap, `潜影-card-${snapshot.date}-${Date.now()}.jpg`);
-        savedUri = saved.uri;
-        if (saved.outcome === 'canceled') {
-          this.toastCard('已取消保存');
-          return;
-        }
-        if (saved.outcome === 'failed') {
-          this.toastCard('参数卡保存失败');
-          return;
-        }
-      } finally {
-        await pixelMap.release();
-      }
-      hilog.info(0xA100, 'LatentCard', 'auto card picker uri=%{public}s', savedUri);
-      LogService.append(this.logPath, 'card', `auto card picker uri=${savedUri}`);
-      this.toastCard('参数卡已由你选择位置保存');
-    } catch (error) {
-      hilog.warn(0xA100, 'LatentCard', 'auto card FAILED %{public}s', `${error}`);
-      LogService.append(this.logPath, 'card', `auto card FAILED error=${error}`);
-      this.toastCard('参数卡生成失败');
-    }
-  }
-
-  /**
-   * G7：导出**线性 DNG**（Adobe DNG 1.4 / LinearRaw，16bit 未压缩）。
-   *
-   * 与 `exportDI` 共用同一套导出状态字段与同一把会话门，差别只在落盘器与落点：
-   * - 像素来源仍是 `spk_render_digital_intermediate`，但 `exportDngLinear` 会先把 Cineon
-   *   对数码解回线性光（不做 sRGB 编码），这样 Lightroom 把 DNG 当 raw 处理后拿到的是
-   *   正确的线性底片，而不是被再套一条曲线；
-   * - DNG 不进图库：相册会把它当坏图缩略，一律走系统保存选择器。
-   */
-  async exportDNG(): Promise<void> {
-    if (this.exportState === 'running') return;
-    if (this.jobInFlight) {
-      promptAction.showToast({ message: '上一次导出正在收尾，请稍候' });
-      LogService.append(this.logPath, 'export', 'DNG rejected reason=job-inflight');
-      return;
-    }
-    const shareBusy = sharePrepBlockReason(this.prepShareBusy);
-    if (shareBusy !== null) {
-      promptAction.showToast({ message: shareBusy });
-      LogService.append(this.logPath, 'export', 'DNG rejected reason=share-prep-busy');
-      return;
-    }
-    const context = this.context;
-    if (context === null) {
-      this.exportState = 'failed';
-      this.exportError = '应用上下文未就绪';
-      LogService.append(this.logPath, 'export', 'DNG failed reason=context code=-1 error=context null');
-      return;
-    }
-    if (this.mock) {
-      this.exportState = 'failed';
-      this.exportError = '模拟渲染没有引擎会话，DNG 只能在真机导出';
-      LogService.append(this.logPath, 'export', 'DNG failed reason=mock code=-1 error=no engine session');
-      return;
-    }
-    const job = ++this.exportSeq;
-    const started = Date.now();
-    this.resetExportFields();
-    this.exportState = 'running';
-    this.beginJob(job);
-    LogService.append(this.logPath, 'export', `DNG start film=${this.selectedFilmId}`);
-    this.startExportCreep(job);
-    try {
-      if (needsSessionRebuild(this.sessionOpen, this.token)) {
-        LogService.append(this.logPath, 'export', 'DNG session missing -> rebuildShoot');
-        this.markPendingRebuild();
-        await this.rebuildShoot();
-        if (job !== this.exportSeq) return;
-        if (!this.sessionOpen || this.token.length === 0) {
-          this.stopExportCreep();
-          this.exportState = 'failed';
-          this.exportError = this.renderError.length > 0
-            ? `会话重建失败：${this.renderError}`
-            : '引擎会话未建立，请等首帧渲染完再导出';
-          LogService.append(this.logPath, 'export',
-            `DNG failed reason=session code=-1 error=rebuild failed ${this.renderError}`);
-          return;
-        }
-      }
-      await this.flushPendingEdits();
-      if (job !== this.exportSeq) return;
-      const result = await exportDngLinear(context, this.token, this.selectedFilmId, this.logPath,
-        this.selectedPaperId, frameLabelFor(this.frame.overscan_format),
-        this.sourceExif !== null ? this.sourceExif : undefined,
-        (): boolean => job !== this.exportSeq);
-      if (job !== this.exportSeq) return;
-      if (!result.ok) throw new Error(result.error ?? 'DNG 导出失败');
-      this.stopExportCreep();
-      if (result.canceled === true) {
-        this.exportPct = 0;
-        this.exportPath = '';
-        this.exportVia = 'canceled';
-        this.exportFallback = '';
-        this.shareUri = '';
-        this.exportName = '';
-        this.exportState = 'canceled';
-        LogService.append(this.logPath, 'export', 'DNG canceled by picker');
-        return;
-      }
-      this.exportPct = 100;
-      this.exportName = result.name;
-      this.exportPath = result.uri.length > 0 ? result.uri : result.path;
-      this.exportVia = result.via;
-      this.exportFallback = result.galleryError;
-      this.exportBytes = result.bytes;
-      this.exportMs = Date.now() - started;
-      this.shareUri = result.uri.length > 0 ? result.uri
-        : (result.path.length > 0 ? fileUri.getUriFromPath(result.path) : '');
-      this.shareName = result.name;
-      this.exportState = 'done';
-      LogService.append(this.logPath, 'export',
-        `DNG done ${result.width}x${result.height} bytes=${result.bytes} via=${result.via} ` +
-          `mean_code=${result.meanCode.join(',')} target=${result.path.length > 0 ? result.path : '-'} ` +
-          `uri=${result.uri.length > 0 ? result.uri : '-'}`);
-    } catch (error) {
-      if (job !== this.exportSeq) return;
-      this.stopExportCreep();
-      this.exportState = 'failed';
-      this.exportError = this.messageOf(error);
-      this.exportMs = Date.now() - started;
-      LogService.append(this.logPath, 'export',
-        `DNG failed reason=${this.exportError} code=-1 ms=${this.exportMs}`);
-    } finally {
-      this.settleJob(job);
-    }
-  }
-
-  /**
-   * FR-15：导出数字中间片（16bit TIFF）。
-   *
-   * 与 `exportJpeg` 共用同一套导出状态字段（页面进度层只看 `exportState`），但语义不同：
-   * - **落点先相册、失败才回退 filesDir**（v0.40.0 / F4）：`via==='gallery'` 时本地不留副本，
-   *   `exportPath` 为空串、分享走 `shareUri`（相册 uri）；`via==='filesDir'` 时 `exportFallback`
-   *   带相册失败原文，页面 toast 必须报出实际落点；
-   * - **不关会话**：引擎的 DI pipeline 是临时的，导完切回相纸只是 `reprint`（设计 §M5 验收 ③）。
-   */
-  async exportDI(): Promise<void> {
-    if (this.exportState === 'running') return;
-    if (this.jobInFlight) {
-      promptAction.showToast({ message: '上一次导出正在收尾，请稍候' });
-      LogService.append(this.logPath, 'export', 'DI rejected reason=job-inflight');
-      return;
-    }
-    // M2：DI 与 JPG/CUBE/按需分享共用同一把门，否则会和 prepareShareJpeg 抢会话。
-    const shareBusy = sharePrepBlockReason(this.prepShareBusy);
-    if (shareBusy !== null) {
-      promptAction.showToast({ message: shareBusy });
-      LogService.append(this.logPath, 'export', 'DI rejected reason=share-prep-busy');
-      return;
-    }
-    const context = this.context;
-    if (context === null) {
-      this.exportState = 'failed';
-      this.exportError = '应用上下文未就绪';
-      LogService.append(this.logPath, 'export', 'DI failed reason=context code=-1 error=context null');
-      return;
-    }
-    // 模拟渲染只有画布像素，没有 `spk_session`，DI 在它上面根本没有输入。
-    if (this.mock) {
-      this.exportState = 'failed';
-      this.exportError = '模拟渲染没有引擎会话，DI 只能在真机导出';
-      LogService.append(this.logPath, 'export', 'DI failed reason=mock code=-1 error=no engine session');
-      return;
-    }
-    const job = ++this.exportSeq;
-    const started = Date.now();
-    this.resetExportFields();
-    // M2：`running` 必须在首个 await（rebuildShoot）之前置位，否则这几百毫秒空窗里
-    // 分享准备可以挤进来，两个调用同时重建/渲染。
-    this.exportState = 'running';
-    this.beginJob(job);
-    LogService.append(this.logPath, 'export', `DI start film=${this.selectedFilmId}`);
-    this.startExportCreep(job);
-    try {
-      // v0.49.1 F5/R2：JPEG 导出后按 A-2 销毁了会话，紧接着点 DI 会报「会话未建立」。
-      // 照 `pushPrintCommit()` 的做法先整条重建（重建会带上当前参数），再导出。
-      if (needsSessionRebuild(this.sessionOpen, this.token)) {
-        LogService.append(this.logPath, 'export', 'DI session missing -> rebuildShoot');
-        this.markPendingRebuild();
-        await this.rebuildShoot();
-        if (job !== this.exportSeq) return;
-        if (!this.sessionOpen || this.token.length === 0) {
-          this.stopExportCreep();
-          this.exportState = 'failed';
-          this.exportError = this.renderError.length > 0
-            ? `会话重建失败：${this.renderError}`
-            : '引擎会话未建立，请等首帧渲染完再导出';
-          LogService.append(this.logPath, 'export',
-            `DI failed reason=session code=-1 error=rebuild failed ${this.renderError}`);
-          return;
-        }
-      }
-      // DI 用的是会话当前参数：未提交的草稿必须先落地，否则导出的不是画布上那张。
-      await this.flushPendingEdits();
-      if (job !== this.exportSeq) return;
-      // v0.34.5 / FR-103：TIFF 色彩标签由导出面板的偏好驱动（`di_tagging`），
-      // 默认 linear = 线性 DI；display = 显示参考（kSrgbLegacy 字节）。
-      const tagging = loadDiTagging(context);
-      const result = await exportDiTiff(context, this.token, this.selectedFilmId, this.logPath,
-        this.selectedPaperId, frameLabelFor(this.frame.overscan_format), tagging,
-        this.sourceExif !== null ? this.sourceExif : undefined,
-        (): boolean => job !== this.exportSeq);
-      if (job !== this.exportSeq) return;
-      if (!result.ok) throw new Error(result.error ?? 'DI 导出失败');
-      this.stopExportCreep();
-      if (result.canceled === true) {
-        this.exportPct = 0;
-        this.exportPath = '';
-        this.exportVia = 'canceled';
-        this.exportFallback = '';
-        this.shareUri = '';
-        this.exportName = '';
-        this.exportState = 'canceled';
-        LogService.append(this.logPath, 'export', 'DI canceled by picker');
-        return;
-      }
-      this.exportPct = 100;
-      this.exportName = result.name;
-      this.exportPath = result.uri.length > 0 ? result.uri : result.path;
-      this.exportVia = result.via;
-      this.exportFallback = result.galleryError;
-      this.exportBytes = result.bytes;
-      this.exportMs = Date.now() - started;
-      this.shareUri = result.uri.length > 0 ? result.uri
-        : (result.path.length > 0 ? fileUri.getUriFromPath(result.path) : '');
-      this.shareName = result.name;
-      this.exportState = 'done';
-      LogService.append(this.logPath, 'export',
-        `DI done ${result.width}x${result.height} bytes=${result.bytes} via=${result.via} ` +
-          `mean_code=${result.meanCode.join(',')} target=${result.path.length > 0 ? result.path : '-'} ` +
-          `uri=${result.uri.length > 0 ? result.uri : '-'} ` +
-          `gallery_error=${result.galleryError.length > 0 ? result.galleryError : '-'}`);
-    } catch (error) {
-      if (job !== this.exportSeq) return;
-      this.stopExportCreep();
-      this.exportState = 'failed';
-      this.exportError = this.messageOf(error);
-      this.exportMs = Date.now() - started;
-      LogService.append(this.logPath, 'export',
-        `DI failed reason=${this.exportError} code=-1 ms=${this.exportMs}`);
-    } finally {
-      this.settleJob(job);
-    }
-  }
-
-  /**
-   * FR-15：导出当前相纸的 33³ `.cube`。
-   * 数据是引擎烘焙好的那张表（`spk_print_lut_table`），不是 ArkTS 侧复算——
-   * 复算要证明与引擎数值一致，而这张表本身就是引擎的答案。
-   */
-  async exportLUT(): Promise<void> {
-    if (this.exportState === 'running') return;
-    if (this.jobInFlight) {
-      promptAction.showToast({ message: '上一次导出正在收尾，请稍候' });
-      LogService.append(this.logPath, 'export', 'CUBE rejected reason=job-inflight');
-      return;
-    }
-    // M2：CUBE 与 JPG/DI/按需分享共用同一把门。
-    const shareBusy = sharePrepBlockReason(this.prepShareBusy);
-    if (shareBusy !== null) {
-      promptAction.showToast({ message: shareBusy });
-      LogService.append(this.logPath, 'export', 'CUBE rejected reason=share-prep-busy');
-      return;
-    }
-    const context = this.context;
-    if (context === null) {
-      this.exportState = 'failed';
-      this.exportError = '应用上下文未就绪';
-      LogService.append(this.logPath, 'export', 'CUBE failed reason=context code=-1 error=context null');
-      return;
-    }
-    const job = ++this.exportSeq;
-    const started = Date.now();
-    this.resetExportFields();
-    this.exportState = 'running';
-    this.beginJob(job);
-    LogService.append(this.logPath, 'export', `CUBE start paper=${this.selectedPaperId}`);
-    this.startExportCreep(job);
-    try {
-      const result = await exportCube(context, this.selectedPaperId, this.logPath,
-        (): boolean => job !== this.exportSeq);
-      if (job !== this.exportSeq) return;
-      if (!result.ok) throw new Error(result.error ?? '.cube 导出失败');
-      this.stopExportCreep();
-      if (result.canceled === true) {
-        this.exportPct = 0;
-        this.exportPath = '';
-        this.exportVia = 'canceled';
-        this.shareUri = '';
-        this.exportName = '';
-        this.exportState = 'canceled';
-        LogService.append(this.logPath, 'export', 'CUBE canceled by picker');
-        return;
-      }
-      this.exportPct = 100;
-      this.exportName = result.name;
-      this.exportPath = result.uri !== undefined ? result.uri : '';
-      this.exportVia = 'picker';
-      this.exportBytes = result.bytes;
-      this.exportMs = Date.now() - started;
-      this.shareUri = result.uri !== undefined ? result.uri : '';
-      this.shareName = result.name;
-      this.exportState = 'done';
-      LogService.append(this.logPath, 'export',
-        `CUBE done size=${result.size} bytes=${result.bytes} first=${result.first.join(',')} ` +
-          `uri=${result.uri !== undefined ? result.uri : '-'}`);
-    } catch (error) {
-      if (job !== this.exportSeq) return;
-      this.stopExportCreep();
-      this.exportState = 'failed';
-      this.exportError = this.messageOf(error);
-      this.exportMs = Date.now() - started;
-      LogService.append(this.logPath, 'export',
-        `CUBE failed reason=${this.exportError} code=-1 ms=${this.exportMs}`);
-    } finally {
-      this.settleJob(job);
-    }
-  }
-
-  /**
-   * 「分享」按需生成：没先导出、或导出格式没有可分享 uri 时，渲染一档 3400 长边 JPEG
-   * 落到 `cacheDir/share/latent_share_<时间>.jpg`，返回可直接交给 Share Kit 的 file uri。
-   *
-   * 不走 `exportJpeg` 的四态状态机：分享是面板上的独立动作，不该覆盖用户当前看到的
-   * 导出结果，也不该把按钮变成「正在导出」。失败只返回原因，由面板 toast。
-   */
-  async prepareShareJpeg(): Promise<SharePrepResult> {
-    const fail = (reason: string): SharePrepResult => {
-      LogService.append(this.logPath, 'share', `share: failed reason=${reason}`);
-      return { ok: false, uri: '', path: '', name: '', reason: reason };
-    };
-    const context = this.context;
-    if (context === null) return fail('应用上下文未就绪');
-    if (this.exportState === 'running') return fail('正在导出，稍后再分享');
-    if (this.jobInFlight) return fail('上一次导出正在收尾，稍后再分享');
-    if (this.prepShareBusy) return fail('正在准备分享，稍后再试');
-    this.prepShareBusy = true;
-    // MA-5：渲染/落盘期间登记写盘忙门，存储页清理 share/预览目录时必须等待。
-    beginTempWrite();
-    try {
-      // full 档导出成功后会话会被销毁（A-2）；分享要渲染就必须先把会话重建回来。
-      if (!this.mock && needsSessionRebuild(this.sessionOpen, this.token)) {
-        this.markPendingRebuild();
-        await this.rebuildShoot();
-        if (!this.sessionOpen || this.token.length === 0) {
-          return fail(this.renderError.length > 0
-            ? `会话重建失败：${this.renderError}` : '引擎会话未建立，请等首帧渲染完再分享');
-        }
-      }
-      // 与导出同一个约定：分享必须是画布上那一刻的参数，不是未提交的草稿。
-      await this.flushPendingEdits();
-      const name = `latent_share_${Date.now()}.jpg`;
-      const source: ExportSource = {
-        pixelMap: this.mock ? this.pixmap : null,
-        width: this.width,
-        height: this.height,
-        filmId: this.selectedFilmId,
-        paperId: this.selectedPaperId,
-        frameFormat: frameLabelFor(this.frame.overscan_format),
-        sourceUri: this.sourceUri.length > 0 ? this.sourceUri : this.sourceFilePath(),
-        sourceExif: this.sourceExif !== null ? this.sourceExif : undefined,
-        render: this.mock ? null : (): Promise<RenderPixels> => this.renderExportPixels('preview')
-      };
-      const result = await exportJpegFile(context, {
-        tier: 'preview',
-        inputSpace: this.sessionSpace,
-        quality: EXPORT_QUALITY,
-        upscaleToLongEdge: this.exportLongEdge('preview'),
-        gallery: null,
-        keepFileCopy: false,
-        stagingOnly: true,
-        stagingDir: `${context.cacheDir}/share`,
-        fileName: name
-      }, source, this.logPath);
-      if (!result.ok) return fail(result.error !== undefined ? result.error : '渲染失败');
-      // B2：只保留最新一份 latent_share_*（分享是低频动作，旧副本不再有用）。
-      await pruneShareCopies(context, result.path);
-      LogService.append(this.logPath, 'share', `share: on-demand export ok path=${result.path}`);
-      return {
-        ok: true,
-        uri: result.shareUri,
-        path: result.path,
-        name: result.name.length > 0 ? result.name : name,
-        reason: ''
-      };
-    } catch (error) {
-      return fail(this.messageOf(error));
-    } finally {
-      endTempWrite();
-      this.prepShareBusy = false;
-    }
-  }
-
-  /** 三个导出入口（JPG / DI / LUT）开工前都要清的那一组状态。 */
-  private resetExportFields(): void {
-    this.exportPct = 0;
-    this.exportError = '';
-    this.exportName = '';
-    this.exportPath = '';
-    this.exportVia = '';
-    this.exportFallback = '';
-    this.exportBytes = 0;
-    this.exportMs = 0;
-    this.shareUri = '';
-    this.shareName = '';
-  }
-
-  /**
-   * 导出成功后把画布那一帧编成 JPEG 交给项目库。
-   * 用画布（≤1600）而不是导出档的像素：preview.jpg 只给网格和分享用，
-   * 不必为了它再编一遍 24 MP；projectStore.savePreview 会再缩到 1600 长边。
-   */
-  private async saveProjectPreview(): Promise<void> {
-    const store = this.recipeStore;
-    const id = this.projectId;
-    if (store === null || id.length === 0 || this.pixmap === null) return;
-    try {
-      const jpeg = await encodeJpeg(this.pixmap, PREVIEW_JPEG_QUALITY);
-      await store.savePreview(id, jpeg);
-    } catch (error) {
-      LogService.append(this.logPath, 'project',
-        `preview FAILED id=${id} error=${this.messageOf(error)}`);
-    }
-  }
-
-  /**
-   * 引擎只有 live/preview/full：full 档 = 会话负片的原始分辨率，所以「标准」就是源尺寸。
-   * 模拟渲染的画布只有 900 宽，所以「分享 3400」也要抬到 3400 才有该档的样子。
-   */
-  private engineTier(tier: ExportTier): 'preview' | 'full' {
-    return tier === 'preview' ? 'preview' : 'full';
-  }
-
-  /**
-   * 重采样目标长边；0 = 不重采样（直接用渲染结果）。
-   * 「高像素」= min(源像素, 24 MP)：源图 ≤ 24 MP 时目标就等于源尺寸，不再放大。
-   */
-  private exportLongEdge(tier: ExportTier): number {
-    if (this.mock) {
-      if (tier === '24mp') return MOCK_24MP_LONG_EDGE;
-      if (tier === 'preview') return MOCK_EXPORT_LONG_EDGE;
-      return 0;
-    }
-    if (tier !== '24mp') return 0;
-    const target = this.highPixels;
-    if (target <= 0 || target >= this.sourcePixels) return 0;
-    if (this.sourceWidth <= 0 || this.sourceHeight <= 0) return 0;
-    return Math.round(Math.sqrt(target * (this.sourceWidth / this.sourceHeight)));
-  }
-
-  /**
-   * 导出后的分级销毁（设计文档 裁决 A-2）：12/24 MP（full 档）导出成功后关掉会话，
-   * 把 GPU 侧那份大负片缓存还回去；下次调印相/前期时 pushPrintCommit 会自己重建。
-   * 放进 setTimeout：保存成功那一帧先画完，别让 close 卡住 UI。
-   */
-  private releaseSessionAfterExport(): void {
-    setTimeout(() => {
-      if (!this.sessionOpen) return;
-      this.closeCurrent().then(() => {
-        LogService.append(this.logPath, 'export', 'release session OK (A-2 full 档导出后销毁)');
-      }).catch((error: Error) => {
-        LogService.append(this.logPath, 'export', `release session FAILED ${this.messageOf(error)}`);
-      });
-    }, 0);
-  }
-
-  /** 真机：跑一档渲染并把 `.rgba` 的位置交回导出链。`reprint=true` 由引擎自己降级。 */
-  private async renderExportPixels(tier: ExportTier): Promise<RenderPixels> {
-    const started = Date.now();
-    const report = await renderSession(this.token, this.engineTier(tier), true, this.logPath,
-      gradeToArray(this.grade), lggToArray(this.lgg), curveToArray(this.curves),
-      hslToArray(this.hsl));
-    if (!report.ok) {
-      throw new Error(`${report.stage ?? 'render'}: ${report.error ?? 'failed'}`);
-    }
-    const width = report.width ?? 0;
-    const height = report.height ?? 0;
-    if (width <= 0 || height <= 0) throw new Error('render 未返回尺寸');
+  private buildExportHost(): ExportHost {
     return {
-      width: width,
-      height: height,
-      rgbaPath: report.rgba_path ?? `${this.logPath}.rgba`,
-      elapsedMs: report.elapsed_ms ?? 0,
-      reprint: report.reprint ?? 0,
-      wallMs: Date.now() - started
+      getContext: (): common.UIAbilityContext | null => this.context,
+      getLogPath: (): string => this.logPath,
+      isMock: (): boolean => this.mock,
+      isSessionOpen: (): boolean => this.sessionOpen,
+      getToken: (): string => this.token,
+      getSessionSpace: (): string => this.sessionSpace,
+      getRenderError: (): string => this.renderError,
+      getWidth: (): number => this.width,
+      getHeight: (): number => this.height,
+      getSourceWidth: (): number => this.sourceWidth,
+      getSourceHeight: (): number => this.sourceHeight,
+      getSourcePixels: (): number => this.sourcePixels,
+      getHighPixels: (): number => this.highPixels,
+      getSelectedFilmId: (): string => this.selectedFilmId,
+      getSelectedPaperId: (): string => this.selectedPaperId,
+      getOverscanFormat: (): string => this.frame.overscan_format,
+      getSourceUri: (): string => this.sourceUri.length > 0 ? this.sourceUri : this.sourceFilePath(),
+      getSourceExif: (): SourceExif | undefined => this.sourceExif !== null ? this.sourceExif : undefined,
+      getPixmap: (): image.PixelMap | null => this.pixmap,
+      isCardEnabled: (): boolean => this.cardEnabled,
+      getProjectId: (): string => this.projectId,
+      getRecipeStore: (): ProjectStore | null => this.recipeStore,
+
+      getExportState: (): ExportState => this.exportState,
+      setExportState: (state: ExportState): void => { this.exportState = state; },
+      getExportPct: (): number => this.exportPct,
+      setExportPct: (pct: number): void => { this.exportPct = pct; },
+      setExportName: (name: string): void => { this.exportName = name; },
+      setExportPath: (path: string): void => { this.exportPath = path; },
+      setExportVia: (via: string): void => { this.exportVia = via; },
+      setExportFallback: (fallback: string): void => { this.exportFallback = fallback; },
+      setExportBytes: (bytes: number): void => { this.exportBytes = bytes; },
+      setExportMs: (ms: number): void => { this.exportMs = ms; },
+      setExportError: (error: string): void => { this.exportError = error; },
+      setShareUri: (uri: string): void => { this.shareUri = uri; },
+      setShareName: (name: string): void => { this.shareName = name; },
+
+      markPendingRebuild: (): void => { this.markPendingRebuild(); },
+      rebuildShoot: (): Promise<void> => this.rebuildShoot(),
+      flushPendingEdits: (): Promise<void> => this.flushPendingEdits(),
+      renderExportSession: (tier: 'preview' | 'full'): Promise<RenderReport> =>
+        renderSession(this.token, tier, true, this.logPath,
+          gradeToArray(this.grade), lggToArray(this.lgg), curveToArray(this.curves),
+          hslToArray(this.hsl)),
+      closeSessionForExport: (): Promise<void> => this.closeCurrent(),
+      snapshotRecipe: (): RecipeSnapshot => this.snapshotRecipe(),
+      showToast: (message: string): void => { promptAction.showToast({ message }); }
     };
   }
 
-  /** 引擎 render 没有进度回调：90% 之前按时间爬，剩下留给编码与落盘。 */
-  private startExportCreep(job: number): void {
-    this.stopExportCreep();
-    this.exportTimer = setInterval(() => {
-      if (job !== this.exportSeq) return;
-      if (this.exportPct < 90) this.exportPct += 1;
-    }, 300);
+  async exportJpeg(tier: ExportTier, gallery: GalleryTarget | null = null): Promise<void> {
+    await this.exporter.exportJpeg(tier, gallery);
   }
 
-  private stopExportCreep(): void {
-    if (this.exportTimer >= 0) {
-      clearInterval(this.exportTimer);
-      this.exportTimer = -1;
-    }
+  async exportDNG(): Promise<void> {
+    await this.exporter.exportDNG();
   }
 
-  private beginJob(job: number): void { this.inflightJob = job; this.jobInFlight = true; }
-  private settleJob(job: number): void {
-    if (this.inflightJob === job) { this.inflightJob = -1; this.jobInFlight = false; }
+  async exportDI(): Promise<void> {
+    await this.exporter.exportDI();
   }
-  isExportJobBusy(): boolean { return this.jobInFlight; }
 
-  /**
-   * v0.56.6：导出遮罩上的「取消」。
-   *
-   * ★ 语义 = **作废**在途任务，不是打断引擎：native 渲染跑在 taskpool 上会自然跑完，
-   *   结果由各导出路径既有的 `job !== this.exportSeq` 守卫丢弃；四条落盘链
-   *   （JPEG/DI/DNG/CUBE）在「引擎写完 staging、进相册/picker 之前」也各查一次取消，
-   *   已取消就不弹系统保存选择器、直接删 staging 返回 canceled 形态。
-   *   真正的引擎中断（`cancelRender`）只适用于显影重建，导出没有对应的 native 取消点。
-   */
+  async exportLUT(): Promise<void> {
+    await this.exporter.exportLUT();
+  }
+
+  async prepareShareJpeg(): Promise<SharePrepResult> {
+    return this.exporter.prepareShareJpeg();
+  }
+
+  isExportJobBusy(): boolean {
+    return this.exporter.isExportJobBusy();
+  }
+
   cancelExport(): void {
-    if (this.exportState !== 'running') return;
-    this.exportSeq++;              // 各路径既有的 job 守卫随即作废在途任务
-    this.stopExportCreep();
-    this.exportPct = 0;
-    this.exportState = 'canceled';
-    this.exportVia = 'canceled';
-    this.exportName = '';
-    this.exportPath = '';
-    this.shareUri = '';
-    LogService.append(this.logPath, 'export', 'export: canceled by user');
+    this.exporter.cancelExport();
   }
 
-  /** 面板的「再导一张」：回到待导态，保留 tier 与参数。 */
   resetExportState(): void {
-    if (this.exportState === 'running') return;
-    this.exportState = 'idle';
-    this.exportPct = 0;
-    this.exportName = '';
-    this.exportPath = '';
-    this.exportVia = '';
-    this.exportBytes = 0;
-    this.exportMs = 0;
-    this.exportError = '';
-    this.shareUri = '';
-    this.shareName = '';
+    this.exporter.resetExportState();
   }
 
   // -------------------------------------------------------------------------
@@ -4857,117 +3978,72 @@ export class EditorVM {
     };
   }
 
-  private pushHistory(entry: HistoryEntry): void {
-    this.undoStack.push(entry);
-    if (this.undoStack.length > HISTORY_DEPTH) this.undoStack.shift();
-    this.redoStack = [];
-    this.syncHistory();
-    this.persistHistory();
-    LogService.append(this.logPath, 'history',
-      `push ${entry.layer}/${entry.label} depth=${this.undoStack.length}`);
+  private buildHistoryHost(): HistoryHost {
+    return {
+      getLogPath: (): string => this.logPath,
+      getProjectId: (): string => this.projectId,
+      getRecipeStore: (): ProjectStore | null => this.recipeStore,
+      getCNeutral: (): number => this.cNeutral,
+      getMNeutral: (): number => this.mNeutral,
+      getYNeutral: (): number => this.yNeutral,
+      getLatitudeCurve: (): string => this.latitudeCurve,
+      isNeutralManual: (): boolean => this.neutralManual,
+      captureSnapshot: (): Snapshot => this.stateSnapshot(),
+      applySnapshot: (snap: Snapshot, layer: UndoLayer): Promise<void> => this.applySnapshot(snap, layer),
+      syncView: (undoCount: number, redoCount: number, undoLayer: UndoLayer | ''): void => {
+        this.undoCount = undoCount;
+        this.redoCount = redoCount;
+        this.undoLayer = undoLayer;
+      }
+    };
   }
 
-  /**
-   * v0.46.3：撤销历史落到项目目录的 `history.json`（不塞进 recipe.json）。
-   * 每步存完整快照本体（纯数字/字符串，无 16bit 帧引用），30 步约几十 KB。
-   */
-  /**
-   * 撤销/重做每提交一次就写一次 `history.json`（30 步快照 ≈ 十几 KB 的 JSON）。
-   * 原来这里是**同步**写盘，连点 5 次撤销就是 5 次整文件写 + JSON.stringify 全在 UI 线程上。
-   * 现在改成 600 ms 防抖合并写；离开编辑器时 `flushHistory()` 兜底，丢不掉最后一步。
-   */
-  private historyTimer: number = -1;
+  private buildHistogramHost(): HistogramHost {
+    return {
+      getPixmap: (): image.PixelMap | null => this.pixmap,
+      onUpdated: (max: number): void => {
+        this.histoMax = max;
+        this.histoVersion++;
+      }
+    };
+  }
 
-  private persistHistory(): void {
-    if (this.historyTimer >= 0) clearTimeout(this.historyTimer);
-    this.historyTimer = setTimeout((): void => {
-      this.historyTimer = -1;
-      this.writeHistoryNow();
-    }, HISTORY_PERSIST_MS);
+  private buildGeoPreviewHost(): GeoPreviewHost {
+    return {
+      getLogPath: (): string => this.logPath,
+      isMock: (): boolean => this.mock,
+      isDeveloping: (): boolean => this.developingNow,
+      getPrepared: (): PreparedImage | null => this.prepared,
+      getPreparedGen: (): number => this.preparedGen,
+      getSourceWidth: (): number => this.sourceWidth,
+      getSourceHeight: (): number => this.sourceHeight,
+      getSessionGeometry: (): GeometryParams => this.sessionGeometry(),
+      getOriginalPixmap: (): image.PixelMap | null => this.originalPixmap,
+      buildMockBaseBuffer: (width: number, height: number): ArrayBuffer =>
+        mockFrame(width, height, NEUTRAL_PRINT, false),
+      onVersionBump: (): void => {
+        this.geoSourceVersion++;
+      }
+    };
+  }
+
+  private pushHistory(entry: HistoryEntry): void {
+    this.history.push(entry);
+  }
+
+  /** 安排一次防抖落盘 `history.json`。 */
+  persistHistory(): void {
+    this.history.persist();
   }
 
   /** 立刻落一次 history（离场/配方落盘时用）。 */
   private flushHistory(): void {
-    if (this.historyTimer < 0) return;
-    clearTimeout(this.historyTimer);
-    this.historyTimer = -1;
-    this.writeHistoryNow();
-  }
-
-  private writeHistoryNow(): void {
-    const store = this.recipeStore;
-    const id = this.projectId;
-    if (store === null || id.length === 0) return;
-    const payload: PersistedHistory = {
-      version: 1,
-      undo: this.undoStack,
-      redo: this.redoStack
-    };
-    store.writeHistoryText(id, JSON.stringify(payload));
+    this.history.flush();
   }
 
   /** 打开项目后恢复历史；文件缺失/损坏/字段不合法 → 静默回空栈，不崩。 */
   private restoreHistory(): void {
-    const store = this.recipeStore;
-    const id = this.projectId;
-    if (store === null || id.length === 0) return;
-    const text = store.readHistoryText(id);
-    if (text.length === 0) return;
-    try {
-      const parsed = JSON.parse(text) as PersistedHistory;
-      const undo = parsed.undo;
-      const redo = parsed.redo;
-      if (!Array.isArray(undo) || !Array.isArray(redo)) {
-        this.undoStack = [];
-        this.redoStack = [];
-        this.syncHistory();
-        return;
-      }
-      this.undoStack = this.sanitizeHistory(undo);
-      this.redoStack = this.sanitizeHistory(redo);
-      this.syncHistory();
-      LogService.append(this.logPath, 'history',
-        `restored undo=${this.undoStack.length} redo=${this.redoStack.length}`);
-    } catch (error) {
-      this.undoStack = [];
-      this.redoStack = [];
-      this.syncHistory();
-      LogService.append(this.logPath, 'history', 'restore failed -> empty stacks');
-    }
-  }
-
-  private sanitizeHistory(list: HistoryEntry[]): HistoryEntry[] {
-    const out: HistoryEntry[] = [];
-    for (let i = 0; i < list.length; i++) {
-      const entry = list[i];
-      if (entry === null || entry === undefined || entry.snapshot === undefined) continue;
-      if (entry.layer !== 'print' && entry.layer !== 'shoot' &&
-        entry.layer !== 'grade' && entry.layer !== 'geometry' &&
-        entry.layer !== 'local' && entry.layer !== 'preset') continue;
-      // v0.49.0 审查 M9：老 history.json 的 frame/shoot 可能缺键；读历史时补齐，
-      // 否则 applySnapshot 之后第一次 shootJson 会拿到 undefined。
-      entry.snapshot.frame = normalizeFrame(entry.snapshot.frame ?? NEUTRAL_FRAME);
-      entry.snapshot.shoot = normalizeShoot(entry.snapshot.shoot);
-      entry.snapshot.localAdjust = normalizeLocalAdjust(entry.snapshot.localAdjust);
-      // v0.55.0：老 history.json 没有这两项（当时不进快照 = 撤销不动它们）。
-      // 补成**当前工程**的值，保持「老历史撤销不改曲线 / 不改手调标志」的原有行为；不抛。
-      const rawCurve = entry.snapshot.latitudeCurve as string | undefined;
-      entry.snapshot.latitudeCurve = isLatitudeCurve(rawCurve) ? (rawCurve as string) : this.latitudeCurve;
-      const rawManual = entry.snapshot.neutralManual as boolean | undefined;
-      entry.snapshot.neutralManual = rawManual === true || rawManual === false
-        ? rawManual : this.neutralManual;
-      out.push(entry);
-    }
-    if (out.length > HISTORY_DEPTH) out.splice(0, out.length - HISTORY_DEPTH);
-    return out;
-  }
-
-  private syncHistory(): void {
-    this.undoCount = this.undoStack.length;
-    this.redoCount = this.redoStack.length;
-    const top = this.undoStack.length > 0 ? this.undoStack[this.undoStack.length - 1].layer : '';
-    this.undoLayer = top === 'print' || top === 'shoot' || top === 'grade' ||
-      top === 'geometry' || top === 'local' || top === 'preset' ? top : '';
+    this.history.restore();
   }
 
   /**
@@ -5415,7 +4491,7 @@ export class EditorVM {
       }
       throw new Error('样张未准备');
     }
-    this.sessionSpace = normalizeSpace(AppStorage.get<string>('inputSpace'));
+    this.sessionSpace = normalizeSpace(AppStorage.get<string>(APP_KEY.INPUT_SPACE));
     // 新会话已经按这个档开了：界面上「当前档」的显示要跟着会话走，而不是跟着设置走。
     this.inputSpace = this.sessionSpace;
     // 16bit：引擎输入是 native 里那份 0..1 线性 float 缓冲，全程不过 8bit；
@@ -5467,19 +4543,18 @@ export class EditorVM {
     const engineFilm = this.engineFilmId();
     // 默认态直出：新会话的引擎默认是 false，所以首次同步必须把 true 发进去。
     const direct = this.sourceDirectWanted();
-    let delta = mergeDelta(mergeDelta(mergeDelta(
-      mergeDelta(mergeDelta(mergeDelta(mergeDelta(mergeDelta(
-        this.buildDelta(next, this.selectedPaperId, direct),
-        shootJson(this.shoot)), this.frameJsonForSession()), this.geometryJsonForSession()),
-        this.latitudeCurve), localJson(this.localAdjust)), `{"film_bypass":${this.noFilm}}`),
-      filmStockDelta(engineFilm, this.committedFilmId)),
-      `{"scan_film":${this.film !== null && this.film.kind === 'color-reversal'}}`);
     const sentCurve = this.latitudeCurve;
-    // 重置：强制带 print_stock（值不变），引擎走 stock_change → digest() 重查中性滤镜表，
-    // 回包里的 neutral 再由下面的 reconcileNeutral 写回界面读数。
-    if (this.neutralRedigest && !delta.includes('"print_stock"')) {
-      delta = mergeDelta(delta, `{"print_stock":"${this.selectedPaperId}"}`);
-    }
+    const delta = buildEngineParamsDelta({
+      filmId: this.selectedFilmId,
+      printDeltaJson: this.buildDelta(next, this.selectedPaperId, direct),
+      shoot: this.shoot,
+      frameDeltaJson: this.frameJsonForSession(),
+      geometry: this.sessionGeometry(),
+      localAdjust: this.localAdjust,
+      latitudeCurve: sentCurve,
+      filmStockDeltaJson: filmStockDelta(engineFilm, this.committedFilmId),
+      forcePrintStock: this.neutralRedigest ? this.selectedPaperId : ''
+    });
     this.neutralRedigest = false;
     if (delta === '{}') {
       this.committedPrint = next;
@@ -5539,7 +4614,7 @@ export class EditorVM {
 
   private params(longEdge: number): RenderParams {
     return {
-      input_color_space: normalizeSpace(AppStorage.get<string>('inputSpace')),
+      input_color_space: normalizeSpace(AppStorage.get<string>(APP_KEY.INPUT_SPACE)),
       output_color_space: OUTPUT_COLOR_SPACE,
       film_stock: this.engineFilmId(),
       print_stock: this.selectedPaperId,
@@ -5822,14 +4897,7 @@ export class EditorVM {
    *   对比基准不属于那一类。
    */
   private geoSourceKeyOf(): string {
-    // 片门取景烘进 `prepared` 后，对比图也只按「发给引擎的几何」变换（裁切已在图里，不能再裁一次）。
-    const g = clampGeometry(this.sessionGeometry());
-    const src = this.prepared;
-    const w = this.mock ? MOCK_WIDTH : (src !== null ? src.width : this.sourceWidth);
-    const h = this.mock ? MOCK_HEIGHT : (src !== null ? src.height : this.sourceHeight);
-    const c = effectiveCrop(g);
-    return `p${this.preparedGen}|${w}x${h}|${g.quarterTurns}|${g.flipH ? 1 : 0}${g.flipV ? 1 : 0}|` +
-      `${c.x.toFixed(5)},${c.y.toFixed(5)},${c.w.toFixed(5)},${c.h.toFixed(5)}`;
+    return this.geoPreview.geoSourceKeyOf();
   }
 
   /**
@@ -5837,102 +4905,19 @@ export class EditorVM {
    * ★ 显影中只记 pending：显影期右侧还是旧帧，此时换左窗会「左右各一个几何」，比不换更糟。
    */
   private invalidateGeoSource(): void {
-    this.geoSourceKey = '';
-    this.flushGeoSource();
+    this.geoPreview.invalidateGeoSource();
   }
 
   /** 排一次几何预览重建（单飞；显影期延后到 `endRender`）。 */
   private flushGeoSource(): void {
-    if (this.prepared === null && !this.mock) return;
-    if (this.developingNow || this.geoSourceBusy) {
-      this.geoSourcePending = true;
-      return;
-    }
-    if (this.geoSourcePixmap !== null && this.geoSourceKeyOf() === this.geoSourceKey) return;
-    this.geoSourcePending = false;
-    this.buildGeoSource();
+    this.geoPreview.flushGeoSource();
   }
 
   /**
-   * 建几何预览：源图 → 限长边 1600 → 源帧裁切 → 90° 步进旋转 → 镜像。
-   * 顺序与引擎 `node_geometry` 一致（先裁后转再镜像）；源帧裁切框由 `sourceCropFor()` 从显示帧换算。
-   * 模拟器没有负片，直接用 `mockGeometryFrame()` 的同一支核，保证截图里的方向与真机同解。
-   * ★ A2 透视：梯形形变本身不在预览里重采样（ArkTS 逐像素太贵，会卡 UI 线程），
-   *   预览只跟随 `effectiveCrop()` 的内接裁切（与引擎下发裁切同一块），左窗是无形变的取景。
-   *   观感一致性属渲染结论，**真机待补**。
+   * 建几何预览：委托 `EditorGeoPreviewWorker`（源图 → 限长边 1600 → 源帧裁切 → 90° 步进旋转 → 镜像）。
    */
   private async buildGeoSource(): Promise<void> {
-    if (this.geoSourceBusy) {
-      this.geoSourcePending = true;
-      return;
-    }
-    this.geoSourceBusy = true;
-    const seq = ++this.geoSourceSeq;
-    let next: image.PixelMap | null = null;
-    // 键在取图的同一刻算：await 期间 `prepared` / 几何若又变了，存下的键对不上新状态，
-    // finally 里的 flush 会发现并重建（原先在建完后才取键，会把旧图记成新键）。
-    const builtKey = this.geoSourceKeyOf();
-    try {
-      const geom = clampGeometry(this.sessionGeometry());
-      // v0.55.0：从引擎实际使用的那张图出发（含片门裁切 / 双帧拼版），左右才是同一块画面。
-      const src = this.prepared;
-      if (this.mock || src === null) {
-        const buffer = mockFrame(MOCK_WIDTH, MOCK_HEIGHT, NEUTRAL_PRINT, false);
-        const frame = mockGeometryFrame(buffer, MOCK_WIDTH, MOCK_HEIGHT, geom);
-        next = image.createPixelMapSync(frame.buffer, {
-          size: { width: frame.width, height: frame.height },
-          srcPixelFormat: image.PixelMapFormat.RGBA_8888,
-          pixelFormat: image.PixelMapFormat.RGBA_8888,
-          editable: false
-        });
-      } else {
-        const pm = preparedToPixelMap(src);
-        const longEdge = Math.max(src.width, src.height);
-        if (longEdge > GEO_PREVIEW_LONG_EDGE) {
-          const k = GEO_PREVIEW_LONG_EDGE / longEdge;
-          pm.scaleSync(k, k);
-        }
-        const info = pm.getImageInfoSync();
-        const w = info.size.width;
-        const h = info.size.height;
-        // A2 透视：取景 = 引擎实际下发的裁切（`effectiveCrop()` 已把 quad 的内接框算进来），
-        // 这样对比左窗与成片的取景一致；quad 的几何形变这里不做（见下方注释）。
-        const crop = sourceCropFor(geom.quarterTurns, effectiveCrop(geom), geom.flipH, geom.flipV);
-        const rx = Math.max(0, Math.min(w - 1, Math.round(crop.x * w)));
-        const ry = Math.max(0, Math.min(h - 1, Math.round(crop.y * h)));
-        const rw = Math.max(1, Math.min(w - rx, Math.round(crop.w * w)));
-        const rh = Math.max(1, Math.min(h - ry, Math.round(crop.h * h)));
-        if (rw !== w || rh !== h || rx !== 0 || ry !== 0) {
-          await pm.crop({ x: rx, y: ry, size: { width: rw, height: rh } });
-        }
-        if (geom.quarterTurns !== 0) await pm.rotate(90 * geom.quarterTurns);
-        if (geom.flipH || geom.flipV) await pm.flip(geom.flipH, geom.flipV);
-        next = pm;
-      }
-      if (seq !== this.geoSourceSeq) {
-        if (next !== null) next.release();
-        return;
-      }
-      const old = this.geoSourcePixmap;
-      this.geoSourcePixmap = next;
-      this.geoSourceKey = builtKey;
-      this.geoSourceVersion++;
-      LogService.append(this.logPath, 'geo', `compare base rebuilt key=${builtKey}`);
-      if (old !== null) setTimeout(() => { try { old.release(); } catch (e) { /* 忽略 */ } }, 0);
-    } catch (e) {
-      // 预览失败不阻塞编辑器：`getGeoSourcePixelMap()` 会退回未变换原图。
-      if (next !== null) {
-        try { next.release(); } catch (err) { /* 忽略 */ }
-      }
-      LogService.append(this.logPath, 'geo', `preview failed: ${this.messageOf(e)}`);
-    } finally {
-      this.geoSourceBusy = false;
-      // 建图期间键变了（换了 prepared / 又提交了一次几何）也要补建，不只看 pending。
-      if (this.geoSourcePending || this.geoSourceKey !== this.geoSourceKeyOf()) {
-        this.geoSourcePending = false;
-        this.flushGeoSource();
-      }
-    }
+    await this.geoPreview.buildGeoSource();
   }
 
   /**
@@ -5982,141 +4967,7 @@ export class EditorVM {
 
   /** 直方图：出图后 setTimeout(0) 起一个分块统计，避免阻塞渲染线程。 */
   private scheduleHistogram(): void {
-    if (this.histoTimer >= 0) clearTimeout(this.histoTimer);
-    this.histoTimer = setTimeout(() => {
-      this.histoTimer = -1;
-      this.runHistogram();
-    }, 0);
-  }
-
-  /**
-   * 读成片像素 → 分块统计 R/G/B 三通道（各 64 bin），统计完 bump histoVersion。
-   * v0.47.6：不再整帧 `readPixelsToBuffer`。按 4 条横向窄带（各 h/16 行）用
-   * `readPixels(area)` 只回读约 1/4 字节，再按 1/4 行距均匀采样，样本数与旧实现相同。
-   * 任一带失败就退回整帧读取（老设备/格式不支持时仍有直方图）。
-   */
-  private runHistogram(): void {
-    const pixmap = this.pixmap;
-    if (pixmap === null) return;
-    const info = pixmap.getImageInfoSync();
-    const w = info.size.width;
-    const h = info.size.height;
-    if (w <= 0 || h <= 0) return;
-    const job = ++this.histoJob;
-    const bands = 4;
-    const rowsPerBand = Math.max(1, Math.floor(h / (bands * 4)));
-    const need = w * rowsPerBand * 4;
-    if (this.histoBuf === null || this.histoBuf.byteLength < need) {
-      this.histoBuf = new ArrayBuffer(need);
-    }
-    this.histoW = w;
-    this.histoH = h;
-    this.histoR.fill(0);
-    this.histoG.fill(0);
-    this.histoB.fill(0);
-    const buf = this.histoBuf;
-    const readBand = (index: number): void => {
-      if (job !== this.histoJob) return;
-      if (index >= bands) {
-        this.finishHistogram(job);
-        return;
-      }
-      const y = Math.min(h - rowsPerBand, Math.floor(index * h / bands));
-      const area: image.PositionArea = {
-        pixels: buf,
-        offset: 0,
-        stride: w * 4,
-        region: { x: 0, y: y, size: { width: w, height: rowsPerBand } }
-      };
-      pixmap.readPixels(area)
-        .then(() => {
-          if (job !== this.histoJob) return;
-          this.tallyBand(new Uint8Array(buf, 0, need), w, rowsPerBand);
-          setTimeout(() => readBand(index + 1), 0);
-        })
-        .catch(() => {
-          if (job !== this.histoJob) return;
-          this.runHistogramFull(pixmap, w, h, job);
-        });
-    };
-    readBand(0);
-  }
-
-  /** 回退路径：整帧 `readPixelsToBuffer` + 每 4 像素采样（与 v0.47.5 相同）。 */
-  private runHistogramFull(pixmap: image.PixelMap, w: number, h: number, job: number): void {
-    const need = w * h * 4;
-    const buf = new ArrayBuffer(need);
-    pixmap.readPixelsToBuffer(buf)
-      .then(() => {
-        if (job !== this.histoJob) return;
-        this.tallyHistogram(buf, w, h, job);
-      })
-      .catch(() => { /* 读取失败（像素图被替换）就跳过这一轮 */ });
-  }
-
-  /** 一条窄带的全部像素（行内不跳样，靠“只读 1/4 行”控制总量）。 */
-  private tallyBand(px: Uint8Array, w: number, rows: number): void {
-    const bins = HISTO_BINS;
-    for (let y = 0; y < rows; y++) {
-      let i = y * w * 4;
-      for (let x = 0; x < w; x++) {
-        const r = px[i];
-        const g = px[i + 1];
-        const b = px[i + 2];
-        this.histoR[(r * bins) >> 8]++;
-        this.histoG[(g * bins) >> 8]++;
-        this.histoB[(b * bins) >> 8]++;
-        i += 4;
-      }
-    }
-  }
-
-  /** 三通道共用的峰值，保证叠加时各通道尺度一致；然后 bump 版本号。 */
-  private finishHistogram(job: number): void {
-    if (job !== this.histoJob) return;
-    const bins = HISTO_BINS;
-    let max = 0;
-    for (let k = 0; k < bins; k++) {
-      if (this.histoR[k] > max) max = this.histoR[k];
-      if (this.histoG[k] > max) max = this.histoG[k];
-      if (this.histoB[k] > max) max = this.histoB[k];
-    }
-    this.histoMax = max;
-    this.histoVersion++;
-  }
-
-  /** 分块扫描：每轮只扫 HISTO_ROWS_PER_TICK 行，行间让出事件循环。 */
-  private tallyHistogram(buf: ArrayBuffer, w: number, h: number, job: number): void {
-    const px = new Uint8Array(buf);
-    this.histoR.fill(0);
-    this.histoG.fill(0);
-    this.histoB.fill(0);
-    const bins = HISTO_BINS;
-    let yFrom = 0;
-    const tick = (): void => {
-      if (job !== this.histoJob) return;
-      const yTo = Math.min(h, yFrom + HISTO_ROWS_PER_TICK);
-      for (let y = yFrom; y < yTo; y++) {
-        let i = y * w * 4;
-        const end = i + w * 4;
-        for (let x = 0; x < w; x += HISTO_SAMPLE_STEP) {
-          const r = px[i];
-          const g = px[i + 1];
-          const b = px[i + 2];
-          this.histoR[(r * bins) >> 8]++;
-          this.histoG[(g * bins) >> 8]++;
-          this.histoB[(b * bins) >> 8]++;
-          i += HISTO_SAMPLE_STEP * 4;
-        }
-      }
-      yFrom = yTo;
-      if (yFrom < h) {
-        setTimeout(tick, 0);
-        return;
-      }
-      this.finishHistogram(job);
-    };
-    setTimeout(tick, 0);
+    this.histogram.schedule();
   }
 
   /**
@@ -6267,19 +5118,6 @@ function frameSupportedBy(caps: Object | undefined): boolean {
   return list.indexOf('overscan') < 0 && list.indexOf('date_imprint') < 0;
 }
 
-function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
-  return a.filmId === b.filmId && a.paperId === b.paperId && samePrint(a.print, b.print) &&
-    sameShoot(a.shoot, b.shoot) && sameFrame(a.frame, b.frame) && sameGrade(a.grade, b.grade) &&
-    sameLocalAdjust(a.localAdjust, b.localAdjust) &&
-    sameGeometry(a.geometry, b.geometry) &&
-    // 审计 L：LGG / 曲线 / HSL 与六杆是同一个提交单元，漏比会把「只动了曲线」判成没变。
-    sameLgg(parseLgg(a.lgg), parseLgg(b.lgg)) && sameCurves(parseCurves(a.curves), parseCurves(b.curves)) &&
-    sameHsl(parseHsl(a.hsl), parseHsl(b.hsl)) &&
-    // v0.55.0：宽容度曲线与手调中性标志也在快照里（老快照缺项按默认 / false 比）。
-    latitudeCurveOr(a.latitudeCurve) === latitudeCurveOr(b.latitudeCurve) &&
-    (a.neutralManual === true) === (b.neutralManual === true);
-}
-
 /** 两份 `{...}` delta 拼成一份：印相层与前期层的 key 不重叠。 */
 function mergeDelta(a: string, b: string): string {
   const parts: string[] = [];
@@ -6302,12 +5140,6 @@ function dateStamp(now: Date): string {
 
 function defaultShoot(): ShootParams {
   return shootDefaultsFor(findFilm(NONE_FILM_ID) ?? MVP_FILMS[0]);
-}
-
-/** 从 URI / 绝对路径里取文件名：面板只显示 `潜影_....jpg` 这一截。 */
-function baseName(path: string): string {
-  const cut = path.lastIndexOf('/');
-  return cut >= 0 ? path.slice(cut + 1) : path;
 }
 
 // 启动页拉起引擎，编辑器页继续用同一份状态：单例，两页各取 editorVM()。

@@ -12,8 +12,8 @@
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
 import { fileIo as fs, hash } from '@kit.CoreFileKit';
-import { PrintParams, normalizePrint } from '../model/printParams';
-import { ShootParams, normalizeShoot } from '../model/shootParams';
+import { PrintParams, normalizePrint, printCorrections } from '../model/printParams';
+import { ShootParams, normalizeShoot, shootCorrections } from '../model/shootParams';
 import { FrameParams, NEUTRAL_FRAME, normalizeFrame } from '../model/frameParams';
 import {
   CurvesParams,
@@ -552,6 +552,13 @@ export class ProjectStore {
       if (parsed.print === undefined || parsed.shoot === undefined) return null;
       // v0.49.0 审查 B1/M10：读取侧唯一补齐入口。老工程缺 `overscan_pair` 等键时，
       // 以前会把 `"overscan_pair": undefined` 写进 set_params（非法 JSON，必失败）。
+      // R6（v0.59.39）：静默修正留一条日志，便于排查「导入后参数变了」。
+      const printFix = printCorrections(parsed.print);
+      const shootFix = shootCorrections(parsed.shoot);
+      if (printFix.length > 0 || shootFix.length > 0) {
+        LogService.append(this.logPath, 'import',
+          `recipe id=${id} print=${printFix} shoot=${shootFix}`);
+      }
       parsed.print = normalizePrint(parsed.print);
       parsed.shoot = normalizeShoot(parsed.shoot);
       parsed.frame = normalizeFrame(parsed.frame ?? NEUTRAL_FRAME);
@@ -607,6 +614,13 @@ export class ProjectStore {
         return null;
       }
       // 与 readRecipe 同一套读取侧补齐：老字段缺失时补中性，不让 undefined 进 set_params。
+      // R6（v0.59.39）：静默修正留一条日志。
+      const printFix = printCorrections(r.print);
+      const shootFix = shootCorrections(r.shoot);
+      if (printFix.length > 0 || shootFix.length > 0) {
+        LogService.append(this.logPath, 'import',
+          `draft id=${id} print=${printFix} shoot=${shootFix}`);
+      }
       r.print = normalizePrint(r.print);
       r.shoot = normalizeShoot(r.shoot);
       r.frame = normalizeFrame(r.frame ?? NEUTRAL_FRAME);

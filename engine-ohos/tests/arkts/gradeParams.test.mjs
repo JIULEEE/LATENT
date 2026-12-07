@@ -389,7 +389,7 @@ ok('GRADE_KEYS 顺序固定为 12 基础 + 12 平衡（master→shadows→midton
   ]);
 });
 ok('napi_init.cpp 的 `out->x = v[i]` 下标与前 12 个 GRADE_KEYS 一致', () => {
-  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_session.cpp'), 'utf8');
   const re = /out->(temperature|tint|contrast|brightness|saturation|vibrance|black_point|white_point|vignette|vignette_mid|highlights|shadows) =\s*(?:std::clamp\()?v\[(\d+)\]/g;
   const seen = [];
   let m;
@@ -405,7 +405,7 @@ ok('napi_init.cpp 的 `out->x = v[i]` 下标与前 12 个 GRADE_KEYS 一致', ()
   assert.equal(/out->balance_lum\[z\] = std::clamp\(v\[12 \+ z \* 3 \+ 2\], -100\.0, 100\.0\);/.test(cpp), true);
 });
 ok('napi_init.cpp 的 `read_grade()` 收 6…24 个：n<6 拒、grade_take 分档、≥10/≥12/≥24 才读新键', () => {
-  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_session.cpp'), 'utf8');
   assert.equal(/if \(n < 6\) return false;/.test(cpp), true, '不足 6 个数必须拒');
   assert.equal(/const uint32_t take = latent_grade::grade_take\(n\);/.test(cpp), true, '用 grade_take 分档');
   assert.equal(/if \(take >= 10u\)/.test(cpp), true, '≥10 才读黑白场/暗角');
@@ -614,7 +614,7 @@ ok('LGG_KEYS 顺序固定为 lift RGB / gamma RGB / gain RGB', () => {
   ]);
 });
 ok('napi_init.cpp 的 `read_lgg()` 下标与 LGG_KEYS 一致（v[c] / v[3+c] / v[6+c]）', () => {
-  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_session.cpp'), 'utf8');
   assert.equal(/out->lift\[c\] = std::clamp\(v\[c\]/.test(cpp), true, 'lift 下标');
   assert.equal(/out->gamma\[c\] = std::clamp\(v\[3 \+ c\]/.test(cpp), true, 'gamma 下标');
   assert.equal(/out->gain\[c\] = std::clamp\(v\[6 \+ c\]/.test(cpp), true, 'gain 下标');
@@ -808,7 +808,7 @@ ok('curveToArray() 顺序 rgb / r / g / b，共 40 个数（老格式 y 原样�
     new Array(40).fill(0).map((_v, i) => Math.floor((i % 10) / 2) * 0.25));
 });
 ok('napi_init.cpp 的 `read_curves()` 与 curveToArray() 同序（40 个数 ch*10+i*2；仍收旧的 20 个 ch*5+i）', () => {
-  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_session.cpp'), 'utf8');
   assert.equal(/if \(n < 20\) return false;/.test(cpp), true, '不足 20 个数必须当中性');
   assert.equal(/const bool with_x = n >= 40;/.test(cpp), true, '≥ 40 才按带 x 读');
   assert.equal(/x\[i\] = std::clamp\(v\[ch \* 10 \+ i \* 2\]/.test(cpp), true, 'x 下标');
@@ -934,14 +934,14 @@ ok('hslToArray() 顺序 band 大序 × (hue, sat, lum)，共 24 个数', () => {
   }
 });
 ok('napi_init.cpp 的 `read_hsl()` 与 hslToArray() 同序（b*3+0/1/2），且不足 24 个当中性', () => {
-  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_session.cpp'), 'utf8');
   assert.equal(/if \(n < 24\) return false;/.test(cpp), true, '不足 24 个数必须当中性');
   assert.equal(/out->hsl\[b\]\[0\] = std::clamp\(v\[b \* 3 \+ 0\]/.test(cpp), true, 'hue = b*3+0');
   assert.equal(/out->hsl\[b\]\[1\] = std::clamp\(v\[b \* 3 \+ 1\]/.test(cpp), true, 'sat = b*3+1');
   assert.equal(/out->hsl\[b\]\[2\] = std::clamp\(v\[b \* 3 \+ 2\]/.test(cpp), true, 'lum = b*3+2');
 });
 ok('三个入口都接上了 hsl（render args[7] / regrade args[6] / gradeRgba8 args[6]）', () => {
-  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_session.cpp'), 'utf8');
   assert.equal((cpp.match(/read_hsl\(env, args\[/g) || []).length, 3, 'read_hsl 调用点');
   assert.equal(/if \(argc >= 8\) read_hsl\(env, args\[7\], &grade\);/.test(cpp), true);
   assert.equal((cpp.match(/if \(argc >= 7\) read_hsl\(env, args\[6\], &grade\);/g) || []).length, 2);
@@ -949,7 +949,7 @@ ok('三个入口都接上了 hsl（render args[7] / regrade args[6] / gradeRgba8
   assert.equal((dts.match(/hsl\?: number\[\]/g) || []).length, 3, 'Index.d.ts 三个方法都有 hsl');
 });
 ok('入口的 argc 槽位够放下 hsl（否则 napi 静默丢参，args[6/7] 永远是 undefined）', () => {
-  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_session.cpp'), 'utf8');
   const body = (name) => {
     const i = cpp.indexOf('napi_value ' + name + '(');
     assert.ok(i > 0, name + ' 找不到');
@@ -967,7 +967,8 @@ ok('入口的 argc 槽位够放下 hsl（否则 napi 静默丢参，args[6/7] �
 });
 
 ok('B3：live 帧走内存（render/regrade 的 inMemory 形参与 takeFrame 成对存在）', () => {
-  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  const cpp = ['napi_init.cpp', 'napi_session.cpp']
+    .map((f) => readFileSync(join(ROOT, 'app/entry/src/main/cpp', f), 'utf8')).join('\n');
   // 提交给 JS 的入口必须真的注册，否则 ArkTS 侧 `latent.takeFrame` 是 undefined。
   assert.equal(/\{"takeFrame", nullptr, TakeFrame,/.test(cpp), true, 'takeFrame 已注册');
   // render：只有 live 档留在内存，其它档（导出）仍要落盘给 exportService 用。

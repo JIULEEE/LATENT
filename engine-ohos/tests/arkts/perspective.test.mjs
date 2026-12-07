@@ -31,6 +31,7 @@ function load(name) {
   return pathToFileURL(join(BUILD, `${name}.ts`)).href;
 }
 function src(rel) { return readFileSync(join(ETS, rel), 'utf8'); }
+const GEO_WORKER = src('viewmodels/editorGeoPreviewWorker.ets').replace(/\r\n/g, '\n');
 
 for (const n of ['frameParams', 'paramSpec', 'perspectiveMath', 'geometryParams']) load(n);
 const PM = await import(pathToFileURL(join(BUILD, 'perspectiveMath.ts')).href);
@@ -356,15 +357,18 @@ ok('EditorVM：sessionGeometry 重表达 quad；appliedCrop 用 effectiveCrop / 
   assert.ok(vm.includes('if (!this.gateBaked) return effectiveCrop(this.geometry);'));
   assert.ok(vm.includes('mapCropFromUnit(this.gateDisplay, effectiveCrop(this.sessionGeometry()))'));
   assert.ok(vm.includes('keystone: patch.keystone !== undefined ? patch.keystone : base.keystone'));
+  assert.ok(vm.includes('return this.geoPreview.geoSourceKeyOf();'));
+  assert.ok(vm.includes('await this.geoPreview.buildGeoSource();'));
   // 几何预览（对比左窗）跟随内接裁切，而不是存盘的 crop。
-  assert.ok(vm.includes('const c = effectiveCrop(g);'));
-  assert.ok(vm.includes('sourceCropFor(geom.quarterTurns, effectiveCrop(geom), geom.flipH, geom.flipV)'));
+  assert.ok(GEO_WORKER.includes('const c = effectiveCrop(g);'));
+  assert.ok(GEO_WORKER.includes('sourceCropFor(geom.quarterTurns, effectiveCrop(geom), geom.flipH, geom.flipV)'));
 });
-ok('batchExport：烘片门走 gate.session（含 quad），下发走 geometryJson', () => {
+ok('batchExport：烘片门走 gate.session（含 quad），下发走 buildEngineParamsDelta → geometryJson', () => {
   const b = src('services/batchExport.ets').replace(/\r\n/g, '\n');
   assert.ok(b.includes('geometry = gate.session;'));
   assert.ok(b.includes('geometry = plan.geometry;'));
-  assert.ok(b.includes('geometryJson(geometry)'));
+  assert.ok(b.includes('geometry: geometry'));
+  assert.ok(src('model/engineDelta.ets').includes('geometryJson(input.geometry)'));
 });
 ok('页面：透视类别挂同一覆盖层（CROP_MODE_KEYSTONE）+ 应用走一次 commitCompose', () => {
   const p = src('pages/S2Editor.ets').replace(/\r\n/g, '\n');

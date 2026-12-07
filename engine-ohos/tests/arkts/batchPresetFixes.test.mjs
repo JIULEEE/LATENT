@@ -46,9 +46,11 @@ const BATCH = read('services/batchExport.ets');
 const STORE = read('services/projectStore.ets');
 const PREV = read('services/presetPreviewService.ets');
 const MKTPREV = read('services/marketPreviewService.ets');
+const PREVBASE = read('services/previewBase.ets');
 const ENGINE = read('services/engineService.ets');
 const DIAG = read('pages/DiagnosticsPage.ets');
-const MARKET = read('pages/S7Market.ets');
+const DIAG_RUNNER = read('services/diagnosticsRunner.ets');
+const PRESET_VIEW = read('components/MarketPresetView.ets');
 const SHEET = read('components/PresetSheet.ets');
 const MATRIX = read('services/sampleMatrixService.ets');
 const STORAGE = read('services/storageService.ets');
@@ -275,7 +277,7 @@ ok('接线：批量用 planGateCrop，临时几何 / 清双帧不赋回 recipe',
   assert.ok(!/recipe\.geometry\s*=[^=]/.test(one), 'runOne 仍在改 recipe.geometry');
   assert.ok(!/recipe\.frame\s*=[^=]/.test(one), 'runOne 仍在改 recipe.frame');
   assert.ok(one.includes('this.fullDelta(recipe, frame, geometry, opened.neutral, direct)'));
-  const delta = code(between(BATCH, 'private fullDelta(', 'private pushObject('));
+  const delta = code(between(BATCH, 'private fullDelta(', 'private writeMock('));
   assert.ok(!delta.includes('parseGeometry(recipe.geometry)'), 'fullDelta 仍从 recipe 取几何');
 });
 ok('批量合并后写回的 geometry 仍是项目原对象（保护用户构图）', () => {
@@ -410,38 +412,55 @@ ok('engineStatusAsync 走 taskpool', () => {
   assert.ok(/@Concurrent\nfunction engineStatusTask\(\): string \{\n  return latent\.engineStatus\(\);/.test(ENGINE));
 });
 ok('批量 / 配方预览 / 市场预览不再同步调 engineStatus()', () => {
-  for (const [name, src] of [['batchExport', BATCH], ['presetPreview', PREV], ['marketPreview', MKTPREV]]) {
+  const baseBody = code(between(PREVBASE, 'export async function ensureEngineReady(', '\n}\n'));
+  assert.ok(!/\bengineStatus\(\)/.test(code(PREVBASE)), 'previewBase 仍同步调 engineStatus()');
+  assert.ok(baseBody.includes('(await engineStatusAsync()).ok'), 'previewBase.ensureEngineReady 没用异步版');
+  assert.ok(!/\bengineStatus\(\)/.test(code(BATCH)) && code(BATCH).includes('(await engineStatusAsync()).ok'),
+    'batchExport 仍同步调或未用异步版');
+  for (const [name, src] of [['presetPreview', PREV], ['marketPreview', MKTPREV]]) {
     const c = code(src);
     assert.ok(!/\bengineStatus\(\)/.test(c), `${name} 仍同步调 engineStatus()`);
-    assert.ok(c.includes('(await engineStatusAsync()).ok'), `${name} 没用异步版`);
+    assert.ok(c.includes('ensureEngineReady('), `${name} 未委托 previewBase.ensureEngineReady`);
   }
 });
 ok('六处资源解包改用 ensureResourcesAsync', () => {
-  for (const [name, src] of [['batchExport', BATCH], ['presetPreview', PREV], ['marketPreview', MKTPREV],
-    ['sampleMatrix', MATRIX], ['storage', STORAGE]]) {
+  const baseBody = code(between(PREVBASE, 'export async function ensureEngineReady(', '\n}\n'));
+  assert.ok(!/\bensureResources\(/.test(code(PREVBASE)), 'previewBase 仍调同步 ensureResources');
+  assert.ok(/await ensureResourcesAsync\(/.test(baseBody), 'previewBase.ensureEngineReady 没 await ensureResourcesAsync');
+  for (const [name, src] of [['batchExport', BATCH], ['sampleMatrix', MATRIX], ['storage', STORAGE]]) {
     const c = code(src);
     assert.ok(!/\bensureResources\(/.test(c), `${name} 仍调同步 ensureResources`);
     assert.ok(/await ensureResourcesAsync\(/.test(c), `${name} 没 await ensureResourcesAsync`);
   }
+  for (const [name, src] of [['presetPreview', PREV], ['marketPreview', MKTPREV]]) {
+    const c = code(src);
+    assert.ok(!/\bensureResources\(/.test(c), `${name} 仍调同步 ensureResources`);
+    assert.ok(c.includes('ensureEngineReady('), `${name} 未委托 previewBase.ensureEngineReady`);
+  }
   const d = code(DIAG);
-  // v0.55.0 leftover / 项 4：spv 计数也改成异步（countSpvAsync），诊断页不再有同步解包。
+  const dr = code(DIAG_RUNNER);
+  const diagAll = `${d}\n${dr}`;
+  // v0.55.0 leftover / 项 4：spv 计数也改成异步（countSpvAsync），诊断页与 diagnosticsRunner 均不再有同步解包。
   // diagfix：解包围了 `withTimeout(...)`（不返回也要按失败收口），但仍是 await 的异步调用。
-  assert.equal((d.match(/ensureResourcesAsync\(context\)/g) || []).length, 3);
-  assert.equal((d.match(/await (?:withTimeout\()?ensureResourcesAsync\(context\)/g) || []).length, 3);
-  assert.equal((d.match(/[^A-Za-z]ensureResources\(context\)/g) || []).length, 0);
+  assert.equal((d.match(/ensureResourcesAsync\(context\)/g) || []).length, 1);
+  assert.equal((dr.match(/ensureResourcesAsync\(context\)/g) || []).length, 2);
+  assert.equal((diagAll.match(/ensureResourcesAsync\(context\)/g) || []).length, 3);
+  assert.equal((diagAll.match(/await (?:withTimeout\()?ensureResourcesAsync\(context\)/g) || []).length, 3);
+  assert.equal((diagAll.match(/[^A-Za-z]ensureResources\(context\)/g) || []).length, 0);
 });
 
 // ---------------------------------------------------------------------------
 console.log('\n12a / 13 / 14b');
 ok('12a 诊断页读文件：读在 try 里、close 在 finally 里，且不再同步读', () => {
-  const at = DIAG.indexOf('const file = fs.openSync(uri, fs.OpenMode.READ_ONLY);');
+  assert.ok(code(DIAG).includes('decodeUriForDiagnostics('));
+  const at = DIAG_RUNNER.indexOf('const file = fs.openSync(uri, fs.OpenMode.READ_ONLY);');
   assert.ok(at > 0);
-  const body = code(DIAG.slice(at, at + 500));
+  const body = code(DIAG_RUNNER.slice(at, at + 500));
   assert.ok(/try \{\s*await fs\.read\(file\.fd, buffer\);\s*\} finally \{\s*fs\.closeSync\(file\);\s*\}/.test(body));
   assert.ok(!body.includes('fs.readSync(file.fd, buffer)'));
 });
 ok('13 只有官方配方走 cover；我的配方从样张起步', () => {
-  const c = code(MARKET);
+  const c = code(PRESET_VIEW);
   assert.ok(c.includes("this.presetStages.get(key) ?? (this.hasBundledCover(key) ? 'cover' : 'sample')"));
   assert.ok(c.includes("this.markPresetStage(key, this.hasBundledCover(key) ? 'cover' : 'sample');"));
   assert.ok(!c.includes("this.markPresetStage(key, 'cover');"));

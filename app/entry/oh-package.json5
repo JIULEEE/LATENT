@@ -1,9 +1,9 @@
 {
   "name": "latent",
   "version": "1.0.0",
-  "description": "LATENT M1 entry module",
+  "description": "LATENT HarmonyOS entry module",
   "main": "Index.ets",
-  "license": "Apache-2.0",
+  "license": "GPL-3.0",
   "dependencies": {
     "liblatent.so": "file:./src/main/cpp/types/liblatent"
   }

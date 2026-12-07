@@ -1,13 +1,14 @@
 /**
  * 做什么：四套皮肤（负片 / 暗袋 / 校样 / 灯箱）的纯数据调色板与元信息。
- * 依赖谁：只有 `./tokens` 的 `ColorTokens` 接口（`import type`，零运行期依赖）。
+ * 依赖谁：`./tokens` 的 `ColorTokens` 接口（`import type`）与 `./default` 的 `NEGATIVE_DEFAULT`（纯数据）。
  * 被谁用：theme/active.ets（应用皮肤）、engine-ohos/tests/arkts/palette.test.mjs（逐字段/对比度门禁）。
  *
  * ★ 本文件是纯数据：不得 import 任何 `@kit/*`、不得 import ArkUI。
  * ★ 新增皮肤 = 在 ThemeId / THEME_ORDER / THEME_META / 四个具名导出 / paletteOf 里各加一处，
- *   调用点不用改。负片 NEGATIVE 必须与 tokens.ets 的 DARK 逐字段相等（现网默认零变化）。
+ *   调用点不用改。负片 NEGATIVE 直接复用 `./default` 的 NEGATIVE_DEFAULT（现网默认零变化）。
  */
 import type { ColorTokens } from './tokens';
+import { NEGATIVE_DEFAULT } from './default';
 
 export type ThemeId = 'negative' | 'safelight' | 'proof' | 'lightbox';
 
@@ -28,35 +29,8 @@ export const THEME_META: ThemeMeta[] = [
   { id: 'lightbox', name: '灯箱', tempLabel: '6500K', dark: false }
 ];
 
-/** 负片：现网默认皮肤，必须与 tokens.ets#DARK 完全一致。 */
-export const NEGATIVE: ColorTokens = {
-  bgBase: '#0B0B0C',
-  bgSurface: '#141416',
-  bgRaised: '#1B1B1E',
-  lineSubtle: '#242427',
-  lineStrong: '#3A3A3E',
-  textPrimary: '#EDEDEF',
-  textSecondary: '#9BA3A8',
-  textTertiary: '#9CA2A8',
-  accent: '#E8A33D',
-  accentPressed: '#C98528',
-  accentGhost: 'rgba(232,163,61,0.12)',
-  warn: '#C9584A',
-  warnText: '#D26354',
-  overlay: 'rgba(0,0,0,0.72)',
-  overlayText: '#EDEDEF',
-  overlayTextDim: '#9CA2A8',
-  scrim: 'rgba(0,0,0,0.32)',
-  glassFill: 'rgba(20,20,22,0.34)',
-  glassBorder: 'rgba(255,255,255,0.06)',
-  glassFallback: '#0B0B0C',
-  accentInk: '#E8A33D',
-  onAccent: '#0B0B0C',
-  pillFill: '#FFFFFF',
-  pillText: '#0B0B0C',
-  wash: 'rgba(255,255,255,0.06)',
-  stage: '#0F0F11'
-};
+/** 负片：现网默认皮肤，直接复用 `./default` 的 NEGATIVE_DEFAULT（单一来源）。 */
+export const NEGATIVE: ColorTokens = NEGATIVE_DEFAULT;
 
 /**
  * 暗袋：中性暖黑 + 安全灯红（v0.59.18）。

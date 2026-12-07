@@ -15,6 +15,7 @@ import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPE
 import { EdgeFadeBottom } from '../components/EdgeFade';
 import { DARK, FONT_FAMILY, METRICS, RADIUS, SPACE, TYPE } from '../theme/tokens';
 import { pageCurve } from '../components/motion';
+import { APP_KEY } from '../model/appKeys';
 
 /** 上游署名：许可要求保留，不要删改。 */
 const ATTRIBUTION = [
@@ -43,7 +44,7 @@ struct AboutPage {
     } catch (error) {
       this.version = '1.0.0';
     }
-    this.hasImmersive = (AppStorage.get<number>('materialTypes') ?? -1) > 0;
+    this.hasImmersive = (AppStorage.get<number>(APP_KEY.MATERIAL_TYPES) ?? -1) > 0;
   }
 
   private showToast(text: string): void {

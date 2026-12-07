@@ -46,6 +46,8 @@ import {
   findPaper
 } from '../model/materials';
 import { NEUTRAL_FRAME } from '../model/frameParams';
+import { printCorrections } from '../model/printParams';
+import { shootCorrections } from '../model/shootParams';
 import { beginTempWrite, endTempWrite } from './storageService';
 
 /** preferences 库名与键。 */
@@ -329,6 +331,12 @@ export class PresetService {
   async importFromUri(context: common.UIAbilityContext, uri: string): Promise<PresetMeta> {
     const text = this.readTextFromUri(uri);
     const file: PresetFile = decodePresetFile(text);
+    // R6（v0.59.39）：导入时 normalize 静默修正的字段留一条日志（没有 UI 上下文，不弹 toast）。
+    const printFix = printCorrections(file.body.print);
+    const shootFix = file.body.shoot !== undefined ? shootCorrections(file.body.shoot) : '';
+    if (printFix.length > 0 || shootFix.length > 0) {
+      console.warn(`${TAG} corrections print=${printFix} shoot=${shootFix}`);
+    }
     // 导入不允许悄悄覆盖：重名加「(1)」，用户看得到两条不同来源。
     const name = uniquePresetName(file.meta.name, this.names(context));
     return this.save(context, name, file.body);

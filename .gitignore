@@ -13,6 +13,7 @@
 !/LICENSE
 !/README.md
 !/README.en.md
+!/CONTRIBUTING.md
 !/docs/
 !/app/
 !/engine-ohos/
@@ -26,7 +27,6 @@
 /app/entry/build/
 /app/entry/.cxx/
 /app/entry/oh_modules/
-/app/engine-ohos/
 
 # --- engine-ohos/ ---
 /engine-ohos/build/

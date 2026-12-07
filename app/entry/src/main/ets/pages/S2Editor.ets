@@ -21,9 +21,9 @@ import { common } from '@kit.AbilityKit';
 import { EditorVM, editorVM, BootSession } from '../viewmodels/EditorVM';
 import { explainError, friendlyError, explainUnsupported } from '../model/errorText';
 import {
-  alignRect, barLeftWidth, cropLayerBox, dragVp, placePicture, PlacedRect, splitBarLayout, SplitBarLayout,
-  splitFromDrag
+  barLeftWidth, cropLayerBox, dragVp, splitBarLayout, SplitBarLayout, splitFromDrag
 } from '../model/splitMath';
+import { CanvasStage } from '../components/CanvasStage';
 import { CAPSULE, CAT, EDITOR, EDITOR_MISC, EDITOR_SCROLL_BREATH, PILL, ROUND_BTN } from '../theme/layout';
 import { glassFill, glassBlur, glassBorderColor, glassSheen, glassEffect, acrylicBorderColor, acrylicGlyph, acrylicGlyphDim, acrylicSelectedEffect, acrylicSelectedGlyph } from '../theme/glass';
 import { PrintSlider } from '../components/PrintSlider';
@@ -34,6 +34,9 @@ import { ParamHelpSheet } from '../components/ParamHelpSheet';
 import { MaterialDetailSheet } from '../components/MaterialDetailSheet';
 // v0.48.0 / C1-c：配方库底部弹层（自绘遮罩，不占 bindSheet 槽位）。
 import { PresetSheet } from '../components/PresetSheet';
+import { ImprintDeckPanel, ImprintModalSheet } from '../components/ImprintSheet';
+import { ExportDropSheet, ExportFlowState, ExportProgressOverlay } from '../components/ExportOverlayPanel';
+import { FullscreenState, FullscreenViewer } from '../components/FullscreenViewer';
 import { EMPTY_GUIDE_ENTRY, GuideEntry, findGuideEntry, findGuideEntryByKey } from '../model/editorGuide';
 import { ExportPanel } from '../components/ExportPanel';
 import {
@@ -42,7 +45,7 @@ import {
   ILLUMINANT_OPTIONS, IlluminantOption, illuminantLabel
 } from '../model/printParams';
 import {
-  ShootParamSpec, SHOOT_SPECS, ShootKey, shootNeutralUiOf, specOfShoot, shootUiOf,
+  ShootParamSpec, SHOOT_SPECS, ShootKey, shootNeutralUiOf, specOfShoot, shootUiOf, shootEngineOf,
   EXPOSURE_METHOD_OPTIONS, ExposureMethodOption, FILM_FORMAT_OPTIONS, FilmFormatOption
 } from '../model/shootParams';
 // 镜头彩色滤镜（Wratten）：引擎键 camera_filter，取值域以该文件为唯一数据源。
@@ -61,7 +64,7 @@ import {
   CHIP_LOCAL_ACTIVE, CHIP_LOCAL_ANGLE, CHIP_LOCAL_CENTER_X, CHIP_LOCAL_CENTER_Y,
   CHIP_LOCAL_EV, CHIP_LOCAL_FEATHER, CHIP_LOCAL_LENGTH, CHIP_LOCAL_LINEAR, CHIP_LOCAL_RADIAL,
   CHIP_LOCAL_TEMP, CHIP_LOCAL_SAT,
-  CHIP_EDR, CHIP_CAMERA_FILTER,
+  CHIP_EDR, CHIP_CAMERA_FILTER, CHIP_CAMERA_FILTER_DENSITY,
   // G9：RAW 解码白平衡（仅 RAW 源图）。
   CHIP_RAW_WB_TEMP, CHIP_RAW_WB_TINT
 } from '../model/chipKeys';
@@ -140,21 +143,10 @@ import {
   lggGroupOfLabel,
   neutralOf
 } from '../model/gradeParams';
-import { frameLabelFor, FrameKey, frameSpecOf, frameNeutralUiOf } from '../model/frameParams';
+import { frameLabelFor } from '../model/frameParams';
 import { ALL_FILMS, ALL_PAPERS, FilmStock, findFilm, findPaper, openFilms, PaperStock } from '../model/materials';
 import { FRAME_FORMATS, FrameFormat } from '../model/frameParams';
 import { isHidden, liveCardsEnabled, visibleIds, warmUp } from '../services/marketConfig';
-import {
-  DiTagMode,
-  ExportTier,
-  GalleryTarget,
-  abandonGalleryAsset,
-  cleanupPendingAssets,
-  galleryAssetTitle,
-  loadDiTagging,
-  reserveGalleryAsset,
-  saveDiTagging
-} from '../services/exportService';
 import { PreparedImage, disposePrepared, openPixelBudget, prepareImage, prepareImageAsync, prepareRaw, prepareTiff } from '../services/imageService';
 import {
   normalizeRawWb, RawWb, RAW_WB_TEMP_MIN, RAW_WB_TEMP_MAX, RAW_WB_TEMP_STEP,
@@ -181,8 +173,6 @@ import { tabBarReserve } from '../components/GlassBottomTail';
 // 全屏查看层是全场唯一「没有 HDS 标题栏、内容就是照片」的界面，只有它值得真藏系统栏。
 import { applySystemBarsOf, logBars, restoreSystemBarsOf } from '../services/systemBars';
 import { hapticTick } from '../services/haptics';
-import { shareImage, shareUtdFor } from '../services/shareService';
-import { shouldPrepareShare } from '../model/exportPolicy';
 // v0.52.1：交互式新手教程改为**页内浮层**。OverlayManager 的满屏 wrapper 会吞掉洞口点击
 // （B1：实测 uiInput 点胶囊无效），放进本页根 Stack 后 Transparent 才真正不阻塞兄弟节点。
 import { TourRect, TourScreen } from '../model/tourGeometry';
@@ -192,21 +182,6 @@ import { TourOverlay } from '../components/TourOverlay';
 /** 胶片/相纸是真抽屉；印相/前期也改成抽屉（82%），关掉回 chip 行。 */
 
 type ChipId = 'exposure' | 'filter' | 'grain' | 'halation' | 'contrast' | 'latitude';
-
-/**
- * v0.34.5 / FR-103：「TIFF 色彩标签」两行。副标题就是判据（共 12 字内）——
- * 线性给调色软件，显示参考给看图软件。
- */
-interface DiTagRow {
-  mode: DiTagMode;
-  title: string;
-  sub: string;
-}
-
-const DI_TAG_ROWS: DiTagRow[] = [
-  { mode: 'linear', title: '线性', sub: '给调色软件' },
-  { mode: 'display', title: '显示参考', sub: '给看图软件' }
-];
 
 /** chip 顺序即稿子顺序（F1）：第 6 个初始被切一半，提示可横滑。 */
 
@@ -237,8 +212,6 @@ const FILM_BRAND_ALL = '全部';
  *  v0.45.4 / FR-132：子切换行挪到参数区**最底行**（贴胶囊），与其它三页的参数 chip 行
  *  同一 y 基准（PILL_H 28 == MATERIAL_SUB_H 28）。 */
 const MATERIAL_SUB_H = EDITOR.materialSubH;
-/** v0.46.0 / FR-135：背印二级药丸（下标 = imprintSub）。 */
-const IMPRINT_SUB_LABELS: string[] = ['开关', '格式', '位置', '字号', '亮度', '边距'];
 /** v0.45.4 / FR-132：材料页顶部信息行（状态小字）固定 18vp；卡片行 = 232 − 18 − 8 − 28 − 8 − 28 − 8 − 22 = 112。 */
 const MATERIAL_STATUS_H = EDITOR.materialStatusH;
 /**
@@ -406,8 +379,6 @@ const FILM_CARD_W = EDITOR_MISC.filmCardW;
 const FILM_IMG_W = EDITOR_MISC.filmImgW;
 /** 防连击窗口：同一颗按钮 300 ms 内的第二次点击直接丢弃。 */
 const TAP_GUARD_MS = EDITOR_MISC.tapGuardMs;
-/** 背印默认日期（引擎 lcd 七段只认数字/空格/撇号，所以格式一律不带中文与斜杠）＝2026-09-28。 */
-const DEFAULT_DATE_TEXT = "'26 9 28";
 /** 边框 / 相纸封面原图是 320×400（0.8）：整幅显示，卡宽按这个比例反推。 */
 const FRAME_COVER_AR = 0.8;
 // 顶栏一排四个按钮统一尺寸（用户 2026-11-04：要一致，且比旧返回 30 大、比旧圆钮 44 小）。
@@ -419,19 +390,6 @@ const TOP_BTN = ROUND_BTN.size;
 //   所以底部整块（参数干区 + chip 行）对三个 tab **总高一致**：
 //   tab0 把卡片行直接放进参数区（占满 TOTAL），chip 行高 0；
 //   tab1/tab2 参数区 PARAMS + chip 行 CHIP = 同一个 TOTAL。
-/**
- * 分屏中线的圆钮直径（用户 2026-11-04 21:25 的参考图标尺寸）。
- * 2026-11 复审：回到 30vp，两枚 12fp chevron 各装 12×12 容器、间距 2vp（合计 26vp），
- * 左右各留 2vp；整组在圆内水平/垂直居中。
- */
-const SPLIT_KNOB = EDITOR_MISC.splitKnob;
-/** 分屏抓握点里的两枚 chevron：边长 5.5vp 的方块各去两条边、转 ±45°，两枚容器间留 3vp。 */
-const SPLIT_CHEV = 5;
-const SPLIT_CHEV_GAP = 4;
-/** chevron 线宽（vp），与用户参考图一致：细线，不是粗杠。 */
-const SPLIT_CHEV_STROKE = 1.2;
-/** 分割线宽度（vp）。圆钮与线的中心对齐都从这一个常量推导。 */
-const SPLIT_LINE_W = EDITOR_MISC.splitLineW;
 const DECK_CHIP_H = 56;        // chip / tab 行（用户要求再矮一点）
 // 参数干区高度 = 单个 PrintSlider（compact = 标签行 16 + 滑杆行 44 = 60）
 //                   + 上下各 12 的呼吸，共 84。
@@ -490,12 +448,7 @@ const BTN_ROUND = ROUND_BTN.size;
 const BTN_HIT = ROUND_BTN.hit;
 
 
-/**
- * 画布是独立组件：只读同一个 `EditorVM` 单例，像素图只在 `frameVersion` 变化时刷新。
- */
-
-/** 长按多久显示原图（M4-1）；松手后再停 1.2 s 才淡出，方便扫视对比。 */
-const COMPARE_HOLD_MS = 300;
+/** 长按松手后再停 1.2 s 才淡出，方便扫视对比。 */
 const COMPARE_LINGER_MS = 1200;
 /** 直方图条高与直方图 sheet 高度（设计文档 S2-a）。 */
 /** 分屏缩略图带占的高度（34 带 + 8 上边距）：算照片尺寸时要预留，否则会把信息行顶下去。 */
@@ -504,18 +457,6 @@ const SPLIT_BAR_RESERVE = EDITOR_MISC.splitBarReserve;
 const SPLIT_BAR_H = 34;
 const HISTO_SHEET_H = EDITOR_MISC.histoSheetH;
 
-/** 全屏缩放：范围 1–5×，双击在 1× 与 2.5× 之间切换（设计文档 §9：180ms EaseOut，不用 spring）。 */
-const FS_MIN_SCALE = 1.0;
-const FS_MAX_SCALE = 5.0;
-const FS_DOUBLE_SCALE = 2.5;
-/** 大于这个值就算「已放大」：浮点误差不该让单击退出漏判或误判。 */
-const FS_ZOOMED = 1.05;
-/** 拖动越界橡皮筋上限（vp）与松手回弹时长（设计文档 §9：200ms EaseOut）。 */
-const FS_OVERSHOOT = 24;
-const FS_SETTLE_MS = 200;
-const FS_DOUBLE_MS = 180;
-/** 右下角无障碍倍率钮（32vp 圆）。 */
-const FS_BUTTON = 32;
 /**
  * v0.59.21（华为审核驳回 2026-11-18「编辑界面的点击图片放大没有动效」）：
  * 全屏层的淡入淡出时长。180/200 是**手势内部**的时长（双击、回弹），不是页级转场；
@@ -534,464 +475,6 @@ const ENTER_FADE_MS = 320;
  * AGENTS §1.4 的档位下限是 200，这里取 250 留余量；纯透明度、不位移。
  */
 const LAYER_FADE_MS = 250;
-/** 手势结束后这段时间内的 click 一律忽略（多指手势后系统可能补发一次 click）。 */
-const FS_GESTURE_QUIET_MS = 350;
-
-/**
- * 显影期（FR-102）判据已收到 VM 里：`EditorVM#developingNow` = 排队期（`pendingRebuild`）+ `open`
- * （0–45%，开负片）+ `render`（45–100%，出片）。v0.34.8 新增了排队期这一段（P0-1）：
- * 点参数/胶片到 `runRebuild()` 置 `open` 之间还有 0.2–0.4 s，这段时间必须已经锁上，
- * 否则用户第二下就落到参数上（`测试报告` §7.2）。
- * 画布视觉、页面锁、撤销/重做/导出都读**同一个 getter**，不可能再错位。
- * `reprint`（重印 348 ms，只换 print 参数）不算显影：允许边调边看。
- */
-
-@ComponentV2
-struct CanvasStage {
-  @Require @Param vm: EditorVM;
-  /** 整块画布可点：全屏层在页面层，画布只上报意图（R-02.2 改为点图进全屏，去掉 ⤢ 按钮）。 */
-  @Event onFullscreen: () => void = () => {};
-  /** 对比模式：按住显示原图（M4-1）。 */
-  @Param comparing: boolean = false;
-  /** 分屏：左原图、右成品（经理 2026-11-04 要求，默认开）。 */
-  @Param splitMode: boolean = true;
-  /** v0.46.3：裁切态不画分屏中线/圆钮，也不接管拖拽（避免误触分屏）。 */
-  @Param cropActive: boolean = false;
-  @Local dragActive: boolean = false;
-  private dragMoved: boolean = false;
-  /** 分屏分割位置（0–1，按画布宽度归一化）。 */
-  @Param splitRatio: number = 0.5;
-  @Event onSplitRatio: (ratio: number) => void = () => {};
-  @Event onSplitToggle: () => void = () => {};
-  @Event onCompareStart: () => void = () => {};
-  @Event onCompareEnd: () => void = () => {};
-  /** 失败/缺源图时的遗生口：载入内置样张（CC0），与首页空态走同一条链路。 */
-  @Event onLoadSample: () => void = () => {};
-  @Local pixmap: image.PixelMap | null = null;
-  @Local originalPixmap: image.PixelMap | null = null;
-  /** 上一笔手指位置（vp）：拖动走"逐笔增量累加"，不依赖 offsetX 的增量/累计语义。 */
-  private dragLastX: number = 0;
-  /** 画布实测尺寸（vp）：分屏要按像素对齐，不能用百分比缩放原图。 */
-  @Local stageW: number = 0;
-  @Local stageH: number = 0;
-
-  aboutToAppear(): void {
-    this.pixmap = this.vm.getPixelMap();
-    // v0.43.0：对比基准必须是已套用当前几何的源图（先用兜底，缓存建好后由版本号刷新）。
-    this.originalPixmap = this.vm.getGeoSourcePixelMap();
-  }
-
-  @Monitor('vm.frameVersion')
-  onFrameChanged(): void {
-    this.pixmap = this.vm.getPixelMap();
-  }
-
-  @Monitor('vm.originalVersion', 'vm.geoSourceVersion', 'vm.frameVersion')
-  onOriginalChanged(): void {
-    this.originalPixmap = this.vm.getGeoSourcePixelMap();
-  }
-
-  /**
-   * 分屏分割线的 x（vp）——**唯一真源**。
-   * 裁剪宽度与竖线位置必须用同一个取整结果：分别算 `stageW * ratio` 时，
-   * 一个用 floor 一个用原值，会在照片上显出两条相差 1px 的竖线（用户 2026-11-04 反馈）。
-   */
-  /** 手势当前的横坐标，统一换算成 vp（`fingerList[0].localX` 实测是物理像素）。 */
-  private fingerX(event: GestureEvent): number {
-    const f = event.fingerList;
-    if (f === undefined || f.length === 0) return NaN;
-    return Number(f[0].localX);
-  }
-
-  splitX(): number {
-    if (this.stageW <= 0) return 0;
-    const x = Math.round(this.stageW * this.splitRatio);
-    // 最左侧留 3vp、最右侧留 3vp，避免竖线贴着圆角被裁掉一半。
-    return Math.min(this.stageW, Math.max(0, x));
-  }
-
-  /**
-   * 成片在画布里的实际显示矩形（vp）。
-   *
-   * 分屏的前提是"原图"和"成片"用同一个缩放、同一个位置：任何一边自己 Contain 一次，
-   * 两幅画的取景框就不一样，拖动分割线时看起来就是"图在滑"。所以两边都按成片的
-   * 显示矩形摆放（原图用 Fill 填进这个矩形）。
-   */
-  private alignW(): number {
-    return alignRect(this.stageW, this.stageH, this.vm.width, this.vm.height).w;
-  }
-
-  private alignH(): number {
-    return alignRect(this.stageW, this.stageH, this.vm.width, this.vm.height).h;
-  }
-
-  /**
-   * v0.55.0 / N1：开边框时原图该铺在哪——成片显示矩形里的「画面区」（引擎给的片门四角）。
-   * 只在 `vm.pictureRect !== null`（边框开着且引擎给了几何）的分支里用；边框关着走原来的代码。
-   */
-  private pic(): PlacedRect {
-    return placePicture(alignRect(this.stageW, this.stageH, this.vm.width, this.vm.height), this.vm.pictureRect);
-  }
-
-  /**
-   * 全编辑器**唯一**一处「显影中」视觉（v0.34.7 P0-A）。
-   *
-   * ★ 之前这里（首帧分支）和页面上的两个浮层各画一份：同一帧里两颗圈、两行「显影中 N%」，
-   *   其中一份还被另一层的半透明底压暗（用户 2026-11-06 截图原话「有两个显影中的圈圈和文字」）。
-   * ★ 现在只有这一份，判据唯一：`vm.developingNow`（v0.34.8 起 = 已排期待重建 + open 0–45% + render 45–100%，
-   *   与页面锁 `renderingLocked()` 同一个 getter）。
-   *   failed / unsupported / 就绪（full·idle·reprint）**不出现**这个组件，也就不出现「显影中」字样。
-   */
-  @Builder
-  developingOverlay() {
-    Column({ space: SPACE.s }) {
-      LoadingProgress()
-        .width(27)
-        .height(27)
-        .color(DARK.accentInk)
-      Text(this.vm.progressPct > 0 ? `显影中 ${Math.round(this.vm.progressPct)}%` : '显影中')
-        .fontFamily(FONT_FAMILY)
-        .fontFeature(FONT_TABULAR)
-        .fontSize(TYPE.microSize)
-        .fontColor(DARK.textPrimary)
-        .letterSpacing(0.5)
-      // 进度条只在真有百分比时出现：0% 时一条空槽看起来像卡死。
-      if (this.vm.progressPct > 0) {
-        Row() {
-          Column()
-            .width(`${Math.max(2, Math.min(100, this.vm.progressPct))}%`)
-            .height(2)
-            .backgroundColor(DARK.accent)
-        }
-        .width(120)
-        .height(2)
-        .backgroundColor(DARK.lineSubtle)
-        .borderRadius(1)
-        .clip(true)
-      }
-    }
-    .padding({ left: SPACE.l, right: SPACE.l, top: SPACE.m, bottom: SPACE.m })
-    .backgroundColor(DARK.bgRaised)
-    .border({ width: 1, color: DARK.lineStrong })
-    .borderRadius(RADIUS.control)
-    .alignItems(HorizontalAlign.Center)
-    .accessibilityText('显影中')
-  }
-
-  /**
-   * 画布不再自算尺寸：外层给它一个 `layoutWeight(1)` + 46% 上限的容器，
-   * 图片用 Contain 装进去（竖图不被裁），留的边与卡片同色。
-   */
-  build() {
-    Stack({ alignContent: Alignment.TopEnd }) {      if (this.pixmap !== null) {
-        Image(this.pixmap as image.PixelMap)
-          .width('100%')
-          .height('100%')
-          // Contain 而不是 Cover：竖图必须整幅可见（R-02.1），多出的部分留给底色。
-          .objectFit(ImageFit.Contain)
-          .interpolation(ImageInterpolation.High)
-          // 只在重建（SHOOT 层）时降透明度；重印时旧图原样留着，不闪白。
-          .opacity(this.vm.busy ? 0.4 : 1)
-          .animation({ duration: MOTION.quick, curve: Curve.EaseOut })
-          // v0.49.2：首帧替换占位缩略图时淡入（AGENTS §1.4：transition 必须配 animation）。
-          .transition(TransitionEffect.OPACITY.animation({ duration: 250, curve: pageCurve() }))
-      } else if (this.vm.renderState === 'failed') {
-        Column({ space: SPACE.m }) {
-          Text(explainError(this.vm.renderError).title)
-            .fontFamily(FONT_FAMILY)
-            .fontSize(TYPE.bodySize)
-            .fontColor(DARK.warnText)
-            .textAlign(TextAlign.Center)
-            .constraintSize({ maxWidth: 240 })
-          Text(explainError(this.vm.renderError).action)
-            .fontFamily(FONT_FAMILY)
-            .fontSize(TYPE.captionSize)
-            .fontColor(DARK.textTertiary)
-            .textAlign(TextAlign.Center)
-            .constraintSize({ maxWidth: 240 })
-          // 缺源图 / 项目已不存在时，项目本身没救，但不必让用户空手离开：
-          // 用内置样张（CC0）重新开一张，链路与首页空态完全一致。
-          Text('载入示例照片')
-            .fontFamily(FONT_FAMILY)
-            .fontSize(TYPE.captionSize)
-            .fontColor(DARK.textPrimary)
-            .height(44)
-            .padding({ left: SPACE.l, right: SPACE.l })
-            .borderRadius(RADIUS.control)
-            .border({ width: 1, color: DARK.lineStrong })
-            .backgroundColor(DARK.bgRaised)
-            .onClick(() => {
-              this.onLoadSample();
-            })
-            .accessibilityText('载入内置示例照片，CC0 免费素材')
-        }
-        .width('100%')
-        .height('100%')
-        .justifyContent(FlexAlign.Center)
-      } else if (this.vm.sourceThumbPath.length > 0) {
-        // v0.49.2 / P-F：引擎首帧到达前先显示项目缩略图（体感 3.5 s → ~0.3 s）。
-        // 模糊 + 压暗 + 半透明：明确是「底片轮廓」而不是成片，避免假成片错觉；
-        // 「显影中」进度仍由 `developingOverlay()`（判据 `vm.developingNow`）单独负责，
-        // 本分支不改变 loading 覆盖层语义，也不参与 `renderingLocked()`（那是 VM 状态，不是画布节点）。
-        Image(`file://${this.vm.sourceThumbPath}`)
-          .width('100%')
-          .height('100%')
-          .objectFit(ImageFit.Contain)
-          .interpolation(ImageInterpolation.Low)
-          .blur(8)
-          .opacity(0.45)
-          .transition(TransitionEffect.OPACITY.animation({ duration: 250, curve: pageCurve() }))
-      }
-      // 注：`open`（0–45%）不再单独画「读取照片」——显影两段共用**唯一**那处视觉，
-      //     它在 Stack 的末尾（`developingOverlay()`，判据同为 `vm.developingNow`）。
-      //     少一个「同一件事画两遍」的机会（v0.34.7 P0-A 的根因就是这种分叉）。
-
-      // 原图层：分屏时按像素对齐地只露出左侧 ratio 部分；按住对比时整幅盖住。
-      // 宽度必须用实测像素（stageW * ratio），不能用百分比——百分比会让 Image 按窄容器重新
-      // 做 Contain，原图会被缩小，与右侧成片错位。
-      if (this.pixmap !== null && this.originalPixmap !== null && !this.vm.developingNow) {
-        // v0.55.0 / N1：开边框时成片比原图多一圈片基，原图只铺在「画面区」上（`pic()`，引擎给的
-        // 片门四角）；片基那一圈左右两侧都是成片自己的边框，所以分割线划过时边框连续、画面对齐。
-        // 引擎是把画面**拉伸**进片门的，这里用 Fill 与它一致。边框关着（pictureRect 为 null）
-        // 走下面原封不动的旧分支。
-        if (this.comparing && this.vm.pictureRect !== null) {
-          Image(this.originalPixmap as image.PixelMap)
-            .width(this.pic().w)
-            .height(this.pic().h)
-            .objectFit(ImageFit.Fill)
-            .position({ x: this.pic().x, y: this.pic().y })
-            .rotate({ angle: this.pic().angle })
-            .transition(TransitionEffect.OPACITY.animation({ duration: 250 }))
-        } else if (this.comparing) {
-          Image(this.originalPixmap as image.PixelMap)
-            .width(this.alignW())
-            .height(this.alignH())
-            .objectFit(ImageFit.Cover)
-            .position({ x: (this.stageW - this.alignW()) / 2, y: (this.stageH - this.alignH()) / 2 })
-            .transition(TransitionEffect.OPACITY.animation({ duration: 250 }))
-        } else if (this.splitMode && this.stageW > 0 && this.vm.pictureRect !== null) {
-          Stack({ alignContent: Alignment.TopStart }) {
-            Image(this.originalPixmap as image.PixelMap)
-              .width(this.pic().w)
-              .height(this.pic().h)
-              .objectFit(ImageFit.Fill)
-              .interpolation(ImageInterpolation.High)
-              .position({ x: this.pic().x, y: this.pic().y })
-              .rotate({ angle: this.pic().angle })
-          }
-          .width(this.splitX())
-          .height(this.stageH)
-          .position({ x: 0, y: 0 })
-          .clip(true)
-        } else if (this.splitMode && this.stageW > 0) {
-          Stack({ alignContent: Alignment.TopStart }) {
-            // 原图与成片同矩形、同缩放：拖动分割线时画面是"被揭开/盖住"，不是"在滑"。
-            Image(this.originalPixmap as image.PixelMap)
-              .width(this.alignW())
-              .height(this.alignH())
-              .objectFit(ImageFit.Cover)
-              .interpolation(ImageInterpolation.High)
-              .position({ x: (this.stageW - this.alignW()) / 2, y: (this.stageH - this.alignH()) / 2 })
-          }
-          .width(this.splitX())
-          .height(this.stageH)
-          .position({ x: 0, y: 0 })
-          .clip(true)
-        }
-      }
-
-      // 分屏中线 + 两侧小标签（经理要求：原图在左、成品在右，各带一个小标签）。
-      // 显影期不画：旧帧正在被替换，画着分割线和「原图/成品」只会与「显影中」叠在一起。
-      if (this.splitMode && !this.comparing && !this.cropActive &&
-        this.pixmap !== null && this.originalPixmap !== null &&
-        this.stageW > 0 && !this.vm.developingNow) {
-        Text('原图')
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.microSize)
-          // token-exempt: 压在照片上
-          .fontColor('rgba(255,255,255,0.92)')
-          // token-exempt: 压在照片上
-          .backgroundColor('rgba(11,11,12,0.55)')
-          .borderRadius(3)
-          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-          .position({ x: 8, y: this.stageH - 24 })
-        Text('成品')
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.microSize)
-          // token-exempt: 压在照片上
-          .fontColor('rgba(255,255,255,0.92)')
-          // token-exempt: 压在照片上
-          .backgroundColor('rgba(11,11,12,0.55)')
-          .borderRadius(3)
-          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-          .position({ x: this.stageW - 44, y: this.stageH - 24 })
-
-        Column() {
-          Column()
-            .width(SPLIT_LINE_W)
-            .height(this.stageH)
-            // 参考 https://spektralab.app/zh/：分割线是细的、低对比的白线，
-            // 不是一条粗白杠（用户 2026-11-04 要求参照官方观感）。
-            // token-exempt: 压在照片上
-            .backgroundColor('rgba(255,255,255,0.72)')
-          // 抓握点：白色圆钮 + 一对外向 chevron（`<>`），停在竖直中线。
-          // 用户 2026-11-04 21:25 给了参考图标：白色实心圆、深色 `<>`、线穿过圆心。
-          Stack({ alignContent: Alignment.Center }) {
-            // ★ 2026-11 复审二：不再用 SymbolGlyph，也不用 Path 画。
-            //   ① `sys.symbol.chevron_left/right` 的字形包围盒左右留白不一样，塞进等宽容器
-            //      仍然「左箭离圆心远、右箭离圆心近」，怎么调 space 都不对称（用户两次指出）。
-            //   ② `Path().commands()` 在本机被按包围盒缩放，真机截图里只剩一个黑点。
-            //   现在用「去两条边的方块转 ±45°」拼 chevron：几何完全由我们决定，
-            //   两枚各装 8×8 等宽容器、Row 居中 → 关于圆心严格对称，与字体/符号表无关。
-            Row({ space: SPLIT_CHEV_GAP }) {
-              Stack() {
-                Column()
-                  .width(SPLIT_CHEV)
-                  .height(SPLIT_CHEV)
-                  // token-exempt: 压在照片上
-                  .border({ width: { left: SPLIT_CHEV_STROKE, top: SPLIT_CHEV_STROKE }, color: '#1C1C1E' })
-                  .rotate({ angle: -45 })
-              }
-              .width(8)
-              .height(8)
-              .alignContent(Alignment.Center)
-              Stack() {
-                Column()
-                  .width(SPLIT_CHEV)
-                  .height(SPLIT_CHEV)
-                  // token-exempt: 压在照片上
-                  .border({ width: { right: SPLIT_CHEV_STROKE, top: SPLIT_CHEV_STROKE }, color: '#1C1C1E' })
-                  .rotate({ angle: 45 })
-              }
-              .width(8)
-              .height(8)
-              .alignContent(Alignment.Center)
-            }
-          }
-          .width(SPLIT_KNOB)
-          .height(SPLIT_KNOB)
-          .borderRadius(SPLIT_KNOB / 2)
-          // token-exempt: 压在照片上
-          .backgroundColor('#F2F2F2')
-          // 圆钮中心 x = 分割线中心 x：线左边缘在 splitX − SPLIT_LINE_W/2，
-          // 圆钮左边缘相对线容器再左移 SPLIT_KNOB/2 − SPLIT_LINE_W/2。
-          .position({ x: -(SPLIT_KNOB / 2 - SPLIT_LINE_W / 2), y: this.stageH / 2 - SPLIT_KNOB / 2 })
-        }
-        .width(SPLIT_LINE_W)
-        .height(this.stageH)
-        .position({ x: this.splitX() - SPLIT_LINE_W / 2, y: 0 })
-
-        // 命中区铺满整幅画布（原来只有 44 宽，手指一离开就收不到手势 → "拖不动"）。
-        Row()
-          .width('100%')
-          .height(this.stageH)
-          .backgroundColor(Color.Transparent)
-          .position({ x: 0, y: 0 })
-          // Block：否则 click 会冒泡到根 Stack，点中线会同时"退分屏 + 进全屏"。
-          // ★ v0.54.0 审计 B1：Block 同时挡住祖先节点的手势——父 Stack 上的「长按看原图」与
-          //   「点照片进全屏」在分屏（默认开启）下都收不到。所以这一层**自己**接这两件事：
-          //   中线 ±40vp 内单击 = 退分屏，其余位置单击 = 全屏；长按任意处 = 看原图。
-          .hitTestBehavior(HitTestMode.Block)
-          .onClick((event: ClickEvent) => {
-            // event.x 是这个层的局部坐标（贴 x=0，等价画布局部坐标，vp）
-            // 拖动结束后 ArkUI 仍会补发一次 click：必须吞掉，否则"拖一下 = 顺手关掉分屏"。
-            if (this.dragMoved) return;
-            if (Math.abs(event.x - this.splitX()) <= 40) {
-              this.onSplitToggle();
-            } else {
-              this.onFullscreen();
-            }
-          })
-          .parallelGesture(
-            LongPressGesture({ repeat: false, duration: COMPARE_HOLD_MS })
-              .onAction(() => {
-                if (this.dragMoved) return;
-                this.onCompareStart();
-              })
-              .onActionEnd(() => {
-                this.onCompareEnd();
-              })
-              .onActionCancel(() => {
-                this.onCompareEnd();
-              })
-          )
-          .gesture(
-            PanGesture({ direction: PanDirection.Horizontal, distance: 1 })
-              .onActionStart((event: GestureEvent) => {
-                // 注意：fingerX 是屏幕坐标，splitX 是画布局部坐标，不能直接相减比较。
-                // 命中层已铺满整幅画布，所以"在照片上横滑"就等于拖分割线，不再做距离判定。
-                const g = this.fingerX(event);
-                this.dragActive = true;
-                this.dragLastX = g;
-              })
-              .onActionUpdate((event: GestureEvent) => {
-                if (this.stageW <= 0 || !this.dragActive) return;
-                // 增量法：线跟着手指走了多远就走多远（绝对映射会让"轻碰一下"直接跳过去，太灵敏）。
-                const x = this.fingerX(event);
-                if (!Number.isFinite(x)) return;
-                const dx = x - this.dragLastX;
-                this.dragLastX = x;
-                this.dragMoved = true;
-                this.onSplitRatio(splitFromDrag(this.splitRatio, dx, this.stageW));
-              })
-              .onActionEnd(() => {
-                // 拖动结束后 ArkUI 会补发 click，延时复位标记把那次 click 吞掉。
-                this.dragActive = false;
-                setTimeout(() => { this.dragMoved = false; }, 300);
-              })
-              .onActionCancel(() => {
-                this.dragActive = false;
-                setTimeout(() => { this.dragMoved = false; }, 300);
-              })
-          )
-      }
-
-      // ★ v0.34.7 P0-A：全页**唯一**的「显影中」视觉——注意它是 Stack 的**最后一个**子节点
-      //   （所有上层画完才画它），否则分屏中线/圆钮会盖在它上面（2026-11-06 实测：46% 时
-      //   「显影中」三个字被白色圆钮压掉一半，看起来就像「文字被另一层压暗」）。
-      //   判据与页面锁**同一个** `vm.developingNow`（排队期 + open + render），视觉与锁不可能再错位。
-      //   hitTestBehavior 透明：不抢照片区的手势，显影期的「不许动」由页面级的渲染锁负责（FR-102）。
-      if (this.vm.developingNow) {
-        Column() {
-          this.developingOverlay()
-        }
-        .width('100%')
-        .height('100%')
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center)
-        .hitTestBehavior(HitTestMode.Transparent)
-      }
-
-    }
-    .width('100%')
-    .height('100%')
-    .clip(true)
-    // 记录实测尺寸：分屏的原图裁剪依赖像素宽度（见上面的注释）。
-    .onAreaChange((_old: Area, area: Area) => {
-      this.stageW = Number(area.width);
-      this.stageH = Number(area.height);
-    })
-    // 整块画布就是全屏热区（不必瞄准角落）；长按 300 ms 看原图（M4-1），两者不冲突。
-    .onClick(() => {
-      this.onFullscreen();
-    })
-    .gesture(
-      LongPressGesture({ repeat: false, duration: COMPARE_HOLD_MS })
-        .onAction(() => {
-          this.onCompareStart();
-        })
-        .onActionEnd(() => {
-          this.onCompareEnd();
-        })
-        .onActionCancel(() => {
-          this.onCompareEnd();
-        })
-    )
-    // 底色用 bgBase：和页面同色，Contain 留的边不会变成两块深浅不一的板。
-    .backgroundColor(DARK.bgBase)
-    .borderRadius(12)
-  }
-}
 
 /** 路由参数：首页点卡片进来时带 `projectId`（无参 = 旧路径，走内置样张）。 */
 interface EditorParams {
@@ -1063,8 +546,6 @@ struct S2Editor {
   @Local hslAttr: number = 0;
   /** v0.59.17 / G6：平衡组的属性段控下标（0 色相 / 1 饱和 / 2 明暗）。 */
   @Local balanceAttr: number = 0;
-  /** v0.46.0：背印内联二级参数（0 开关 / 1 格式 / 2 位置 / 3 字号 / 4 亮度）。 */
-  @Local imprintSub: number = 1;
   /**
    * v0.45.1 / FR-131：参数区收起态摘要的缓存。
    * ★ 为什么不直接在 Text 里调 `curveSummaryText()`：ArkUI 的 @Builder 子树在弹层开关时
@@ -1107,20 +588,9 @@ struct S2Editor {
   private previewTimer: number = -1;
   private previewArmed: boolean = false;
   @Local exportMenu: boolean = false;
-  /** MA-1：分享按钮的同步闸门（非状态，不参与绘制）。 */
-  private shareBusy: boolean = false;
-  @Local exportMode: number = 0;
-  /** v0.34.5 / FR-103：16bit TIFF 的色彩标签（默认线性 = v0.34.4 的行为）。
-   *  选中即写 preferences 的 `di_tagging`，关面板 / 重启都保留，下次导出生效。 */
-  @Local private diTagging: DiTagMode = 'linear';
   /** 导出进行中：盖一层不可穿透的进度层，期间不许做任何操作（用户 2026-11-03 21:18）。 */
   @Local exporting: boolean = false;
-  /** v0.57.1：导出轮次。旧轮的 finally 只能收自己那轮的遮罩，不能拆掉新导出的。 */
-  private exportRunId: number = 0;
-  /** v0.56.6：用户在遮罩上按了「取消」——回来后不要再弹「已取消保存」（那是系统 picker 取消的文案）。 */
-  @Local exportCanceledByUser: boolean = false;
-  @Local exportElapsed: number = 0;
-  private exportTimer: number = -1;
+  private exportFlow: ExportFlowState = new ExportFlowState();
   /** 全屏查看态（R-02.2）：只盖一层黑底 Contain，不动 VM、不重渲染。 */
   @Local fullscreen: boolean = false;
   /** 照片可用框（vp）：由 photoStage 的 onAreaChange 写入，用来算 Contain 尺寸。 */
@@ -1136,11 +606,9 @@ struct S2Editor {
     if (f === undefined || f.length === 0) return NaN;
     return Number(f[0].localX);
   }
-  /** 全屏里那行「点按退出」，3 s 后淡出。 */
-  @Local hintVisible: boolean = true;
   /** 全屏用的 PixelMap 就是 VM 缓存那一份（同一对象，不重新解码）。 */
   @Local fullPixmap: image.PixelMap | null = null;
-  private hintTimer: number = -1;
+  private fsState: FullscreenState = new FullscreenState();
   // 新手教程：本页只渲染编辑器步骤；照片区矩形由 photoStage 的 onAreaChange 实测。
   @Local private tourOn: boolean = false;
   @Local private tourPhotoRect: TourRect | null = null;
@@ -1148,29 +616,10 @@ struct S2Editor {
   @Local private tourH: number = 780;
   private tourTimer: number = -1;
 
-  /** 全屏手势态：zoom 是总倍率，offset 是平移（vp，相对居中位置）。 */
   @Local enterFade: number = 1;
   private enterFadeTimer: number = -1;
-  @Local zoom: number = FS_MIN_SCALE;
-  @Local offsetX: number = 0;
-  @Local offsetY: number = 0;
-  /** 手势起始快照：捏合/拖动都按「起点 + 增量」算，避免累积误差。 */
-  private baseScale: number = FS_MIN_SCALE;
-  private baseOffsetX: number = 0;
-  private baseOffsetY: number = 0;
-  /** 全屏层的实际尺寸（vp），由 onAreaChange 写入；边界按它算。 */
-  private stageW: number = 0;
-  private stageH: number = 0;
   /** v0.46.3：参数区可用内容宽（vp），HSL 标题行据此决定是否让位状态提示。 */
   private contentW: number = 360;
-  /** 原图像素尺寸（px）：Contain 下先算实际显示尺寸，再乘 scale 才是可拖动范围。 */
-  private imgW: number = 0;
-  private imgH: number = 0;
-  /** 捏合进行中 / 刚结束：onClick 判它，避免缩放后补发的 click 把全屏关掉。 */
-  private gestureActive: boolean = false;
-  private gestureTimer: number = -1;
-  /** 单指拖动是否生效（只有 zoom > 1 才接管，1× 时留给单击退出）。 */
-  private panActive: boolean = false;
   /** 对比模式（M4-1）：按住画布或按住「对比」就看原图。 */
   @Local comparing: boolean = false;
   /** 分屏对比（经理 2026-11-04）：左原图、右成品，默认开；点中线切到单张成品。 */
@@ -1232,7 +681,7 @@ struct S2Editor {
     // 卡片行的显示集合/顺序来自「市场 › 材料配置」；进编辑器先把它灌进 AppStorage。
     warmUp(getContext(this) as common.UIAbilityContext);
     // v0.34.5 / FR-103：上次选的 TIFF 色彩标签（没存过 = linear）。
-    this.diTagging = loadDiTagging(getContext(this) as common.UIAbilityContext);
+    this.exportFlow.init(getContext(this) as common.UIAbilityContext);
     this.openProject();
     // 教程从首页「用示例照片开始」进来时，等转场与首帧落定再挂浮层。
     this.scheduleTour();
@@ -1482,8 +931,8 @@ struct S2Editor {
       return true;
     }
     if (this.fullscreen) {
-      if (this.isZoomed()) {
-        this.resetZoom(true);
+      if (this.fsState.isZoomed()) {
+        this.fsState.resetZoom(true);
         return true;
       }
       this.exitFullscreen();
@@ -1582,14 +1031,7 @@ struct S2Editor {
       this.wbTimer = -1;
     }
     this.wbSeq++;
-    if (this.hintTimer >= 0) {
-      clearTimeout(this.hintTimer);
-      this.hintTimer = -1;
-    }
-    if (this.gestureTimer >= 0) {
-      clearTimeout(this.gestureTimer);
-      this.gestureTimer = -1;
-    }
+    this.fsState.clearTimers();
   }
 
   /** 页面销毁兜底：导出定时器必须停，否则 interval 会一直 mutate 已销毁组件。 */
@@ -1616,7 +1058,7 @@ struct S2Editor {
     // v0.54.0 审计 B7：正常返回时 finishLeave 已经关过会话。再关一次会 jobSeq++ 并释放帧，
     // 若下一个编辑器实例已经 beginOpen（A → 首页 → 快速进 B），就把 B 的任务作废了。
     if (!this.leaving) this.vm.closeSession().catch(() => {});
-    this.endExportClock();
+    this.exportFlow.dispose((v: boolean) => { this.exporting = v; });
   }
 
   /** 进全屏：不重建像素图，滚动位置和 Tab 都在组件树里原样保留。 */
@@ -1628,9 +1070,7 @@ struct S2Editor {
       return;
     }
     this.fullPixmap = this.vm.getPixelMap();
-    this.ensureStageSize();
-    this.readImageSize();
-    this.resetZoom(false);
+    this.fsState.prepareEnter(this.fullPixmap);
     // ★ 审核驳回第 2 条（2026-11-18）：这里原来是裸的 `this.fullscreen = true`。
     //   全屏层虽然写了 `.transition(OPACITY.animation(...))`，但**没有动画上下文就不会播**，
     //   实测只有系统栏收起那段（11 帧 / 159ms），放大本身是瞬显的。
@@ -1642,29 +1082,10 @@ struct S2Editor {
     // 真隐藏两条系统栏：这是全工程唯一「内容就是照片」的界面（同 GlintPlayer 只在自绘播放页藏栏）。
     logBars('enter → hide bars');
     applySystemBarsOf(getContext(this) as common.UIAbilityContext, true);
-    this.hintVisible = true;
-    if (this.hintTimer >= 0) clearTimeout(this.hintTimer);
-    this.hintTimer = setTimeout(() => {
-      this.hintTimer = -1;
-      animateTo({ duration: MOTION.settle, curve: Curve.EaseOut }, () => {
-        this.hintVisible = false;
-      });
-    }, 3000);
   }
 
   private exitFullscreen(): void {
-    if (this.hintTimer >= 0) {
-      clearTimeout(this.hintTimer);
-      this.hintTimer = -1;
-    }
-    if (this.gestureTimer >= 0) {
-      clearTimeout(this.gestureTimer);
-      this.gestureTimer = -1;
-    }
-    this.gestureActive = false;
-    this.panActive = false;
-    // 退出时复位：下次进来（或换图）不会带着上一次的缩放和偏移。
-    this.resetZoom(false);
+    this.fsState.prepareExit();
     // 与进场同一个时长：删除节点同样要有动画上下文（见 enterFullscreen 注释）。
     console.info(`[MOTION] fullscreen exit start t=${Date.now()}`);
     animateTo({ duration: FS_FADE_MS, curve: pageCurve() }, () => {
@@ -1673,205 +1094,6 @@ struct S2Editor {
     // 退出恢复成**用户设置的那一态**：设置里开着「沉浸全屏」就继续藏，不能无条件把栏显出来。
     logBars('exit → restore bars');
     restoreSystemBarsOf(getContext(this) as common.UIAbilityContext);
-    this.hintVisible = true;
-  }
-
-  // ── 全屏手势（缩放 / 双击 / 拖动 / 回弹）───────────────────────────────
-
-  private isZoomed(): boolean {
-    return this.zoom > FS_ZOOMED || Math.abs(this.offsetX) > 0.5 || Math.abs(this.offsetY) > 0.5;
-  }
-
-  /** 复位到 1× 居中；animated 时用 180ms EaseOut 过渡（不用 spring）。 */
-  private resetZoom(animated: boolean): void {
-    if (!animated) {
-      this.zoom = FS_MIN_SCALE;
-      this.offsetX = 0;
-      this.offsetY = 0;
-      return;
-    }
-    animateTo({ duration: FS_DOUBLE_MS, curve: Curve.EaseOut }, () => {
-      this.zoom = FS_MIN_SCALE;
-      this.offsetX = 0;
-      this.offsetY = 0;
-    });
-  }
-
-  /** 右下角倍率钮：1× ↔ 2.5×（拖不动屏幕的用户也能放大）。 */
-  private toggleZoom(): void {
-    if (this.isZoomed()) {
-      this.resetZoom(true);
-      return;
-    }
-    animateTo({ duration: FS_DOUBLE_MS, curve: Curve.EaseOut }, () => {
-      this.zoom = FS_DOUBLE_SCALE;
-      this.offsetX = 0;
-      this.offsetY = 0;
-    });
-  }
-
-  /** 标记「刚有手势结束」：这段时间内的 click 不当成单击退出。 */
-  private suppressTap(): void {
-    this.gestureActive = true;
-    if (this.gestureTimer >= 0) clearTimeout(this.gestureTimer);
-    this.gestureTimer = setTimeout(() => {
-      this.gestureTimer = -1;
-      this.gestureActive = false;
-    }, FS_GESTURE_QUIET_MS);
-  }
-
-  /** 全屏单击：只在 1× 且没有手势刚结束时退出（放大后单击是误触）。 */
-  private onFullscreenTap(): void {
-    if (this.gestureActive || this.panActive) return;
-    if (this.isZoomed()) return;
-    this.exitFullscreen();
-  }
-
-  private onDoubleTap(event: GestureEvent): void {
-    if (event.fingerList.length === 0) return;
-    const localX = event.fingerList[0].localX;
-    const localY = event.fingerList[0].localY;
-    if (this.isZoomed()) {
-      this.resetZoom(true);
-      return;
-    }
-    // 以点击位置为锚点：锚点相对画面中心的位移，按倍率反向补偿。
-    this.ensureStageSize();
-    const anchorX = localX - this.stageW / 2;
-    const anchorY = localY - this.stageH / 2;
-    const k = FS_DOUBLE_SCALE / this.zoom;
-    const nextX = this.offsetX + (anchorX - this.offsetX) * (1 - k);
-    const nextY = this.offsetY + (anchorY - this.offsetY) * (1 - k);
-    // 边界按目标倍率算，不能按当前倍率算。
-    const maxX = this.maxOffsetX(FS_DOUBLE_SCALE);
-    const maxY = this.maxOffsetY(FS_DOUBLE_SCALE);
-    animateTo({ duration: FS_DOUBLE_MS, curve: Curve.EaseOut }, () => {
-      this.zoom = FS_DOUBLE_SCALE;
-      this.offsetX = Math.min(maxX, Math.max(-maxX, nextX));
-      this.offsetY = Math.min(maxY, Math.max(-maxY, nextY));
-    });
-  }
-
-  private onPinchStart(): void {
-    this.suppressTap();
-    this.baseScale = this.zoom;
-    this.baseOffsetX = this.offsetX;
-    this.baseOffsetY = this.offsetY;
-  }
-
-  /**
-   * 捏合更新：以两指中心为锚点。
-   * 画面上某点相对中心的位移 d，屏幕位置 = d * scale + offset；
-   * 要让锚点不动，k = 新/旧倍率时 offset' = offset + (anchor - offset) * (1 - k)。
-   */
-  private onPinchUpdate(event: GestureEvent): void {
-    const next = Math.min(FS_MAX_SCALE, Math.max(FS_MIN_SCALE, this.baseScale * event.scale));
-    const k = next / this.baseScale;
-    this.ensureStageSize();
-    const anchorX = event.pinchCenterX - this.stageW / 2;
-    const anchorY = event.pinchCenterY - this.stageH / 2;
-    this.zoom = next;
-    this.offsetX = this.clampOffsetX(this.baseOffsetX + (anchorX - this.baseOffsetX) * (1 - k), FS_OVERSHOOT);
-    this.offsetY = this.clampOffsetY(this.baseOffsetY + (anchorY - this.baseOffsetY) * (1 - k), FS_OVERSHOOT);
-  }
-
-  private onPinchEnd(): void {
-    // 松手把越界部分弹回边界内；quiet 窗口让补发的 click 失效。
-    this.settleOffsets();
-    this.suppressTap();
-  }
-
-  private onPanStart(): void {
-    // 1× 时不接管拖动：否则会和单击退出抢手势。
-    this.panActive = this.isZoomed();
-    this.baseOffsetX = this.offsetX;
-    this.baseOffsetY = this.offsetY;
-  }
-
-  private onPanUpdate(event: GestureEvent): void {
-    if (!this.panActive) return;
-    this.offsetX = this.clampOffsetX(this.baseOffsetX + event.offsetX, FS_OVERSHOOT);
-    this.offsetY = this.clampOffsetY(this.baseOffsetY + event.offsetY, FS_OVERSHOOT);
-  }
-
-  private onPanEnd(): void {
-    if (!this.panActive) return;
-    this.panActive = false;
-    this.settleOffsets();
-  }
-
-  /** 回弹到合法边界内（200ms EaseOut；已经在内就不动，避免无意义动画）。 */
-  private settleOffsets(): void {
-    const targetX = this.clampOffsetX(this.offsetX, 0);
-    const targetY = this.clampOffsetY(this.offsetY, 0);
-    if (targetX === this.offsetX && targetY === this.offsetY) return;
-    animateTo({ duration: FS_SETTLE_MS, curve: Curve.EaseOut }, () => {
-      this.offsetX = targetX;
-      this.offsetY = targetY;
-    });
-  }
-
-  /** 图片在 Contain 下的实际显示尺寸（未缩放）；取不到像素尺寸时退回整屏。 */
-  private containScale(): number {
-    if (this.imgW <= 0 || this.imgH <= 0 || this.stageW <= 0 || this.stageH <= 0) return 0;
-    return Math.min(this.stageW / this.imgW, this.stageH / this.imgH);
-  }
-
-  private fitWidth(): number {
-    const k = this.containScale();
-    return k > 0 ? this.imgW * k : this.stageW;
-  }
-
-  private fitHeight(): number {
-    const k = this.containScale();
-    return k > 0 ? this.imgH * k : this.stageH;
-  }
-
-  /** 某倍率下允许的最大平移量：放大后的显示尺寸超出画面的那一半。 */
-  private maxOffsetX(scale: number): number {
-    if (this.stageW <= 0) return 0;
-    return Math.max(0, (this.fitWidth() * scale - this.stageW) / 2);
-  }
-
-  private maxOffsetY(scale: number): number {
-    if (this.stageH <= 0) return 0;
-    return Math.max(0, (this.fitHeight() * scale - this.stageH) / 2);
-  }
-
-  private clampOffsetX(value: number, slack: number): number {
-    const max = this.maxOffsetX(this.zoom) + slack;
-    return Math.min(max, Math.max(-max, value));
-  }
-
-  private clampOffsetY(value: number, slack: number): number {
-    const max = this.maxOffsetY(this.zoom) + slack;
-    return Math.min(max, Math.max(-max, value));
-  }
-
-  /** onAreaChange 还没跑过时按屏幕尺寸估一个（vp），保证第一次手势的边界不是 0。 */
-  private ensureStageSize(): void {
-    if (this.stageW > 0 && this.stageH > 0) return;
-    try {
-      const screen = display.getDefaultDisplaySync();
-      this.stageW = px2vp(screen.width);
-      this.stageH = px2vp(screen.height);
-    } catch (error) {
-      this.stageW = 360;
-      this.stageH = 780;
-    }
-  }
-
-  private readImageSize(): void {
-    this.imgW = 0;
-    this.imgH = 0;
-    if (this.fullPixmap === null) return;
-    try {
-      const info = this.fullPixmap.getImageInfoSync();
-      this.imgW = info.size.width;
-      this.imgH = info.size.height;
-    } catch (error) {
-      // 拿不到像素尺寸：边界按整屏算（fitWidth 会退回 stageW）。
-    }
   }
 
   /** 图库 URI / 项目内文件路径 → ArrayBuffer。 */
@@ -2182,11 +1404,8 @@ struct S2Editor {
     if (!this.fullscreen) return;
     const next = this.vm.getPixelMap();
     if (next === null || next === this.fullPixmap) return;
-    const oldW = this.imgW;
-    const oldH = this.imgH;
     this.fullPixmap = next;
-    this.readImageSize();
-    if (this.imgW !== oldW || this.imgH !== oldH) this.resetZoom(false);
+    this.fsState.syncFrame(next);
   }
 
   /**
@@ -2557,7 +1776,7 @@ struct S2Editor {
    */
   /** 缩略图带左半宽度：用它自己实测的宽度算，保证带上那条琥珀线与照片中线重合。 */
   splitBarLeft(): number {
-    return barLeftWidth(this.splitBarW > 0 ? this.splitBarW : this.stageW, this.splitRatio);
+    return barLeftWidth(this.splitBarW > 0 ? this.splitBarW : this.fsState.stageW, this.splitRatio);
   }
 
   /**
@@ -2565,7 +1784,7 @@ struct S2Editor {
    * 边框关（`pictureRect` 为 null）返回 null ⇒ `splitBar()` 走原来左右两半各自 Cover 的分支。
    */
   private splitBarLay(): SplitBarLayout | null {
-    const w = this.splitBarW > 0 ? this.splitBarW : this.stageW;
+    const w = this.splitBarW > 0 ? this.splitBarW : this.fsState.stageW;
     return splitBarLayout(w, SPLIT_BAR_H, this.vm.width, this.vm.height, this.vm.pictureRect);
   }
 
@@ -3938,105 +3157,20 @@ struct S2Editor {
    */
   @Builder
   fullscreenLayer() {
-    Stack({ alignContent: Alignment.Top }) {
-      Column() {
-        if (this.fullPixmap !== null) {
-          Image(this.fullPixmap as image.PixelMap)
-            .width('100%')
-            .height('100%')
-            .objectFit(ImageFit.Contain)
-            .interpolation(ImageInterpolation.High)
-            .scale({ x: this.zoom, y: this.zoom })
+    Column() {
+      FullscreenViewer({
+        pixmap: this.fullPixmap,
+        state: this.fsState,
+        onExit: () => {
+          this.exitFullscreen();
         }
-      }
-      .width('100%')
-      .height('100%')
-      .translate({ x: this.offsetX, y: this.offsetY })
-
-      if (this.hintVisible) {
-        Text('点按退出')
-          .fontSize(TYPE.microSize)
-          .fontColor(DARK.overlayTextDim)
-          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-          .backgroundColor(DARK.overlay)
-          .borderRadius(4)
-          .margin({ top: SPACE.l })
-          .transition(TransitionEffect.OPACITY.animation({ duration: 250, curve: pageCurve() }))
-      }
-
-      // 无障碍替代路径（WCAG 2.2 Dragging Movements / 设计文档 §12）：
-      // 32vp 圆钮在 1× / 2.5× 之间切换，不能做手势的用户也能放大。
-      Text(this.isZoomed() ? '1×' : '2.5×')
-        .fontSize(TYPE.microSize)
-        .fontColor(DARK.overlayTextDim)
-        .fontFamily(FONT_TABULAR)
-        .textAlign(TextAlign.Center)
-        .width(FS_BUTTON)
-        .height(FS_BUTTON)
-        .borderRadius(FS_BUTTON / 2)
-        .backgroundColor(DARK.overlay)
-        .border({ width: RADIUS.hairline, color: DARK.overlayTextDim })
-        .accessibilityText(this.isZoomed() ? '缩小到原始大小' : '放大到 2.5 倍')
-        .position({
-          x: Math.max(0, this.stageW - FS_BUTTON - SPACE.l),
-          y: Math.max(0, this.stageH - FS_BUTTON - SPACE.l)
-        })
-        .onClick((event: ClickEvent) => {
-          // 不能穿透成全屏单击退出（先压 click，再切倍率）。
-          this.suppressTap();
-          this.toggleZoom();
-        })
+      })
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(DARK.stage)
     // 全屏层也是「全屏页面级」切换：不能单帧冒出/消失。纯淡入淡出 + 字面量时长（≥200ms）。
     // v0.59.21：`pageMotionDuration()`（手机上 220）→ 字面量 300，见 FS_FADE_MS 注释。
     .transition(TransitionEffect.OPACITY.animation({ duration: FS_FADE_MS, curve: pageCurve() }))
-    .accessibilityText('全屏查看，双指缩放，双击放大，单击退出')
-    .onAreaChange((_old: Area, now: Area) => {
-      const w = Number(now.width);
-      const h = Number(now.height);
-      if (Number.isFinite(w) && w > 0) this.stageW = w;
-      if (Number.isFinite(h) && h > 0) this.stageH = h;
-    })
-    .gesture(
-      GestureGroup(GestureMode.Exclusive,
-        TapGesture({ count: 2 })
-          .onAction((event: GestureEvent) => {
-            this.onDoubleTap(event);
-          }),
-        PinchGesture({ fingers: 2 })
-          .onActionStart(() => {
-            this.onPinchStart();
-          })
-          .onActionUpdate((event: GestureEvent) => {
-            this.onPinchUpdate(event);
-          })
-          .onActionEnd(() => {
-            this.onPinchEnd();
-          })
-          .onActionCancel(() => {
-            this.onPinchEnd();
-          }),
-        PanGesture({ fingers: 1, distance: 5 })
-          .onActionStart(() => {
-            this.onPanStart();
-          })
-          .onActionUpdate((event: GestureEvent) => {
-            this.onPanUpdate(event);
-          })
-          .onActionEnd(() => {
-            this.onPanEnd();
-          })
-          .onActionCancel(() => {
-            this.onPanEnd();
-          })
-      )
-    )
-    .onClick(() => {
-      this.onFullscreenTap();
-    })
   }
 
   // 页面级转场：纯淡入淡出（审核禁位移切换），时长/曲线只在 components/motion.ets 一处。
@@ -4886,180 +4020,6 @@ struct S2Editor {
     this.deckChip = labels.length > 0 ? chipKeyOf(labels[0]) : '';
   }
 
-  private exportModes(): string[] {
-    // 后两项是 v0.17.0 / FR-15 的数字中间片：不走图库（见 runDIExport），
-    // 文案按 PRD 要求写明「线性、无 ICC」。
-    return ['分享 · 3400 长边', '原尺寸 · 最多 12 MP', '高像素 · 24 MP',
-      `16bit TIFF（${this.diTagging === 'display' ? '显示参考' : '线性'}，无 ICC）`,
-      'DNG（线性，16bit）',
-      '3D LUT（.cube, 33³）'];
-  }
-
-  /** 前三项是 JPG 档位；>=3 是 FR-15 的 DI / LUT 导出。 */
-  private diMode(): boolean {
-    return this.exportMode >= 3;
-  }
-
-  private exportTier(): ExportTier {
-    return this.exportMode === 0 ? 'preview' : (this.exportMode === 1 ? 'full' : '24mp');
-  }
-
-  private exportLabel(): string {
-    return this.exportModes()[this.exportMode];
-  }
-
-  /** v0.34.5 / FR-103：点选色彩标签 → 记内存 + 写 `di_tagging`（下次导出/重启都生效）。 */
-  private pickDiTagging(mode: DiTagMode): void {
-    this.diTagging = mode;
-    saveDiTagging(getContext(this) as common.UIAbilityContext, mode);
-  }
-
-  /**
-   * 保存到图库：**必须在 SaveButton 的点击回调里**建资产 + 开 fd（临时授权只覆盖那一小段时间），
-   * 之后再跑几秒到十几秒的渲染。顺序反了就拿不到授权、最后什么都没存（用户 21:18 反馈的现象）。
-   */
-  private async runExportMode(): Promise<void> {
-    // FR-15 的两项不是图库导出：没有 SaveButton 的临时授权，也没有 fd。
-    if (this.diMode()) {
-      await this.runDIExport();
-      return;
-    }
-    // 重入保护：双击 / 两指同时点 SaveButton 时，第二次点击会再建一个图库资产，
-    // 而 VM 的 exportJpeg 会因 `running` 直接返回 → 相册多一条 0 字节空图、多占一个 fd。
-    // 更糟的是第二次的 finally 会把 exporting 置 false，让第一次的遮罩中途消失。
-    if (this.exporting || this.vm.exportState === 'running') return;
-    if (this.vm.isExportJobBusy()) {
-      promptAction.showToast({ message: '上一次导出正在收尾，请稍候' });
-      return;
-    }
-    this.exporting = true;   // 抢在 await 之前占坑：否则双击时两次调用都能通过守卫
-    this.exportCanceledByUser = false;
-    const tier = this.exportTier();
-    const context = getContext(this) as common.UIAbilityContext;
-    const logPath = this.vm.logPath.length > 0 ? this.vm.logPath : `${context.filesDir}/latent.log`;
-    this.exportMenu = false;
-    // 此刻正处在 SaveButton 带来的临时授权窗口里，是唯一能删掉「上次失败留下的空条目」的时机。
-    // 放在渲染之前：一次授权窗口里先把旧账清掉，再建新资产。
-    await cleanupPendingAssets(context, logPath).catch(() => {});
-    // cleanup 也是一次 await：这个窗口里的取消不能被吞掉。
-    if (this.exportCanceledByUser) return;
-    const run = this.beginExportClock();
-    try {
-      const gallery: GalleryTarget | null = await reserveGalleryAsset(
-        context, galleryAssetTitle(this.vm.film.id), logPath);
-      if (gallery === null) {
-        promptAction.showToast({ message: '图库不可用，保存时由你选择位置' });
-      }
-      // v0.56.6：`reserveGalleryAsset` 是一次 await —— 用户可能在这个窗口里按「取消」。
-      // 那时 VM 还没进 running，`cancelExport()` 是空操作，所以必须在这里自己收口：
-      // 关掉刚 reserve 的 fd、直接返回，别让导出在没有遮罩的情况下继续跑。
-      if (this.exportCanceledByUser) {
-        if (gallery !== null) await abandonGalleryAsset(context, gallery, logPath);
-        return;
-      }
-      await this.vm.exportJpeg(tier, gallery);
-      if (this.vm.exportState === 'done') {
-        // 图库授权没拿到时必须说清楚「位置是你选的」，否则用户不知道文件去哪了。
-        const inGallery: boolean = this.vm.exportVia === 'gallery';
-        promptAction.showToast({
-          message: inGallery ? `已保存到相册 · ${this.vm.exportName}` : `已由你选择位置保存 · ${this.vm.exportName}`
-        });
-      } else if (this.vm.exportState === 'canceled') {
-        // v0.56.6：用户在遮罩上按「取消」已经收层静默返回；「已取消保存」只属于系统 picker 取消。
-        if (!this.exportCanceledByUser) promptAction.showToast({ message: '已取消保存' });
-      } else if (this.vm.exportState === 'failed') {
-        promptAction.showToast({ message: `导出失败：${this.vm.exportError}` });
-      }
-    } finally {
-      this.endExportClock(run);
-    }
-  }
-
-  /**
-   * FR-15：导出 16bit TIFF / 3D LUT。
-   *
-   * **不走图库**：相册会把它们当普通图片去缩略，而 DI 是给调色软件吃的对数码文件、
-   * `.cube` 根本不是图。两者都先落应用内 staging，再调官方保存选择器由用户选位置；
-   * 取消就什么都不留。所以这个入口不需要 `SaveButton` 的一次性授权（那是图库专用的）。
-   */
-  private async runDIExport(): Promise<void> {
-    // 与 JPG 路径同一条重入保护（v0.32.0 加上 VM 侧的 running 状态：
-    // 页面重建后 this.exporting 会归 false，而 VM 的导出任务可能还在跑）。
-    if (this.exporting || this.vm.exportState === 'running') return;
-    if (this.vm.isExportJobBusy()) {
-      promptAction.showToast({ message: '上一次导出正在收尾，请稍候' });
-      return;
-    }
-    this.exporting = true;   // 抢在 await 之前占坑，与 JPG 路径同一条重入保护
-    this.exportCanceledByUser = false;
-    const context = getContext(this) as common.UIAbilityContext;
-    const logPath = this.vm.logPath.length > 0 ? this.vm.logPath : `${context.filesDir}/latent.log`;
-    this.exportMenu = false;
-    const run = this.beginExportClock();
-    try {
-      if (this.exportMode === 3) {
-        await this.vm.exportDI();
-      } else if (this.exportMode === 4) {
-        // G7：线性 DNG（Cineon 解码回线性光，未压缩 16bit LinearRaw）。
-        await this.vm.exportDNG();
-      } else {
-        await this.vm.exportLUT();
-      }
-      if (this.vm.exportState === 'done') {
-        // 图库成功 → 相册；图库失败 → 用户在 picker 里选的位置。
-        if (this.exportMode === 3) {
-          promptAction.showToast({
-            message: this.vm.exportVia === 'gallery'
-              ? `已保存到相册 · ${this.vm.exportName}`
-              : `已由你选择位置保存 · ${this.vm.exportName}`
-          });
-        } else {
-          promptAction.showToast({ message: `已由你选择位置保存 · ${this.vm.exportName}` });
-        }
-        LogService.append(logPath, 'export',
-          `DI/LUT saved mode=${this.exportMode} via=${this.vm.exportVia} ` +
-          `path=${this.vm.exportPath.length > 0 ? this.vm.exportPath : '-'} ` +
-          `uri=${this.vm.shareUri.length > 0 ? this.vm.shareUri : '-'}`);
-      } else if (this.vm.exportState === 'canceled') {
-        // v0.56.6：用户按「取消」已收层静默返回；「已取消保存」只属于系统 picker 取消。
-        if (!this.exportCanceledByUser) promptAction.showToast({ message: '已取消保存' });
-      } else if (this.vm.exportState === 'failed') {
-        promptAction.showToast({ message: `导出失败：${this.vm.exportError}` });
-      }
-    } finally {
-      this.endExportClock(run);
-    }
-  }
-
-  private beginExportClock(): number {
-    const run = ++this.exportRunId;
-    this.exporting = true;
-    this.exportElapsed = 0;
-    if (this.exportTimer >= 0) clearInterval(this.exportTimer);
-    this.exportTimer = setInterval(() => { this.exportElapsed = this.exportElapsed + 1; }, 1000);
-    return run;
-  }
-
-  private endExportClock(run: number = 0): void {
-    if (run !== 0 && run !== this.exportRunId) return;
-    if (this.exportTimer >= 0) { clearInterval(this.exportTimer); this.exportTimer = -1; }
-    this.exporting = false;
-  }
-
-  /**
-   * v0.56.6：导出遮罩上的「取消」。即刻收遮罩；在途任务由 `exportSeq` 守卫作废，
-   * 落盘链在「进相册/picker 之前」查到取消后删 staging、不再弹系统保存选择器
-   * （见 exportService 各 `isCanceled` 检查点与 EditorVM#cancelExport 注释）。
-   */
-  private cancelExportNow(): void {
-    if (!this.exporting) return;
-    this.exportCanceledByUser = true;
-    this.vm.cancelExport();
-    const run = this.exportRunId;
-    this.endExportClock(run);
-    this.exportRunId++;   // 作废这一轮 run：旧 run 的 finally 不得再收新导出的遮罩
-  }
-
   /** 胶片卡片行（tab0）：占满整个底部操作区，卡片垂直居中，保证与其它 tab 等总高。 */
   @Builder
   filmCards() {
@@ -5353,13 +4313,25 @@ struct S2Editor {
   paramDeck() {
     Column({ space: this.deckGap() }) {
       this.paramTitle()
-      Row() {
-        this.deckContent()
+      if (this.activeTab === 2 && this.deckChip === CHIP_IMPRINT) {
+        ImprintDeckPanel({
+          vm: this.vm,
+          onOpenModal: () => {
+            this.fadeLayer(() => {
+              this.imprintOpen = true;
+            });
+          },
+          tapAllowed: (key: string): boolean => this.tapAllowed(key)
+        })
+      } else {
+        Row() {
+          this.deckContent()
+        }
+        .width('100%')
+        .height(this.deckSlotH())
+        .justifyContent(FlexAlign.Center)
+        this.deckSecondRow()
       }
-      .width('100%')
-      .height(this.deckSlotH())
-      .justifyContent(FlexAlign.Center)
-      this.deckSecondRow()
       this.deckFirstRow()
     }
     .width('100%')
@@ -5405,8 +4377,6 @@ struct S2Editor {
           this.rotateAngleRow()
         } else if (this.deckChip === CHIP_CROP) {
           this.cropRatioPills()
-        } else if (this.deckChip === CHIP_IMPRINT) {
-          this.imprintPills()
         } else if (shootChipsOf(this.shootCat).length >= 2) {
           this.pillRow(3, (index: number) => {
             this.pickChip(this.shootChipsDynamic()[index]);
@@ -6276,6 +5246,10 @@ struct S2Editor {
               if (!this.tapAllowed(`camera_filter:${opt.id}`)) return;
               this.vm.setShootDraft('camera_filter', opt.id);
               this.vm.commitShoot();
+              // P4：密度 0% 时换 W8/W25 画面不变，用户会以为换档失效。只提示，不复位密度。
+              if (opt.id.length > 0 && this.vm.shootValue('camera_filter_density') < 1e-6) {
+                promptAction.showToast({ message: '当前密度 0%，换档不会改变画面' });
+              }
             })
         }, (opt: CameraFilterOption) => opt.id)
       }
@@ -6615,8 +5589,6 @@ struct S2Editor {
     if (kind === 5) return this.printCat === index;
     // v0.46.0：调色曲线通道（RGB / R / G / B）。
     if (kind === 6) return this.curveChannel === CURVE_CHANNELS[index];
-    // v0.46.0：背印子项（开关 / 格式 / 位置 / 字号 / 亮度）。
-    if (kind === 7) return this.imprintSub === index;
     // v0.49.0：135 半格双帧开关（复用同一套胶囊样式）。
     if (kind === 8) return this.vm.frame.overscan_pair;
     // v0.56.6 / FR-196：胶片品牌二级筛选（按 label 记状态，不是下标——品牌顺序由数据决定）。
@@ -6891,6 +5863,15 @@ struct S2Editor {
       } else if (this.deckChip === CHIP_CAMERA_FILTER) {
         // v0.52.x：镜头彩色滤镜（Wratten），只走 SHOOT 层，不需要重建几何。
         this.cameraFilterRow()
+      } else if (this.deckChip === CHIP_CAMERA_FILTER_DENSITY) {
+        // 密度以「有负片、且装了哪一档」为前提：两级提示与其它被锁 chip 口径一致。
+        if (this.vm.noFilm) {
+          this.shootHintRow('需要选择胶片')
+        } else if (this.vm.shootText('camera_filter').length === 0) {
+          this.shootHintRow('先选一档 Wratten 滤镜')
+        } else {
+          this.shootSlider('camera_filter_density', shootNeutralUiOf(this.shootSpecFor('camera_filter_density')))
+        }
       } else if (this.deckChip === CHIP_RAW_WB_TEMP) {
         // G9：RAW 解码白平衡。temp=0 = 相机；拖动/长按归零都走重解码（不是引擎参数）。
         this.rawWbTempSlider()
@@ -6923,9 +5904,6 @@ struct S2Editor {
         this.localSlider('length')
       } else if (this.deckChip === CHIP_LOCAL_FEATHER) {
         this.localSlider('feather')
-      } else if (this.deckChip === CHIP_IMPRINT) {
-        // v0.46.0 / FR-135：背印改成内联（二级药丸 开关/格式/位置/字号/亮度 + 内容槽）。
-        this.imprintContent()
       } else if (this.deckChip === CHIP_CROP) {
         // v0.46.0 / FR-131：裁切内联，参数区放取消 / 应用裁切 / 重置。
         this.cropActions()
@@ -7135,15 +6113,38 @@ struct S2Editor {
       compact: true,
       rowMode: true,
       spec: this.shootSpecFor(key),
-      value: this.vm.shootValue(key),
+      // `vm.shootValue` 是引擎单位；PrintSlider 的 value / onDraft 都是 UI 单位（spec.scale）。
+      // 既有 SHOOT spec 的 scale 全是 1，密度是 100（0…1 → 0…100%），必须在这里换算。
+      value: shootUiOf(this.shootSpecFor(key), this.vm.shootValue(key)),
       neutralUi: neutralUi,
       onDraft: (value: number) => {
-        this.vm.setShootDraft(key, value);
+        this.vm.setShootDraft(key, shootEngineOf(this.shootSpecFor(key), value));
       },
       onCommit: () => {
         this.vm.commitShoot();
       }
     })
+  }
+
+  /**
+   * 前置条件不满足时的提示行：本行固定 40vp；compact 滑杆行（PrintSlider 行模式）是 48vp，
+   * 提示行在同一个固定槽里居中，切 chip 时照片不位移。
+   * 例：没选 Wratten 滤镜时，「滤镜密度」没有可调的浓度。
+   */
+  @Builder
+  shootHintRow(note: string) {
+    Row({ space: SPACE.m }) {
+      Text(note)
+        .fontFamily(FONT_FAMILY)
+        .fontSize(TYPE.captionSize)
+        .fontColor(DARK.textSecondary)
+        .layoutWeight(1)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .height(40)
+    .alignItems(VerticalAlign.Center)
   }
 
   /**
@@ -7171,399 +6172,10 @@ struct S2Editor {
     .height(40)
   }
 
-  // ── v0.32.0 日期背印（§2）─────────────────────────────────────────────
-  //  引擎键（engine-ohos/upstream/engine/src/pipeline/overscan.cpp 的 date_imprint 段）：
-  //    date_imprint_active / date_imprint_text / date_imprint_style(lcd|dots|data)
-  //    date_imprint_corner(br|bl|tr|tl) / date_imprint_size(0.4–3.0) / date_imprint_ev(-2–8)
-  //  ★ 颜色**没有键**：字色由胶片自身的 date_rgb 决定（Portra 暖橙、E100 紫色…），
-  //   所以这里不摆一个假的「颜色」控件。
-  //  ★ style=dots/data 引擎支持，但 model/frameParams.ets 的 asStyle() 只能产出 lcd，
-  //   本页不许改那个文件 → 本版只暴露 lcd 面的三种**日期写法**，已在报告 §2 记缺口。
-  /** 三种日期写法都用 lcd 七段能画的字符（数字/空格/撇号），否则引擎直接跳过该字。 */
-  private datePresets(): string[] {
-    return [DEFAULT_DATE_TEXT, "'26 09 28", '26 9 28'];
-  }
-
-  /** v0.45.4 / FR-134：每个日期写法下方的 11fp 快捷说明（用途 / 快慢），与 datePresets() 同序。 */
-  private dateFormatHints(): string[] {
-    return ['默认 · 快', '补零 · 规整', '无撇号 · 简洁'];
-  }
-
-  private dateCornerIds(): string[] {
-    return ['br', 'bl', 'tr', 'tl'];
-  }
-
-  private dateCornerLabels(): string[] {
-    return ['右下', '左下', '右上', '左上'];
-  }
-
-  /** 引擎 in-frame 字形高 h = 1.3 × k mm（lcd 面）→ 0.7 / 1.0 / 1.6 ≈ 0.9 / 1.3 / 2.1 mm。 */
-  private dateSizePresets(): number[] {
-    return [0.7, 1.0, 1.6];
-  }
-
-  private dateSizeLabels(): string[] {
-    return ['小', '中', '大'];
-  }
-
-  /** 曝光 e = kMidGrey × 2^ev：ev 3.5 是白字基准，1.5 发灰、5.5 烛死（片边也更咬）。 */
-  private dateEvPresets(): number[] {
-    return [1.5, 3.5, 5.5];
-  }
-
-  private dateEvLabels(): string[] {
-    return ['暗', '标准', '亮'];
-  }
-
-  /** 没写字时给个看的见的默认值（引擎拿空串不画）。 */
-  private imprintText(): string {
-    const text: string = this.vm.frame.date_imprint_text;
-    return text.length > 0 ? text : DEFAULT_DATE_TEXT;
-  }
-
-  private imprintSummary(): string {
-    if (!this.vm.frameOn('date_imprint_active')) {
-      return this.vm.frameSupported ? '片边日期字码 · 可设格式/位置/字号' : '当前引擎未启用背印';
-    }
-    const corners: string[] = this.dateCornerIds();
-    const corner: number = corners.indexOf(this.vm.frame.date_imprint_corner);
-    const sizes: number[] = this.dateSizePresets();
-    const size: number = sizes.indexOf(this.vm.frame.date_imprint_size);
-    return `${this.imprintText()} · ${corner >= 0 ? this.dateCornerLabels()[corner] : '右下'} · ` +
-      `${size >= 0 ? this.dateSizeLabels()[size] : '中'}`;
-  }
-
-  /** v0.46.0 / FR-135：背印二级药丸行 = 开关 / 格式 / 位置 / 字号 / 亮度。 */
-  @Builder
-  imprintPills() {
-    Row({ space: PILL_GAP }) {
-      Row({ space: 4 }) {
-        SymbolGlyph($r('sys.symbol.sun_max'))
-          .fontSize(12)
-          .fontColor([this.vm.frameOn('date_imprint_active') ? DARK.textPrimary : pillTextOff()])
-        Text('开关')
-          .fontFamily(FONT_FAMILY)
-          .fontSize(PILL_FONT)
-          .fontColor(this.vm.frameOn('date_imprint_active') ? DARK.textPrimary : pillTextOff())
-        Text(this.vm.frameOn('date_imprint_active') ? '开' : '关')
-          .fontFamily(FONT_FAMILY)
-          .fontFeature(FONT_TABULAR)
-          .fontSize(9)
-          .fontColor(this.vm.frameOn('date_imprint_active') ? DARK.textTertiary : pillTextOff())
-      }
-      .height(PILL_H)
-      .padding({ left: PILL_PAD, right: PILL_PAD })
-      .borderRadius(PILL_R)
-      .backgroundColor(this.vm.frameOn('date_imprint_active') ? DARK.wash : pillFillOff())
-      .border({
-        width: 1,
-        color: this.vm.frameOn('date_imprint_active') ? DARK.lineStrong : pillLineOff()
-      })
-      .alignItems(VerticalAlign.Center)
-      // v0.54.0 审计：28vp 开关药丸热区外扩到 44vp。
-      .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
-      .onClick(() => {
-        if (!this.tapAllowed('imprint:switch')) return;
-        const on = !this.vm.frameOn('date_imprint_active');
-        this.vm.setFrameDraft('date_imprint_active', on);
-        if (on && this.vm.frame.date_imprint_text.length === 0) {
-          this.vm.setFrameDraft('date_imprint_text', DEFAULT_DATE_TEXT);
-        }
-        this.vm.commitFrame();
-      })
-
-      ForEach(IMPRINT_SUB_LABELS, (label: string, index: number) => {
-        if (index > 0) {
-          this.pillChip(label, index, 7, () => {
-            this.imprintSub = index;
-          }, false)
-        }
-      }, (label: string) => `is:${label}`)
-    }
-    .width('100%')
-    .height(PILL_ROW_H)
-    .alignItems(VerticalAlign.Center)
-  }
-
-  /** 背印内容槽（64vp）：开关摘要 / 3 张格式卡 / 位置 / 字号 / 亮度。 */
-  @Builder
-  imprintContent() {
-    if (this.imprintSub === 0) {
-      this.switchRow('日期背印', this.imprintSummary(),
-        this.vm.frameOn('date_imprint_active'), (on: boolean) => {
-          if (!this.tapAllowed('imprint:switch:row')) return;
-          this.vm.setFrameDraft('date_imprint_active', on);
-          if (on && this.vm.frame.date_imprint_text.length === 0) {
-            this.vm.setFrameDraft('date_imprint_text', DEFAULT_DATE_TEXT);
-          }
-          this.vm.commitFrame();
-        })
-    } else if (this.imprintSub === 1) {
-      Row({ space: PILL_GAP }) {
-        ForEach(this.imprintFormats(), (fmt: FrameFormat, index: number) => {
-          this.imprintFormatCard(fmt, index)
-        }, (fmt: FrameFormat) => fmt.id)
-      }
-      .width('100%')
-      .height(64)
-      .alignItems(VerticalAlign.Center)
-    } else if (this.imprintSub === 2) {
-      // v0.48.0：位置 = 画面内四角 + 片边（frame / rebate）同一行横滑。
-      this.imprintPlacementRow()
-    } else if (this.imprintSub === 3) {
-      this.imprintOptionRow(this.dateSizeLabels(),
-        this.dateSizePresets().indexOf(this.vm.frame.date_imprint_size), (index: number) => {
-          this.commitImprint('date_imprint_size', this.dateSizePresets()[index]);
-        })
-    } else if (this.imprintSub === 4) {
-      this.imprintOptionRow(this.dateEvLabels(),
-        this.dateEvPresets().indexOf(this.vm.frame.date_imprint_ev), (index: number) => {
-          this.commitImprint('date_imprint_ev', this.dateEvPresets()[index]);
-        })
-    } else {
-      // v0.48.0：边距（水平 / 垂直 mm）两支滑杆放半屏浮层，槽内给摘要 + 设置入口。
-      Row({ space: SPACE.m }) {
-        Column({ space: 2 }) {
-          Text(`水平 ${this.vm.frame.date_imprint_inset_x.toFixed(1)} mm · 垂直 ${this.vm.frame.date_imprint_inset_y.toFixed(1)} mm`)
-            .fontFamily(FONT_FAMILY)
-            .fontFeature(FONT_TABULAR)
-            .fontSize(TYPE.captionSize)
-            .fontColor(DARK.textPrimary)
-            .maxLines(1)
-          Text('字码距片门边缘的距离')
-            .fontFamily(FONT_FAMILY)
-            .fontSize(TYPE.microSize)
-            .fontColor(DARK.textTertiary)
-            .maxLines(1)
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-
-        Text('设置')
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.microSize)
-          .fontColor(DARK.accentInk)
-          .padding({ left: SPACE.m, right: SPACE.m })
-          .height(28)
-          .borderRadius(RADIUS.control)
-          .border({ width: 1, color: DARK.accentInk })
-          .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
-          .onClick(() => {
-            if (!this.tapAllowed('imprint:inset')) return;
-            this.fadeLayer(() => {
-              this.imprintOpen = true;
-            });
-          })
-      }
-      .width('100%')
-      .height(48)
-      .alignItems(VerticalAlign.Center)
-    }
-  }
-
-  /** v0.48.0：背印位置 = 四角（frame）+ 片边（rebate），单行横滑。 */
-  @Builder
-  imprintPlacementRow() {
-    Scroll() {
-      Row({ space: PILL_GAP }) {
-        ForEach(this.dateCornerIds(), (id: string, index: number) => {
-          this.imprintChip(this.dateCornerLabels()[index],
-            this.vm.frame.date_imprint_placement === 'frame' && this.vm.frame.date_imprint_corner === id,
-            () => {
-              // 选四角 = 回到片门内（frame）；否则上一步选了「片边」时，
-              // corner 改了也不会离开片基上的 rebate 位置，看起来像没反应。
-              this.vm.setFrameDraft('date_imprint_placement', 'frame');
-              this.commitImprint('date_imprint_corner', id);
-            })
-        }, (id: string) => `pc:${id}`)
-        this.imprintChip('片边', this.vm.frame.date_imprint_placement === 'rebate', () => {
-          this.commitImprint('date_imprint_placement', 'rebate');
-        })
-      }
-      .height(PILL_ROW_H)
-      .alignItems(VerticalAlign.Center)
-    }
-    .scrollable(ScrollDirection.Horizontal)
-    .scrollBar(BarState.Off)
-    .edgeEffect(EdgeEffect.Spring)
-    .width('100%')
-    .height(PILL_ROW_H)
-  }
-
-  /** 背印的位置 / 字号 / 亮度：一行 28vp 药丸（与前两级同一套语言）。 */
-  @Builder
-  imprintOptionRow(labels: string[], selected: number, onPick: (index: number) => void) {
-    Row({ space: PILL_GAP }) {
-      ForEach(labels, (label: string, index: number) => {
-        Text(label)
-          .fontFamily(FONT_FAMILY)
-          .fontSize(PILL_FONT)
-          .fontColor(selected === index ? pillTextOn() : pillTextOff())
-          .height(PILL_H)
-          .padding({ left: PILL_PAD, right: PILL_PAD })
-          .borderRadius(PILL_R)
-          .backgroundColor(selected === index ? pillFillOn() : pillFillOff())
-          .border({ width: 1, color: selected === index ? pillLineOn() : pillLineOff() })
-          .textAlign(TextAlign.Center)
-          .maxLines(1)
-          .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
-          .onClick(() => {
-            onPick(index);
-          })
-      }, (label: string) => `io:${label}`)
-    }
-    .width('100%')
-    .height(PILL_ROW_H)
-    .alignItems(VerticalAlign.Center)
-  }
-
-  /** v0.46.0 / FR-135：背印格式卡（104×60）：`名称 · 1:比例`，比例按 FRAME_FORMATS 现算。 */
-  @Builder
-  imprintFormatCard(fmt: FrameFormat, index: number) {
-    Column({ space: 3 }) {
-      Text(this.imprintFormatName(fmt))
-        .fontFamily(FONT_FAMILY)
-        .fontSize(12)
-        // token-exempt：选中底色 pillFill 在父卡片 Column 上（见本 builder 末尾），不在本条链。
-        .fontColor(this.imprintFormatOn(fmt) ? DARK.pillText : DARK.textPrimary)
-        .maxLines(1)
-      Text(`${this.imprintFormatName(fmt)} · 1:${this.ratioText(fmt.ratio)}`)
-        .fontFamily(FONT_FAMILY)
-        .fontFeature(FONT_TABULAR)
-        .fontSize(9)
-        // token-exempt：同上，底色在父卡片 Column 上。
-        .fontColor(this.imprintFormatOn(fmt) ? DARK.pillText : DARK.textTertiary)
-        .maxLines(1)
-    }
-    .width(104)
-    .height(60)
-    .justifyContent(FlexAlign.Center)
-    .borderRadius(RADIUS.card)
-    .backgroundColor(this.imprintFormatOn(fmt) ? DARK.pillFill : pillFillOff())
-    .border({ width: 1, color: this.imprintFormatOn(fmt) ? pillLineOn() : pillLineOff() })
-    .onClick(() => {
-      if (!this.tapAllowed(`imprint:fmt:${index}`)) return;
-      this.vm.setFrameDraft('overscan_format', fmt.id);
-      this.vm.commitFrame();
-    })
-  }
-
-  private imprintFormatName(fmt: FrameFormat): string {
-    if (fmt.id === '135_xpan') return 'Xpan';
-    if (fmt.id === '135') return '135';
-    return fmt.label;
-  }
-
-  private imprintFormatOn(fmt: FrameFormat): boolean {
-    return this.vm.frame.overscan_format === fmt.id;
-  }
-
-  /** 比例文案：≥2 保留两位（2.71 / 2.00 / 3.00），否则一位（1.5 / 1.0）。 */
-  private ratioText(ratio: number): string {
-    return ratio >= 2 ? ratio.toFixed(2) : ratio.toFixed(1);
-  }
-
-  private imprintFormats(): FrameFormat[] {
-    const out: FrameFormat[] = [];
-    for (let i = 0; i < FRAME_FORMATS.length; i++) {
-      const f = FRAME_FORMATS[i];
-      if (f.id === '135' || f.id === '135_xpan' || f.id === '120_6x6') out.push(f);
-    }
-    return out;
-  }
-
-  /** 背印某项的提交：写草稿 → 提交 SHOOT（重渲染）→ 关面板（渲染期整页上锁）。 */
-  private commitImprint(key: FrameKey, value: number | string): void {
-    this.vm.setFrameDraft(key, value);
-    this.vm.commitFrame();
-    this.fadeLayer(() => {
-      this.imprintOpen = false;
-    });
-  }
-
-  /** v0.48.0：浮层内改背印项不关面板（连续调位置 / 边距）。 */
-  private commitFrameValue(key: FrameKey, value: number | string): void {
-    this.vm.setFrameDraft(key, value);
-    this.vm.commitFrame();
-  }
-
-  /** 一枚选项胶囊：没选中就是描边，选中是琥珀填充。 */
-  @Builder
-  imprintChip(label: string, selected: boolean, onTap: () => void) {
-    Text(label)
-      .fontFamily(FONT_FAMILY)
-      .fontFeature(FONT_TABULAR)
-      .fontSize(TYPE.microSize)
-      .fontColor(selected ? DARK.onAccent : DARK.textPrimary)
-      .maxLines(1)
-      .textAlign(TextAlign.Center)
-      .padding({ left: SPACE.m, right: SPACE.m })
-      .height(32)
-      .borderRadius(RADIUS.pill)
-      .backgroundColor(selected ? DARK.accent : DARK.wash)
-      .border({ width: 1, color: selected ? DARK.accentInk : DARK.lineStrong })
-      .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
-      .onClick(() => {
-        if (!this.tapAllowed(`imprint:${label}`)) return;
-        onTap();
-      })
-  }
-
-  /**
-   * v0.45.4 / FR-134：两行选项胶囊（背印 → 格式）。
-   * 第一行 = 格式本身（日期写法），第二行 = 11fp 灰字快捷说明（用途 / 快慢）。
-   * minWidth 96：三颗并排 = 3×96 + 2×8 = 304 ≤ 328（360vp 屏 − pageH 两侧），不挤不截断。
-   */
-  @Builder
-  imprintChip2(label: string, hint: string, selected: boolean, onTap: () => void) {
-    Column({ space: 1 }) {
-      Text(label)
-        .fontFamily(FONT_FAMILY)
-        .fontFeature(FONT_TABULAR)
-        .fontSize(TYPE.microSize)
-        .fontColor(selected ? DARK.onAccent : DARK.textPrimary)
-        .maxLines(1)
-        .textAlign(TextAlign.Center)
-      Text(hint)
-        .fontFamily(FONT_FAMILY)
-        .fontSize(11)
-        .lineHeight(14)
-        .fontColor(selected ? DARK.onAccent : DARK.textTertiary)
-        .maxLines(1)
-        .textAlign(TextAlign.Center)
-    }
-    .constraintSize({ minWidth: 96 })
-    .padding({ left: SPACE.s, right: SPACE.s, top: 5, bottom: 5 })
-    .borderRadius(RADIUS.pill)
-    .backgroundColor(selected ? DARK.accent : DARK.wash)
-    .border({ width: 1, color: selected ? DARK.accentInk : DARK.lineStrong })
-    // v0.54.0 审计：约 38vp 高的格式卡，热区补到 44vp。
-    .responseRegion({ x: 0, y: -3, width: '100%', height: 44 })
-    .onClick(() => {
-      if (!this.tapAllowed(`imprint:${label}`)) return;
-      onTap();
-    })
-  }
-
-  @Builder
-  imprintGroupTitle(title: string, help: string) {
-    Row({ space: 5 }) {
-      Text(title)
-        .fontFamily(FONT_FAMILY)
-        .fontSize(TYPE.microSize)
-        .fontColor(DARK.textTertiary)
-      if (this.hasHelp(help)) {
-        this.helpBadge(help)
-      }
-    }
-    .width('100%')
-    .margin({ top: SPACE.s })
-  }
-
   /**
    * 背印设置面板（半屏浮层）。
    * 不用 `.bindSheet`：说明弹框（helpSheet）也是 bindSheet，两层 sheet 会抢同一个槽位；
-   * 自己画一层反而能盖上它。每次改动都 commit + 关闭——因为渲染期整页上锁（§1）。
+   * 自己画一层反而能盖上它。具体内容见 components/ImprintSheet.ets。
    */
   @Builder
   imprintLayer() {
@@ -7578,119 +6190,18 @@ struct S2Editor {
           });
         })
 
-      Column() {
-        Row() {
-          Text('日期背印')
-            .fontFamily(FONT_FAMILY)
-            .fontSize(TYPE.bodySize)
-            .fontColor(DARK.textPrimary)
-          Blank()
-          Text('完成')
-            .fontFamily(FONT_FAMILY)
-            .fontSize(TYPE.captionSize)
-            .fontColor(DARK.accentInk)
-            .height(32)
-            .padding({ left: SPACE.m, right: SPACE.m })
-            .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
-            .onClick(() => {
-              if (!this.tapAllowed('imprint:done')) return;
-              this.fadeLayer(() => {
-                this.imprintOpen = false;
-              });
-            })
-        }
-        .width('100%')
-
-        this.imprintGroupTitle('格式', '背印格式')
-        Row({ space: SPACE.s }) {
-          ForEach(this.datePresets(), (value: string, index: number) => {
-            // v0.45.4 / FR-134：两行 chip（格式名 + 快捷说明），minWidth 96。
-            this.imprintChip2(value, this.dateFormatHints()[index],
-              this.imprintText() === value, () => {
-                this.commitImprint('date_imprint_text', value);
-              })
-          }, (value: string) => value)
-        }
-        .width('100%')
-
-        this.imprintGroupTitle('位置', '背印位置')
-        Row({ space: SPACE.s }) {
-          ForEach(this.dateCornerIds(), (id: string, index: number) => {
-            this.imprintChip(this.dateCornerLabels()[index],
-              this.vm.frame.date_imprint_placement === 'frame' && this.vm.frame.date_imprint_corner === id,
-              () => {
-                this.vm.setFrameDraft('date_imprint_placement', 'frame');
-                this.commitFrameValue('date_imprint_corner', id);
-              })
-          }, (id: string) => id)
-          this.imprintChip('片边', this.vm.frame.date_imprint_placement === 'rebate', () => {
-            this.commitFrameValue('date_imprint_placement', 'rebate');
-          })
-        }
-        .width('100%')
-
-        this.imprintGroupTitle('边距', '背印边距')
-        PrintSlider({
-          compact: true,
-          rowMode: true,
-          spec: frameSpecOf('date_imprint_inset_x'),
-          value: this.vm.frameNum('date_imprint_inset_x'),
-          neutralUi: frameNeutralUiOf(frameSpecOf('date_imprint_inset_x')),
-          onDraft: (value: number) => {
-            this.vm.setFrameDraft('date_imprint_inset_x', value);
-          },
-          onCommit: () => {
-            this.vm.commitFrame();
-          }
-        })
-        PrintSlider({
-          compact: true,
-          rowMode: true,
-          spec: frameSpecOf('date_imprint_inset_y'),
-          value: this.vm.frameNum('date_imprint_inset_y'),
-          neutralUi: frameNeutralUiOf(frameSpecOf('date_imprint_inset_y')),
-          onDraft: (value: number) => {
-            this.vm.setFrameDraft('date_imprint_inset_y', value);
-          },
-          onCommit: () => {
-            this.vm.commitFrame();
-          }
-        })
-
-        this.imprintGroupTitle('字号', '背印字号')
-        Row({ space: SPACE.s }) {
-          ForEach(this.dateSizePresets(), (value: number, index: number) => {
-            this.imprintChip(this.dateSizeLabels()[index],
-              this.vm.frame.date_imprint_size === value, () => {
-                this.commitImprint('date_imprint_size', value);
-              })
-          }, (value: number) => `${value}`)
-        }
-        .width('100%')
-
-        this.imprintGroupTitle('亮度', '背印亮度')
-        Row({ space: SPACE.s }) {
-          ForEach(this.dateEvPresets(), (value: number, index: number) => {
-            this.imprintChip(this.dateEvLabels()[index],
-              this.vm.frame.date_imprint_ev === value, () => {
-                this.commitImprint('date_imprint_ev', value);
-              })
-          }, (value: number) => `${value}`)
-        }
-        .width('100%')
-
-        Text('颜色由胶片决定（引擎无颜色键）；点阵/数据背与 120 片边需开透扫，本版未开放')
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.microSize)
-          .fontColor(DARK.textTertiary)
-          .width('100%')
-          .margin({ top: SPACE.m })
-      }
-      .width('100%')
-      .padding({ left: SPACE.pageH, right: SPACE.pageH, top: SPACE.l, bottom: SPACE.xl })
-      .backgroundColor(DARK.bgRaised)
-      .borderRadius({ topLeft: RADIUS.sheetTop, topRight: RADIUS.sheetTop })
-      .border({ width: 1, color: DARK.lineStrong })
+      ImprintModalSheet({
+        vm: this.vm,
+        onClose: () => {
+          this.fadeLayer(() => {
+            this.imprintOpen = false;
+          });
+        },
+        onOpenHelp: (label: string) => {
+          this.openHelp(label);
+        },
+        tapAllowed: (key: string): boolean => this.tapAllowed(key)
+      })
     }
     .width('100%')
     .height('100%')
@@ -7791,262 +6302,24 @@ struct S2Editor {
 
   @Builder
   exportDrop() {
-    Column() {
-      Text('导出')
-        .fontFamily(FONT_FAMILY)
-        .fontSize(TYPE.microSize)
-        .fontColor(DARK.textTertiary)
-        .width('100%')
-        .margin({ bottom: SPACE.xs })
-
-      ForEach(this.exportModes(), (mode: string, index: number) => {
-        Row({ space: SPACE.s }) {
-          Column()
-            .width(8)
-            .height(8)
-            .borderRadius(4)
-            .backgroundColor(this.exportMode === index ? DARK.accent : DARK.lineStrong)
-          Text(mode)
-            .fontFamily(FONT_FAMILY)
-            .fontSize(TYPE.captionSize)
-            .fontColor(DARK.textPrimary)
-            .layoutWeight(1)
-        }
-        .width('100%')
-        .height(36)
-        .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
-        .onClick(() => {
-          if (!this.tapAllowed(`exportMode:${index}`)) return;
-          this.exportMode = index;
-        })
-      }, (mode: string) => mode)
-
-      // v0.34.5 / FR-103：16bit TIFF 的色彩标签。只在选到 TIFF 时出现，行样式与上面
-      // 的档位行一致（小圆点 + 主标题 + 副标题），不另造视觉。
-      if (this.exportMode === 3) {
-        Text('TIFF 色彩标签')
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.microSize)
-          .fontColor(DARK.textTertiary)
-          .width('100%')
-          .margin({ top: SPACE.s, bottom: SPACE.xs })
-
-        ForEach(DI_TAG_ROWS, (row: DiTagRow) => {
-          Row({ space: SPACE.s }) {
-            Column()
-              .width(8)
-              .height(8)
-              .borderRadius(4)
-              .backgroundColor(this.diTagging === row.mode ? DARK.accent : DARK.lineStrong)
-            Column({ space: 1 }) {
-              Text(row.title)
-                .fontFamily(FONT_FAMILY)
-                .fontSize(TYPE.captionSize)
-                .fontColor(DARK.textPrimary)
-              Text(row.sub)
-                .fontSize(TYPE.microSize)
-                .fontColor(DARK.textTertiary)
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
-          }
-          .width('100%')
-          .height(40)
-          .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
-          .onClick(() => {
-            if (!this.tapAllowed(`diTag:${row.mode}`)) return;
-            this.pickDiTagging(row.mode);
-          })
-        }, (row: DiTagRow) => row.mode)
-      }
-
-      // 前三档是图库导出，必须是 SaveButton：只有安全控件的点击能拿到一次性临时授权。
-      // 安全控件不支持 margin，所以要外垫一层 Column。
-      // FR-15 的 DI / LUT 不写图库（staging 后走保存选择器），所以用普通 Button——
-      // 否则会假装在建图库资产，实际又没有资产可删。
-      if (this.diMode()) {
-        Button(this.exportMode === 3 ? '导出 16bit TIFF'
-          : (this.exportMode === 4 ? '导出线性 DNG' : '导出 .cube'))
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.captionSize)
-          .fontColor(DARK.onAccent)
-          .backgroundColor(DARK.accent)
-          .borderRadius(RADIUS.control)
-          .height(40)
-          .width('100%')
-          .margin({ top: SPACE.s })
-          .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
-          .onClick(() => {
-            if (!this.tapAllowed('export:di')) return;
-            this.runDIExport();
-          })
-      } else {
-      Column() {
-        SaveButton({ icon: SaveIconStyle.FULL_FILLED, text: SaveDescription.SAVE, buttonType: ButtonType.Normal })
-          .fontFamily(FONT_FAMILY)
-          .fontSize(TYPE.captionSize)
-          .fontColor(DARK.onAccent)
-          .backgroundColor(DARK.accent)
-          .borderRadius(RADIUS.control)
-          .height(44)
-          .width('100%')
-          .onClick((event: ClickEvent, result: SaveButtonOnClickResult) => {
-            if (result !== SaveButtonOnClickResult.SUCCESS) {
-              promptAction.showToast({ message: '保存授权失败，请重试' });
-              return;
-            }
-            if (!this.tapAllowed('export:save')) return;
-            this.runExportMode();
-          })
-      }
-      .width('100%')
-      .margin({ top: SPACE.s })
-      }
-      if (!this.diMode()) {
-        this.shareDropRow()
-      }
-    }
-    .width(300)
-    .padding(SPACE.m)
-    .borderRadius(RADIUS.card)
-    .backgroundColor(DARK.bgRaised)
-    .border({ width: 1, color: DARK.lineStrong })
-    .margin({ top: 62, right: SPACE.pageH })
-  }
-
-  /** 导出下拉里的分享入口：与「保存」并列，走 prepareShareJpeg（无成片时按需渲染）。 */
-  @Builder
-  shareDropRow() {
-    Text('分享当前成片')
-      .fontFamily(FONT_FAMILY)
-      .fontSize(TYPE.captionSize)
-      .fontColor(DARK.accentInk)
-      .height(44)
-      .width('100%')
-      .textAlign(TextAlign.Center)
-      .borderRadius(RADIUS.control)
-      .border({ width: 1, color: DARK.accentInk })
-      .margin({ top: SPACE.s })
-      .onClick(() => {
-        this.shareFromMenu();
-      })
-  }
-
-  /**
-   * MA-1：分享必须用当前画面。先走 `prepareShareJpeg()`；VM 在每次参数/材料/几何/
-   * 调色/裁切提交后都会 `invalidateShare()`，所以改过参数后这里必然重新渲染。
-   */
-  private async shareFromMenu(): Promise<void> {
-    if (this.shareBusy) return;
-    this.shareBusy = true;
-    try {
-      let uri = this.vm.shareUri;
-      let name = this.vm.shareName;
-      if (shouldPrepareShare(uri, this.vm.exportState)) {
-        const prepared = await this.vm.prepareShareJpeg();
-        if (!prepared.ok) {
-          promptAction.showToast({ message: `分享准备失败：${prepared.reason}` });
-          return;
-        }
-        uri = prepared.uri;
-        name = prepared.name;
-        this.vm.shareUri = prepared.uri;
-        this.vm.shareName = prepared.name;
-      }
-      if (uri.length === 0) {
-        promptAction.showToast({ message: '分享文件不可用，请重新导出' });
-        return;
-      }
-      const context = getContext(this) as common.UIAbilityContext;
-      await shareImage(context, uri, name, shareUtdFor(name));
-      LogService.append(this.vm.logPath, 'share', `share requested uri=${uri}`);
-    } catch (error) {
-      promptAction.showToast({ message: `分享失败：${error}` });
-    } finally {
-      this.shareBusy = false;
-    }
+    ExportDropSheet({
+      vm: this.vm,
+      flow: this.exportFlow,
+      exporting: this.exporting,
+      onExportMenuChange: (v: boolean) => { this.exportMenu = v; },
+      onExportingChange: (v: boolean) => { this.exporting = v; },
+      tapAllowed: (key: string): boolean => this.tapAllowed(key)
+    })
   }
 
   /** 导出进度层：整屏遮罩 + 卡片，`onClick` 空实现用来吞掉点击（导出期间不许操作）。 */
   @Builder
   exportOverlay() {
-    Column() {
-      Column({ space: SPACE.m }) {
-        Row() {
-          Text('正在导出')
-            .fontFamily(FONT_FAMILY)
-            .fontSize(TYPE.bodySize)
-            .fontColor(DARK.textPrimary)
-          Blank()
-          Text(`${this.vm.exportPct}%`)
-            .fontFamily(FONT_FAMILY)
-            .fontFeature(FONT_TABULAR)
-            .fontSize(TYPE.bodySize)
-            .fontColor(DARK.accentInk)
-        }
-        .width('100%')
-
-        // 进度条：底轨 + 琥珀填充。宽度用百分比，永远是整数，不会抖。
-        Stack({ alignContent: Alignment.Start }) {
-          Row()
-            .width('100%')
-            .height(4)
-            .borderRadius(2)
-            .backgroundColor(DARK.lineStrong)
-          Row()
-            .width(`${Math.min(100, Math.max(0, this.vm.exportPct))}%`)
-            .height(4)
-            .borderRadius(2)
-            .backgroundColor(DARK.accent)
-        }
-        .width('100%')
-        .height(4)
-
-        Row() {
-          Text(this.exportLabel())
-            .fontFamily(FONT_FAMILY)
-            .fontSize(TYPE.microSize)
-            .fontColor(DARK.textTertiary)
-          Blank()
-          Text(`${this.exportElapsed} s`)
-            .fontFamily(FONT_FAMILY)
-            .fontFeature(FONT_TABULAR)
-            .fontSize(TYPE.microSize)
-            .fontColor(DARK.textTertiary)
-        }
-        .width('100%')
-
-        // v0.56.6：取消导出。视觉 28vp 药丸（与 PILL 同一语言），热区外扩 44×44（§1.2）。
-        // 点击即刻收遮罩并作废在途任务（native 渲染会跑完，结果由 job 守卫丢弃，见 EditorVM#cancelExport）。
-        Text('取消')
-          .fontFamily(FONT_FAMILY)
-          .fontSize(PILL_FONT)
-          .fontColor(pillTextOff())
-          .height(PILL_H)
-          .constraintSize({ minWidth: 64 })
-          .padding({ left: PILL_PAD, right: PILL_PAD })
-          .borderRadius(PILL_R)
-          .border({ width: 1, color: pillLineOff() })
-          .backgroundColor(pillFillOff())
-          .textAlign(TextAlign.Center)
-          .maxLines(1)
-          .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
-          .onClick(() => {
-            this.cancelExportNow();
-          })
-      }
-      .width(240)
-      .padding(SPACE.l)
-      .borderRadius(RADIUS.card)
-      .backgroundColor(DARK.bgRaised)
-      .border({ width: 1, color: DARK.lineStrong })
-    }
-    .width('100%')
-    .height('100%')
-    .justifyContent(FlexAlign.Center)
-    .backgroundColor(DARK.overlay)
-    .onClick(() => {
-      // 故意留空：把点击吞掉，避免导出期间误触画布/胶囊。
+    ExportProgressOverlay({
+      vm: this.vm,
+      flow: this.exportFlow,
+      exporting: this.exporting,
+      onExportingChange: (v: boolean) => { this.exporting = v; }
     })
   }
 

@@ -29,11 +29,12 @@ const ERR = await load('errorText');
 const RL = await load('renderLifecycle');
 const SPLIT = await load('splitMath');
 const VM = readFileSync(join(ETS, 'viewmodels/EditorVM.ets'), 'utf8').replace(/\r\n/g, '\n');
+const GEO_WORKER = readFileSync(join(ETS, 'viewmodels/editorGeoPreviewWorker.ets'), 'utf8').replace(/\r\n/g, '\n');
 const PAGE = readFileSync(join(ETS, 'pages/S2Editor.ets'), 'utf8').replace(/\r\n/g, '\n');
 const OVERLAY = readFileSync(join(ETS, 'components/CropOverlay.ets'), 'utf8').replace(/\r\n/g, '\n');
 const PAIR = readFileSync(join(ETS, 'services/pairCompose.ets'), 'utf8').replace(/\r\n/g, '\n');
 const BATCH = readFileSync(join(ETS, 'services/batchExport.ets'), 'utf8').replace(/\r\n/g, '\n');
-const NAPI = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8')
+const NAPI = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_session.cpp'), 'utf8')
   .replace(/\r\n/g, '\n');
 
 let pass = 0;
@@ -281,7 +282,7 @@ ok('C 16bit 保持 16bit：共用 nativeToken + nativeCrop，开会话把矩形�
   const open = between(VM, 'private async openNegative(job: number)', 'private async syncParams(job: number)');
   assert.match(open, /openSessionLinear\(prepared\.nativeToken, this\.logPath, this\.params\(LIVE_EDGE\),\s+prepared\.nativeCrop \?\? ''\)/);
   // native：第 4 参解析 + float 行拷贝，裁后的尺寸进 spk_image
-  const n = between(NAPI, 'napi_value OpenSessionLinear(napi_env env, napi_callback_info info) {', 'napi_value InspectPrepared(');
+  const n = between(NAPI, 'napi_value OpenSessionLinear(napi_env env, napi_callback_info info) {', '\n}\n');
   assert.match(n, /latent_linear::crop_rect\(slot\.rgb, slot\.width, slot\.height, cx, cy, cw, ch,/);
   assert.match(n, /spk_image image\{pixels, open_w, open_h, 3\};/);
 });
@@ -295,10 +296,12 @@ ok('取景烘进图之后发给引擎的裁切是满幅：全量同步 / delta /
   assert.equal(VM.includes('this.committedGeometry = this.geometry;'), false);
   assert.ok(VM.split('this.committedGeometry = this.sessionGeometry();').length - 1 >= 5);
   assert.ok(VM.includes('sameGeometry(this.sessionGeometry(), this.committedGeometry)'));
-  const key = between(VM, 'private geoSourceKeyOf(): string {', '\n  }\n');
-  assert.match(key, /clampGeometry\(this\.sessionGeometry\(\)\)/);
-  const build = between(VM, 'const builtKey = this.geoSourceKeyOf();', 'this.geoSourceBusy = false;');
-  assert.match(build, /const geom = clampGeometry\(this\.sessionGeometry\(\)\);/);
+  assert.match(VM, /private geoSourceKeyOf\(\): string \{\s*return this\.geoPreview\.geoSourceKeyOf\(\);/);
+  assert.match(VM, /private async buildGeoSource\(\): Promise<void> \{\s*await this\.geoPreview\.buildGeoSource\(\);/);
+  const key = between(GEO_WORKER, '  geoSourceKeyOf(): string {', '\n  }\n');
+  assert.match(key, /clampGeometry\(this\.host\.getSessionGeometry\(\)\)/);
+  const build = between(GEO_WORKER, 'const builtKey = this.geoSourceKeyOf();', 'this.geoSourceBusy = false;');
+  assert.match(build, /const geom = clampGeometry\(this\.host\.getSessionGeometry\(\)\);/);
   assert.equal(/clampGeometry\(this\.geometry\)/.test(build), false);
 });
 ok('写项目 / 撤销快照仍是用户几何（不被片门取景改写）', () => {

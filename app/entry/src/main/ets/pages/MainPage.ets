@@ -27,6 +27,7 @@ import { DARK, FONT_FAMILY } from '../theme/tokens';
 import { glassFill } from '../theme/glass';
 // 底栏几何的唯一来源在 `components/GlassBottomTail.ets`（尾巴要与条高/下沿距同源，否则就是 v0.35.1 那个 bug）。
 import { TAB_BAR_HEIGHT, TAB_BAR_LIFT } from '../components/GlassBottomTail';
+import { APP_KEY } from '../model/appKeys';
 
 /**
  * 底栏胶囊高度 / 离屏底的距离（vp）。
@@ -72,7 +73,7 @@ struct MainPage {
   private tabMs: number = pageMotionDuration();
   aboutToAppear(): void {
     // V2 组件不支持 @StorageProp：EntryAbility 在 loadContent 前已写好 AppStorage。
-    this.hasImmersive = AppStorage.get<boolean>('hasImmersive') ?? false;
+    this.hasImmersive = AppStorage.get<boolean>(APP_KEY.HAS_IMMERSIVE) ?? false;
     // 触感总开关的首次读取：根页先 init，后面的 S1/S6/S7 只读内存里的值。
     initHaptics(getContext(this) as common.UIAbilityContext);
   }
@@ -82,11 +83,11 @@ struct MainPage {
     this.pageVisible = true;
     this.homeToken = Date.now();
     // 从「存储与清理」返回时也走到这里：把新版本号传下去，让设置页重算「可清理 X」。
-    this.storageRev = AppStorage.get<number>('storageRev') ?? 0;
+    this.storageRev = AppStorage.get<number>(APP_KEY.STORAGE_REV) ?? 0;
     // 教程从编辑器走到市场步骤：编辑器置位，这里负责真正切页签。
-    const goMarket = AppStorage.get<boolean>('tourGoMarket') ?? false;
+    const goMarket = AppStorage.get<boolean>(APP_KEY.TOUR_GO_MARKET) ?? false;
     if (goMarket) {
-      AppStorage.setOrCreate<boolean>('tourGoMarket', false);
+      AppStorage.setOrCreate<boolean>(APP_KEY.TOUR_GO_MARKET, false);
       this.currentTab = 1;
     }
   }
@@ -114,7 +115,7 @@ struct MainPage {
 
   onBackPress(): boolean {
     if (this.currentTab === 1) {
-      const open = AppStorage.get<boolean>('marketPanelOpen') ?? false;
+      const open = AppStorage.get<boolean>(APP_KEY.MARKET_PANEL_OPEN) ?? false;
       if (open) {
         this.marketCloseTick += 1;
         return true;
@@ -245,7 +246,7 @@ struct MainPage {
         this.homeToken += 1;
       }
       if (index === 2) {
-        this.storageRev = AppStorage.get<number>('storageRev') ?? 0;
+        this.storageRev = AppStorage.get<number>(APP_KEY.STORAGE_REV) ?? 0;
       }
     })
     .width('100%')

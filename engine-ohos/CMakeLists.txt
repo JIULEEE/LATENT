@@ -1,5 +1,5 @@
-# Builds the unmodified upstream engine plus the P0.5 spike probe for HarmonyOS.
-# Configure with toolchain-ohos.cmake (see build-ohos.sh).
+# Builds the OHOS-ported SpektraLab engine (upstream/engine) and the spike probe for HarmonyOS.
+# Configure with toolchain-ohos.cmake via scripts/build-engine.sh.
 cmake_minimum_required(VERSION 3.20)
 project(spektralab_ohos LANGUAGES C CXX)
 

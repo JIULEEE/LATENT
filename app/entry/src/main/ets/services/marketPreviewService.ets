@@ -19,17 +19,23 @@
  * 调用方：`pages/S7Market.ets`（detailId 变化 → `preview`，关覆盖层 → `cancel`）。
  */
 import { common } from '@kit.AbilityKit';
-import { fileIo as fs } from '@kit.CoreFileKit';
-import { image } from '@kit.ImageKit';
-import { closeSession, engineStatusAsync, initEngine, openSession, renderSession } from './engineService';
 import { DEFAULT_FILM_ID, defaultPaperFor, findFilm, findPaper, isCompatible } from '../model/materials';
 import { shootDefaultsFor } from '../model/shootParams';
 import { PreparedImage, prepareImage } from './imageService';
-import { FRAME_FORMATS, FrameFormat } from '../model/frameParams';
-import { ensureResourcesAsync } from './resourceService';
 import { pickMarketPreview } from '../model/previewCache';
 import { LogService } from './logService';
 import { RenderParams } from '../model/types';
+import {
+  cropPreparedForPreview,
+  ensureDirSync,
+  ensureEngineReady,
+  frameCropRatio,
+  listDirSafe,
+  messageOf,
+  readRawFileBuffer,
+  renderPreviewSession,
+  shortHash
+} from './previewBase';
 
 const TAG = 'market_preview';
 /** 详情对比图长边：需求 520–640，取中间 560（两端都是同一比例，左右并排对齐）。 */
@@ -78,20 +84,6 @@ interface CachedEntry {
   path: string;
   width: number;
   height: number;
-}
-
-function messageOf(error: Object): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-/** FNV-1a 短哈希：只做缓存键，不要求抗碰撞。 */
-function shortHash(text: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    hash = hash ^ text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, '0');
 }
 
 class MarketPreviewService {
@@ -194,42 +186,37 @@ class MarketPreviewService {
     // 文件名里的 rev 要在开渲时就钉住：渲染期间用户可能切到片门详情，把源图换成 800。
     const rev = this.revOf();
     const started = Date.now();
-    let token = '';
     try {
       const base = this.prepareSource(req);
       if (base === null) throw new Error(this.sourceError.length > 0 ? this.sourceError : 'no source');
       await this.ensureEngine();
       // 片门要求送进来的画幅与门同形，否则引擎直接拒渲染（同 filmPreviewService）。
-      const small = req.kind === 'frame' ? cropPrepared(base, frameCropRatio(req.id)) : base;
-      try {
-        fs.mkdirSync(this.dir, true);
-      } catch (error) {
-        // 目录已存在
-      }
+      const small = req.kind === 'frame' ? cropPreparedForPreview(base, frameCropRatio(req.id)) : base;
+      ensureDirSync(this.dir);
       const params = this.paramsFor(req);
-      const opened = await openSession(small.rgba, small.width, small.height, this.logPath, params);
-      if (!opened.ok || (opened.token ?? '').length === 0) {
-        throw new Error(`${opened.stage ?? 'open'}: ${opened.error ?? 'failed'}`);
+      const res = await renderPreviewSession({
+        image: small,
+        logPath: this.logPath,
+        params: params,
+        resolveOutputPath: (width: number, height: number): string =>
+          `${this.dir}/${req.kind}_${req.id}_${width}x${height}_${rev}.jpg`,
+        jpegOptions: { quality: JPEG_QUALITY }
+      });
+      if (!res.ok) {
+        const msg = res.stage === 'exception' || res.error === 'render 未返回像素'
+          ? res.error : `${res.stage}: ${res.error}`;
+        throw new Error(msg);
       }
-      token = opened.token ?? '';
-      const report = await renderSession(token, 'live', false, this.logPath);
-      if (!report.ok) throw new Error(`${report.stage ?? 'render'}: ${report.error ?? 'failed'}`);
-      const width = report.width ?? 0;
-      const height = report.height ?? 0;
-      const rgbaPath = report.rgba_path ?? '';
-      if (width <= 0 || height <= 0 || rgbaPath.length === 0) throw new Error('render 未返回像素');
-      const path = `${this.dir}/${req.kind}_${req.id}_${width}x${height}_${rev}.jpg`;
-      await this.writeJpeg(rgbaPath, width, height, path);
       if (epoch !== this.epoch) {
         // 用户已经切走/换材料：文件留在盘上（下次按 rev 命中），结果不回 UI。
         return;
       }
-      const entry: CachedEntry = { path: path, width: width, height: height };
+      const entry: CachedEntry = { path: res.path, width: res.width, height: res.height };
       this.paths.set(key, entry);
       LogService.append(this.logPath, TAG,
-        `render kind=${req.kind} id=${req.id} base=${req.baseFilmId} ${width}x${height} ` +
-        `elapsed_ms=${(report.elapsed_ms ?? 0).toFixed(1)} wall_ms=${Date.now() - started}`);
-      this.notify(this.resultOf(req, entry, false, report.elapsed_ms ?? 0));
+        `render kind=${req.kind} id=${req.id} base=${req.baseFilmId} ${res.width}x${res.height} ` +
+        `elapsed_ms=${res.elapsedMs.toFixed(1)} wall_ms=${Date.now() - started}`);
+      this.notify(this.resultOf(req, entry, false, res.elapsedMs));
     } catch (error) {
       const msg = messageOf(error);
       LogService.append(this.logPath, TAG,
@@ -241,14 +228,6 @@ class MarketPreviewService {
           elapsedMs: 0, cached: false, error: msg
         };
         this.notify(failed);
-      }
-    } finally {
-      if (token.length > 0) {
-        try {
-          await closeSession(token);
-        } catch (error) {
-          // 关会话失败不影响任何用户可见状态
-        }
       }
     }
   }
@@ -264,8 +243,7 @@ class MarketPreviewService {
     if (this.source !== null && this.sourceEdge >= Math.floor(edge * 0.95)) return;
     try {
       if (this.raw === null) {
-        const raw = context.resourceManager.getRawFileContentSync(SAMPLE_RAWFILE);
-        this.raw = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+        this.raw = readRawFileBuffer(context, SAMPLE_RAWFILE);
       }
       const buffer = this.raw;
       const prepared = prepareImage(buffer, edge);
@@ -298,28 +276,8 @@ class MarketPreviewService {
    */
   private async ensureEngine(): Promise<void> {
     if (this.engineChecked) return;
-    let ready = false;
-    try {
-      // 审计 10b：engineStatus 要拿 native 的 g_mu，首页预热持锁约 1 s；同步调会卡 UI。
-      ready = (await engineStatusAsync()).ok;
-    } catch (error) {
-      ready = false;
-    }
-    if (ready) {
-      this.engineChecked = true;
-      return;
-    }
-    const context = this.context;
-    if (context === null) throw new Error('engine 未 init，且没有 context');
-    const started = Date.now();
-    if (this.resourcesDir.length === 0) {
-      this.resourcesDir = (await ensureResourcesAsync(context)).dir;
-    }
-    const init = await initEngine(this.resourcesDir);
-    if (!init.ok) throw new Error(`engine init ${init.stage ?? '?'}: ${init.error ?? 'failed'}`);
+    this.resourcesDir = await ensureEngineReady(this.context, this.resourcesDir, this.logPath, TAG);
     this.engineChecked = true;
-    LogService.append(this.logPath, TAG,
-      `engine init wall_ms=${Date.now() - started} resources=${this.resourcesDir}`);
   }
 
   /** 每个请求都带全量参数（换片换会话，不做增量 setParams）。 */
@@ -364,8 +322,7 @@ class MarketPreviewService {
 
   /** 源图世代：同一份内置样张 + 同一尺寸 + 同一实现版本。 */
   private revOf(): string {
-    const hash = shortHash(`${SAMPLE_ID}|${this.sourceKey}|${CACHE_VERSION}`);
-    return hash;
+    return shortHash(`${SAMPLE_ID}|${this.sourceKey}|${CACHE_VERSION}`);
   }
 
   private keyOf(req: MarketPreviewRequest): string {
@@ -374,55 +331,14 @@ class MarketPreviewService {
 
   /** 同一 rev 下沿用磁盘成品（文件名里带 w x h，解析回来给详情页定比例）。 */
   private findOnDisk(req: MarketPreviewRequest): CachedEntry | null {
-    if (this.revOf().length === 0 || this.dir.length === 0) return null;
-    try {
-      // 判定是纯函数（model/previewCache.ets）：`<kind>_<id>_` 之后必须**恰好**是 `WxH`。
-      // 原来只做前缀匹配，`film_kodak_portra_800_` 会捡到 `…_800_push1_560x373_<rev>.jpg`，
-      // Portra 800 的详情显示成 push1 的成片。市场只认精确键，没有「旧图占位」这一档。
-      const hit = pickMarketPreview(fs.listFileSync(this.dir), req.kind, req.id, this.revOf());
-      if (hit !== null) return { path: `${this.dir}/${hit.name}`, width: hit.width, height: hit.height };
-    } catch (error) {
-      // 目录不存在：还没有任何成品
-    }
+    const rev = this.revOf();
+    if (rev.length === 0 || this.dir.length === 0) return null;
+    // 判定是纯函数（model/previewCache.ets）：`<kind>_<id>_` 之后必须**恰好**是 `WxH`。
+    // 原来只做前缀匹配，`film_kodak_portra_800_` 会捡到 `…_800_push1_560x373_<rev>.jpg`，
+    // Portra 800 的详情显示成 push1 的成片。市场只认精确键，没有「旧图占位」这一档。
+    const hit = pickMarketPreview(listDirSafe(this.dir), req.kind, req.id, rev);
+    if (hit !== null) return { path: `${this.dir}/${hit.name}`, width: hit.width, height: hit.height };
     return null;
-  }
-
-  private async writeJpeg(rgbaPath: string, width: number, height: number, path: string): Promise<void> {
-    const size = fs.statSync(rgbaPath).size;
-    if (size <= 0) throw new Error('render rgba 为空');
-    const buffer = new ArrayBuffer(size);
-    const source = fs.openSync(rgbaPath, fs.OpenMode.READ_ONLY);
-    try {
-      fs.readSync(source.fd, buffer);
-    } finally {
-      fs.closeSync(source);
-    }
-    const pixelMap = image.createPixelMapSync(buffer, {
-      size: { width: width, height: height },
-      srcPixelFormat: image.PixelMapFormat.RGBA_8888,
-      pixelFormat: image.PixelMapFormat.RGBA_8888,
-      editable: false
-    });
-    const packer = image.createImagePacker();
-    let out: fs.File | null = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-    try {
-      await packer.packToFile(pixelMap, out.fd, { format: 'image/jpeg', quality: JPEG_QUALITY });
-    } catch (error) {
-      if (out !== null) {
-        fs.closeSync(out);
-        out = null;
-      }
-      try {
-        fs.unlinkSync(path);
-      } catch (inner) {
-        // 文件可能还没建出来
-      }
-      throw new Error(`jpeg: ${messageOf(error)}`);
-    } finally {
-      if (out !== null) fs.closeSync(out);
-      await packer.release();
-      pixelMap.release();
-    }
   }
 
   // -------------------------------------------------------------------------
@@ -450,55 +366,4 @@ export const marketPreviewService: MarketPreviewService = new MarketPreviewServi
 /** 片门要按门比例裁，源图得比成品大一号（见 SOURCE_EDGE_FRAME）。 */
 function sourceEdgeFor(req: MarketPreviewRequest): number {
   return req.kind === 'frame' ? SOURCE_EDGE_FRAME : SOURCE_EDGE_FILM;
-}
-
-/**
- * 片门形状：`FRAME_FORMATS.ratio` 是 高/宽（along/across），
- * 引擎要的是 宽/高，且送进来的画幅必须与门同形（135 是 0.67，即竖着送）。
- */
-function frameCropRatio(frameId: string): number {
-  for (let i = 0; i < FRAME_FORMATS.length; i++) {
-    const fmt: FrameFormat = FRAME_FORMATS[i];
-    if (fmt.id === frameId && fmt.ratio > 0) return 1 / fmt.ratio;
-  }
-  return 0;
-}
-
-/** 居中裁到 `ratio = 宽/高`（两边取偶）；已经同形时原样返回。 */
-function cropPrepared(prepared: PreparedImage, ratio: number): PreparedImage {
-  if (ratio <= 0) return prepared;
-  const w = prepared.width;
-  const h = prepared.height;
-  if (w <= 0 || h <= 0) return prepared;
-  let cw = w;
-  let ch = Math.round(w / ratio);
-  if (ch > h) {
-    ch = h;
-    cw = Math.round(h * ratio);
-  }
-  cw -= cw % 2;
-  ch -= ch % 2;
-  if (cw <= 0 || ch <= 0 || (cw >= w && ch >= h)) return prepared;
-  const x0 = Math.floor((w - cw) / 2);
-  const y0 = Math.floor((h - ch) / 2);
-  const out = new ArrayBuffer(cw * ch * 4);
-  const src = new Uint8Array(prepared.rgba);
-  const dst = new Uint8Array(out);
-  const rowBytes = cw * 4;
-  for (let y = 0; y < ch; y++) {
-    const from = ((y0 + y) * w + x0) * 4;
-    dst.set(src.subarray(from, from + rowBytes), y * rowBytes);
-  }
-  return {
-    rgba: out,
-    width: cw,
-    height: ch,
-    sourcePixels: prepared.sourcePixels,
-    budgetPixels: prepared.budgetPixels,
-    downscaled: prepared.downscaled,
-    // 这份是 8bit 预览，引擎输入永远不来自它：token 必须清空。
-    bits: 8,
-    nativeToken: '',
-    dynamicRange: 'sdr8'
-  };
 }

@@ -9,7 +9,7 @@
  * 界面上 M/Y 用色补偿量 CC 显示（−40…+40 CC，1 CC = 0.025）。滑杆组件只认
  * UI 单位，换算靠 `PrintParamSpec.scale`，不让两边各自猜。
  */
-import { SliderSpec } from './paramSpec';
+import type { SliderSpec } from './paramSpec';
 
 export type PrintKey = 'print_exposure' | 'm_filter_shift' | 'y_filter_shift' | 'preflash_exposure'
   | 'contrast_mask_highlights' | 'contrast_mask_shadows' | 'contrast_mask_core'
@@ -582,7 +582,8 @@ export function printDelta(next: PrintParams, prev: PrintParams): string {
     parts.push(`"y_filter_neutral":${next.y_filter_neutral.toFixed(4)}`);
   }
   if (next.enlarger_illuminant !== prev.enlarger_illuminant) {
-    parts.push(`"enlarger_illuminant":"${next.enlarger_illuminant}"`);
+    // 审核 R2：手改配方里的引号不能变成额外的引擎键。
+    parts.push(`"enlarger_illuminant":${JSON.stringify(next.enlarger_illuminant)}`);
   }
   if (next.glare_active !== prev.glare_active) {
     parts.push(`"glare_active":${next.glare_active}`);
@@ -607,33 +608,134 @@ export function printJson(params: PrintParams): string {
 }
 
 /**
+ * 数值字段统一收口（审核 R3）：只接受有限 number，有限值走 `clampPrint` 夹到引擎量程；
+ * 字符串 "1.0"、null、对象、NaN、±Infinity 一律回中性 base。
+ * 必须先判 `Number.isFinite`：`clampPrint` 对非有限值回 `r.lo`（例如 print_exposure 会变 0.05），
+ * 那是「越界安全值」而不是「中性值」，导入脏数据不应把画面推到极端。
+ */
+function numOr(raw: number, base: number, key: string): number {
+  return Number.isFinite(raw) ? clampPrint(key, raw) : base;
+}
+
+/**
+ * 放大机光源白名单（审核 R2）：只放行 `ILLUMINANT_OPTIONS` 的 10 个 id，以及引擎
+ * `spectral.cpp:37-39` 认的 "BB"+温度（`strtod` 取数字，如 BB3200）。其余回中性 TH-KG3，
+ * 否则手改配方塞引号就能把额外引擎键带进 `printDelta`。
+ */
+export function normalizeIlluminant(raw: string): string {
+  for (let i = 0; i < ILLUMINANT_OPTIONS.length; i++) {
+    if (ILLUMINANT_OPTIONS[i].id === raw) return raw;
+  }
+  if (/^BB\d{3,5}$/.test(raw)) return raw;
+  return NEUTRAL_PRINT.enlarger_illuminant;
+}
+
+/**
  * v0.49.0 审查 B1/M10：老 recipe.json / history.json 的印相键可能缺失。
  * `printJson` 对缺失字段直接 `.toFixed` 会抛 TypeError（批量整项失败），
  * 这里逐字段补中性值，作为读取侧唯一的补齐入口。
+ *
+ * v0.59.39 审核 R3：13 个数值字段改走 `numOr`，字符串数值不再让 `.toFixed` 抛错；
+ * 光源走 `normalizeIlluminant` 白名单。布尔字段保持 `??`（本轮范围外）。
  */
 export function normalizePrint(raw: PrintParams | undefined): PrintParams {
   const b = NEUTRAL_PRINT;
   const src = raw ?? b;
   return {
-    print_exposure: src.print_exposure ?? b.print_exposure,
-    m_filter_shift: src.m_filter_shift ?? b.m_filter_shift,
-    y_filter_shift: src.y_filter_shift ?? b.y_filter_shift,
-    preflash_exposure: src.preflash_exposure ?? b.preflash_exposure,
+    print_exposure: numOr(src.print_exposure, b.print_exposure, 'print_exposure'),
+    m_filter_shift: numOr(src.m_filter_shift, b.m_filter_shift, 'm_filter_shift'),
+    y_filter_shift: numOr(src.y_filter_shift, b.y_filter_shift, 'y_filter_shift'),
+    preflash_exposure: numOr(src.preflash_exposure, b.preflash_exposure, 'preflash_exposure'),
     contrast_mask_active: src.contrast_mask_active ?? b.contrast_mask_active,
-    contrast_mask_highlights: src.contrast_mask_highlights ?? b.contrast_mask_highlights,
-    contrast_mask_shadows: src.contrast_mask_shadows ?? b.contrast_mask_shadows,
-    contrast_mask_core: src.contrast_mask_core ?? b.contrast_mask_core,
-    contrast_mask_scale: src.contrast_mask_scale ?? b.contrast_mask_scale,
-    glare_amount: src.glare_amount ?? b.glare_amount,
-    scanner_lens_blur: src.scanner_lens_blur ?? b.scanner_lens_blur,
+    contrast_mask_highlights:
+      numOr(src.contrast_mask_highlights, b.contrast_mask_highlights, 'contrast_mask_highlights'),
+    contrast_mask_shadows:
+      numOr(src.contrast_mask_shadows, b.contrast_mask_shadows, 'contrast_mask_shadows'),
+    contrast_mask_core: numOr(src.contrast_mask_core, b.contrast_mask_core, 'contrast_mask_core'),
+    contrast_mask_scale: numOr(src.contrast_mask_scale, b.contrast_mask_scale, 'contrast_mask_scale'),
+    glare_amount: numOr(src.glare_amount, b.glare_amount, 'glare_amount'),
+    scanner_lens_blur: numOr(src.scanner_lens_blur, b.scanner_lens_blur, 'scanner_lens_blur'),
     scanner_white_correction: src.scanner_white_correction ?? b.scanner_white_correction,
     scanner_black_correction: src.scanner_black_correction ?? b.scanner_black_correction,
-    c_filter_neutral: src.c_filter_neutral ?? b.c_filter_neutral,
-    m_filter_neutral: src.m_filter_neutral ?? b.m_filter_neutral,
-    y_filter_neutral: src.y_filter_neutral ?? b.y_filter_neutral,
-    enlarger_illuminant: src.enlarger_illuminant ?? b.enlarger_illuminant,
+    c_filter_neutral: numOr(src.c_filter_neutral, b.c_filter_neutral, 'c_filter_neutral'),
+    m_filter_neutral: numOr(src.m_filter_neutral, b.m_filter_neutral, 'm_filter_neutral'),
+    y_filter_neutral: numOr(src.y_filter_neutral, b.y_filter_neutral, 'y_filter_neutral'),
+    enlarger_illuminant: normalizeIlluminant(src.enlarger_illuminant),
     glare_active: src.glare_active ?? b.glare_active
   };
+}
+
+/** 修正记录里的值：字符串加引号、数字原样，便于日志一眼看出类型（R6）。 */
+function correctionText(value: number | string): string {
+  return typeof value === 'string' ? JSON.stringify(value) : String(value);
+}
+
+/** 只有「原值存在且与收口后不同」才算一次修正；缺键补默认不算（否则旧配方会刷一屏）。 */
+function differs(raw: number | string | undefined, fixed: number | string): boolean {
+  return raw !== undefined && raw !== fixed;
+}
+
+/**
+ * v0.59.39 审核 R6：导入时被 `normalizePrint` 静默修正的字段，返回 `''` 或
+ * `illuminant:"x"->"TH-KG3";print_exposure:"1.0"->1` 这类简短描述。纯函数，供日志使用。
+ */
+export function printCorrections(raw: PrintParams | undefined): string {
+  if (raw === undefined || raw === null) return '';
+  const fixed = normalizePrint(raw);
+  const out: string[] = [];
+  if (differs(raw.enlarger_illuminant, fixed.enlarger_illuminant)) {
+    out.push(`illuminant:${correctionText(raw.enlarger_illuminant)}->` +
+      `${correctionText(fixed.enlarger_illuminant)}`);
+  }
+  if (differs(raw.print_exposure, fixed.print_exposure)) {
+    out.push(`print_exposure:${correctionText(raw.print_exposure)}->${correctionText(fixed.print_exposure)}`);
+  }
+  if (differs(raw.m_filter_shift, fixed.m_filter_shift)) {
+    out.push(`m_filter_shift:${correctionText(raw.m_filter_shift)}->${correctionText(fixed.m_filter_shift)}`);
+  }
+  if (differs(raw.y_filter_shift, fixed.y_filter_shift)) {
+    out.push(`y_filter_shift:${correctionText(raw.y_filter_shift)}->${correctionText(fixed.y_filter_shift)}`);
+  }
+  if (differs(raw.preflash_exposure, fixed.preflash_exposure)) {
+    out.push(`preflash_exposure:${correctionText(raw.preflash_exposure)}->` +
+      `${correctionText(fixed.preflash_exposure)}`);
+  }
+  if (differs(raw.contrast_mask_highlights, fixed.contrast_mask_highlights)) {
+    out.push(`contrast_mask_highlights:${correctionText(raw.contrast_mask_highlights)}->` +
+      `${correctionText(fixed.contrast_mask_highlights)}`);
+  }
+  if (differs(raw.contrast_mask_shadows, fixed.contrast_mask_shadows)) {
+    out.push(`contrast_mask_shadows:${correctionText(raw.contrast_mask_shadows)}->` +
+      `${correctionText(fixed.contrast_mask_shadows)}`);
+  }
+  if (differs(raw.contrast_mask_core, fixed.contrast_mask_core)) {
+    out.push(`contrast_mask_core:${correctionText(raw.contrast_mask_core)}->` +
+      `${correctionText(fixed.contrast_mask_core)}`);
+  }
+  if (differs(raw.contrast_mask_scale, fixed.contrast_mask_scale)) {
+    out.push(`contrast_mask_scale:${correctionText(raw.contrast_mask_scale)}->` +
+      `${correctionText(fixed.contrast_mask_scale)}`);
+  }
+  if (differs(raw.glare_amount, fixed.glare_amount)) {
+    out.push(`glare_amount:${correctionText(raw.glare_amount)}->${correctionText(fixed.glare_amount)}`);
+  }
+  if (differs(raw.scanner_lens_blur, fixed.scanner_lens_blur)) {
+    out.push(`scanner_lens_blur:${correctionText(raw.scanner_lens_blur)}->` +
+      `${correctionText(fixed.scanner_lens_blur)}`);
+  }
+  if (differs(raw.c_filter_neutral, fixed.c_filter_neutral)) {
+    out.push(`c_filter_neutral:${correctionText(raw.c_filter_neutral)}->` +
+      `${correctionText(fixed.c_filter_neutral)}`);
+  }
+  if (differs(raw.m_filter_neutral, fixed.m_filter_neutral)) {
+    out.push(`m_filter_neutral:${correctionText(raw.m_filter_neutral)}->` +
+      `${correctionText(fixed.m_filter_neutral)}`);
+  }
+  if (differs(raw.y_filter_neutral, fixed.y_filter_neutral)) {
+    out.push(`y_filter_neutral:${correctionText(raw.y_filter_neutral)}->` +
+      `${correctionText(fixed.y_filter_neutral)}`);
+  }
+  return out.join(';');
 }
 
 // ===========================================================================

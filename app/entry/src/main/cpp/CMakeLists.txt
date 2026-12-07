@@ -104,6 +104,11 @@ target_link_libraries(raw PRIVATE
 
 add_library(latent SHARED
     napi_init.cpp
+    napi_state.cpp
+    napi_engine.cpp
+    napi_input.cpp
+    napi_session.cpp
+    napi_export.cpp
     # M6 / FR-20：16bit TIFF 解码器（自写，宿主机单测共用同一份源码）
     tiff16_reader.cpp
     # v0.33.0：导出 JPEG 自己编码，才能保证 4:4:4（系统 ImagePacker 只会 4:2:0）

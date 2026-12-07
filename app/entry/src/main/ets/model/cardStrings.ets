@@ -14,6 +14,10 @@ export interface CardStrings {
   mycc: string;
   preflash: string;
   cameraFilter: string;
+  /** 装了镜头滤镜时的格子标签：滤镜名 + 密度。 */
+  cameraFilterDensity: string;
+  /** 画幅 / 光源格下方追加的滤镜行前缀。 */
+  filterPrefix: string;
   grain: string;
   halation: string;
   couplers: string;
@@ -45,6 +49,8 @@ const ZH: CardStrings = {
   mycc: 'M·Y CC',
   preflash: '预闪',
   cameraFilter: '画幅 / 光源',
+  cameraFilterDensity: '滤镜 / 密度',
+  filterPrefix: '滤镜',
   grain: '颗粒',
   halation: '光晕',
   couplers: '耦合',
@@ -75,6 +81,8 @@ const EN: CardStrings = {
   mycc: 'M·Y CC',
   preflash: 'Pre-flash',
   cameraFilter: 'Format / Light',
+  cameraFilterDensity: 'Filter / Density',
+  filterPrefix: 'Filter',
   grain: 'Grain',
   halation: 'Halation',
   couplers: 'Couplers',

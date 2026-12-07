@@ -15,7 +15,7 @@ rm -rf "${BUILD}" && mkdir -p "${BUILD}"
 cp "${SRC}/frameParams.ets" "${BUILD}/frameParams.ts"
 # frameParams 现在也 import SliderSpec（背印边距 spec），必须先于首组测试就位。
 cp "${SRC}/paramSpec.ets" "${BUILD}/paramSpec.ts"
-sed -i "s#from '\./paramSpec'#from './paramSpec.ts'#; s#^import { SliderSpec }#import type { SliderSpec }#" "${BUILD}/frameParams.ts"
+sed -i "s#from '\./paramSpec'#from './paramSpec.ts'#" "${BUILD}/frameParams.ts"
 cp "${SRC}/cropMath.ets" "${BUILD}/cropMath.ts"
 # 导入预算（G4/G5）：纯函数，只依赖 cropMath 的 fitPixelBudgetSize。
 cp "${SRC}/imageBudget.ets" "${BUILD}/imageBudget.ts"
@@ -23,7 +23,9 @@ sed -i "s#from '\./cropMath'#from './cropMath.ts'#" "${BUILD}/imageBudget.ts"
 cp "${SRC}/errorText.ets" "${BUILD}/errorText.ts"
 cp "${SRC}/solveMath.ets" "${BUILD}/solveMath.ts"
 cp "${SRC}/colorSpace.ets" "${BUILD}/colorSpace.ts"
+cp "${SRC}/jpegBinary.ets" "${BUILD}/jpegBinary.ts"
 cp "${SRC}/iccInject.ets" "${BUILD}/iccInject.ts"
+sed -i "s#from '\./jpegBinary'#from './jpegBinary.ts'#" "${BUILD}/iccInject.ts"
 # Sprint C1-b：EXIF 写入 / 水印（services 下的纯函数部分，去掉 @kit import 后可在 Node 跑）。
 cp "${SRC}/../services/exifInject.ets" "${BUILD}/exifInject.ts"
 # 源图 EXIF 解析器（v0.49.0）：无 @kit import，Node 直接跑同一份代码。
@@ -33,7 +35,7 @@ cp "${SRC}/../services/exifExport.ets" "${BUILD}/exifExport.ts"
 sed -i "s#from '\./exifInject'#from './exifInject.ts'#; s#from '\./exifReader'#from './exifReader.ts'#; s#from '\.\./model/materials'#from './materials.ts'#" "${BUILD}/exifExport.ts"
 cp "${SRC}/../services/watermark.ets" "${BUILD}/watermark.ts"
 sed -i "/^import .*@kit\./d" "${BUILD}/exifInject.ts" "${BUILD}/watermark.ts"
-sed -i "s#from '\./exifReader'#from './exifReader.ts'#" "${BUILD}/exifInject.ts"
+sed -i "s#from '\./exifReader'#from './exifReader.ts'#; s#from '\.\./model/jpegBinary'#from './jpegBinary.ts'#" "${BUILD}/exifInject.ts"
 cp "${SRC}/rawGuard.ets" "${BUILD}/rawGuard.ts"
 cp "${SRC}/splitMath.ets" "${BUILD}/splitMath.ts"
 # 页面转场时长分档（审核第 3 条）：纯算术，无 @kit import。
@@ -78,9 +80,8 @@ cp "${SRC}/printParams.ets" "${BUILD}/printParams.ts"
 cp "${SRC}/types.ets" "${BUILD}/types.ts"
 
 # Node 的 ESM 必须带扩展名：`from './paramSpec'` 在浏览器/ArkTS 里合法，在 Node 里是找不到模块。
-# 只改 import 路径，不动逻辑。
-# 另外：`SliderSpec`/`FilmStock` 是 interface，Node 运行期没有对应导出，必须写成 `import type`。
-sed -i "s#from '\./types'#from './types.ts'#; s#from '\./printParams'#from './printParams.ts'#; s#from '\./paramSpec'#from './paramSpec.ts'#; s#from '\./materials'#from './materials.ts'#;         s#^import { SliderSpec }#import type { SliderSpec }#; s#^import { FilmStock }#import type { FilmStock }#"   "${BUILD}/shootParams.ts" "${BUILD}/printParams.ts" "${BUILD}/solveMath.ts" "${BUILD}/frameParams.ts"
+# 只改 import 路径，不动逻辑（纯接口已在源文件里使用标准 `import type`）。
+sed -i "s#from '\./types'#from './types.ts'#; s#from '\./printParams'#from './printParams.ts'#; s#from '\./paramSpec'#from './paramSpec.ts'#; s#from '\./materials'#from './materials.ts'#"   "${BUILD}/shootParams.ts" "${BUILD}/printParams.ts" "${BUILD}/solveMath.ts" "${BUILD}/frameParams.ts"
 
 echo "==> node ${BUILD}/delta.test.mjs"
 node --experimental-strip-types --no-warnings delta.test.mjs
@@ -288,3 +289,18 @@ node --experimental-strip-types --no-warnings presetCategory.test.mjs
 # ---- v0.59.32 编辑器系统返回键：页内浮层开着时先关浮层。读源码 + 花括号配对截 onBackPress() ----
 echo "==> node editorBackKeys.test.mjs"
 node --experimental-strip-types --no-warnings editorBackKeys.test.mjs
+
+# ---- 引擎参数 delta 单一真相源（model/engineDelta.ets）：负片/反转片/无胶片/宽容度/直出 + 4 处源码接线 ----
+cp "${SRC}/engineDelta.ets" "${BUILD}/engineDelta.ts"
+sed -i -E "s#from '\./(materials|shootParams|frameParams|geometryParams|localAdjust|renderLifecycle|types)'#from './\1.ts'#" "${BUILD}/engineDelta.ts"
+echo "==> node engineDelta.test.mjs"
+node --experimental-strip-types --no-warnings engineDelta.test.mjs
+
+# ---- 市场纯数据模型（model/marketModel.ets）：材料行投影/筛选/分组、配方卡片与题材筛选、参数行、对比图几何、拖拽重排 ----
+echo "==> node marketModel.test.mjs"
+node --experimental-strip-types --no-warnings marketModel.test.mjs
+
+# ---- 跨模块 AppStorage 键名唯一真相源（model/appKeys.ets）----
+cp "${SRC}/appKeys.ets" "${BUILD}/appKeys.ts"
+echo "==> node appKeys.test.mjs"
+node --experimental-strip-types --no-warnings appKeys.test.mjs

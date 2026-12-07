@@ -12,7 +12,7 @@
  * `{"local_adjust_active":false}`；从未开启时返回 `'{}'`，完整会话 JSON 也返回 `'{}'`，
  * 所以中性状态一个 LOCAL 键都不会进 `set_params`（与几何层同一约定）。
  */
-import { SliderSpec } from './paramSpec';
+import type { SliderSpec } from './paramSpec';
 
 /**
  * 形状：0 = 线性渐变（沿角度方向），2 = 圆形渐变（中心 + 半径 + 羽化）。

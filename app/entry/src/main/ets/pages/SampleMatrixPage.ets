@@ -28,6 +28,7 @@ import { cutoutShift, glassBarInset, GLASS_SAFE_AREA_EDGES, GLASS_SAFE_AREA_TYPE
 import { EdgeFadeBottom } from '../components/EdgeFade';
 import { DARK, FONT_FAMILY, METRICS, RADIUS, SPACE, TYPE } from '../theme/tokens';
 import { pageCurve } from '../components/motion';
+import { APP_KEY } from '../model/appKeys';
 
 /**
  * 样张单元的目标宽度（vp）：360vp 屏 2 列时 (360-32-8)/2 = 160vp，与改前一致。
@@ -58,7 +59,7 @@ struct SampleMatrixPage {
   private cancelled: boolean = false;
 
   aboutToAppear(): void {
-    this.hasImmersive = (AppStorage.get<number>('materialTypes') ?? -1) > 0;
+    this.hasImmersive = (AppStorage.get<number>(APP_KEY.MATERIAL_TYPES) ?? -1) > 0;
     const context = getContext(this) as common.UIAbilityContext;
     // 可见胶片来自市场配置（顺序 + 隐藏）；冷启动时 preferences 还没热，warmUp 先灌一份。
     warmUp(context);

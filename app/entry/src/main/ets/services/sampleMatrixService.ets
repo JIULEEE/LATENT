@@ -2,9 +2,9 @@
  * 做什么：样张矩阵（「设置 › 诊断 › 样张矩阵」）的数据与渲染。
  *         同一张测试图 × 每一支可见胶片 / 每一种相纸 / 每一个片门边框 / 每一种滤镜，
  *         320 px 长边串行出图，落盘 `filesDir/sample-matrix/<key>.jpg`。
- * 依赖谁：engineService（会话 API）、resourceService（首次进入时部署 + init）、
- *         model/materials（胶片/相纸）、model/frameParams（片门边框）、
- *         model/cameraFilters（滤镜）、model/shootParams。
+ * 依赖谁：previewBase（会话渲染/写盘/裁切/目录工具）、engineService（状态与初始化）、
+ *         resourceService（首次进入时部署）、model/materials（胶片/相纸）、
+ *         model/frameParams（片门边框）、model/cameraFilters（滤镜）、model/shootParams。
  *
  * ★ v0.30.x 全量口径（用户 2026-11-05：「样张矩阵里面数量不对」）：
  *   胶片 = 市场配置里可见且 available 的全部（27 支，用户隐藏的除外）；
@@ -27,19 +27,25 @@
  * 「当前照片」上，而这里要的是固定测试图 + 全量矩阵，混用会互相清缓存。
  */
 import { common } from '@kit.AbilityKit';
-import { fileIo as fs } from '@kit.CoreFileKit';
-import { image } from '@kit.ImageKit';
-import { closeSession, engineStatusAsync, initEngine, openSession, renderSession } from './engineService';
+import { engineStatusAsync, initEngine } from './engineService';
 import { ensureResourcesAsync } from './resourceService';
 import {
   ALL_FILMS, ALL_PAPERS, DEFAULT_FILM_ID, FilmStock, defaultPaperFor, findPaper, isCompatible
 } from '../model/materials';
 import { CAMERA_FILTERS } from '../model/cameraFilters';
-import { FRAME_FORMATS, FrameFormat } from '../model/frameParams';
+import { FRAME_FORMATS } from '../model/frameParams';
 import { shootDefaultsFor } from '../model/shootParams';
 import { PreparedImage, prepareImageAsync, scalePrepared } from './imageService';
 import { LogService } from './logService';
 import { RenderParams } from '../model/types';
+import {
+  cropPreparedForPreview,
+  ensureDirSync,
+  frameCropRatio,
+  messageOf,
+  readRawFileBuffer,
+  renderPreviewSession
+} from './previewBase';
 
 const TAG = 'sample_matrix';
 /** 测试图 rawfile 名（测试报告 生成，蓝天 + 绿植 + 暖高光 + 灰阶）。 */
@@ -93,10 +99,6 @@ export interface MatrixPrepareResult {
   error: string;
   width: number;
   height: number;
-}
-
-function messageOf(error: Object): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 /** 矩阵的一行：一次渲染请求（不含 UI 状态）。 */
@@ -234,61 +236,6 @@ export function filmOf(filmId: string): FilmStock | null {
 }
 
 // ---------------------------------------------------------------------------
-// 片门几何（与 filmPreviewService 同一口径，独立一份避免动那个文件）
-// ---------------------------------------------------------------------------
-
-/**
- * 引擎口径的「宽/高」：`FRAME_FORMATS.ratio` 是 along/across，所以取倒数。
- * 135 的 1.492 → 0.67（竖着送），与 `overscan` 的报错文案一致。
- */
-function frameRatio(frameId: string): number {
-  for (let i = 0; i < FRAME_FORMATS.length; i++) {
-    const fmt: FrameFormat = FRAME_FORMATS[i];
-    if (fmt.id === frameId && fmt.ratio > 0) return 1 / fmt.ratio;
-  }
-  return 0;
-}
-
-/** 居中裁到 `ratio = 宽/高`（两边取偶）；已经同形时原样返回。 */
-function cropToFrame(prepared: PreparedImage, frameId: string): PreparedImage {
-  const ratio = frameRatio(frameId);
-  if (ratio <= 0) return prepared;
-  const w = prepared.width;
-  const h = prepared.height;
-  if (w <= 0 || h <= 0) return prepared;
-  let cw = w;
-  let ch = Math.round(w / ratio);
-  if (ch > h) {
-    ch = h;
-    cw = Math.round(h * ratio);
-  }
-  cw -= cw % 2;
-  ch -= ch % 2;
-  if (cw <= 0 || ch <= 0 || (cw >= w && ch >= h)) return prepared;
-  const x0 = Math.floor((w - cw) / 2);
-  const y0 = Math.floor((h - ch) / 2);
-  const out = new ArrayBuffer(cw * ch * 4);
-  const src = new Uint8Array(prepared.rgba);
-  const dst = new Uint8Array(out);
-  const rowBytes = cw * 4;
-  for (let y = 0; y < ch; y++) {
-    const from = ((y0 + y) * w + x0) * 4;
-    dst.set(src.subarray(from, from + rowBytes), y * rowBytes);
-  }
-  return {
-    rgba: out,
-    width: cw,
-    height: ch,
-    sourcePixels: prepared.sourcePixels,
-    budgetPixels: prepared.budgetPixels,
-    downscaled: prepared.downscaled,
-    bits: 8,
-    nativeToken: '',
-    dynamicRange: 'sdr8'
-  };
-}
-
-// ---------------------------------------------------------------------------
 // 渲染服务
 // ---------------------------------------------------------------------------
 
@@ -307,11 +254,7 @@ export class SampleMatrixService {
     this.filesDir = context.filesDir;
     this.dir = `${context.filesDir}/sample-matrix`;
     this.logPath = `${context.filesDir}/latent.log`;
-    try {
-      fs.mkdirSync(this.dir, true);
-    } catch (error) {
-      // 目录已存在
-    }
+    ensureDirSync(this.dir);
     try {
       const resources = await ensureResourcesAsync(context);
       this.resourcesDir = resources.dir;
@@ -326,8 +269,7 @@ export class SampleMatrixService {
       }
     }
     try {
-      const raw = context.resourceManager.getRawFileContentSync(SAMPLE_RAWFILE);
-      const buffer = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+      const buffer = readRawFileBuffer(context, SAMPLE_RAWFILE);
       this.small = scalePrepared(await prepareImageAsync(buffer), THUMB_LONG_EDGE);
     } catch (error) {
       return { ok: false, error: `测试图: ${messageOf(error)}`, width: 0, height: 0 };
@@ -361,7 +303,9 @@ export class SampleMatrixService {
     }
     // 边框格：先居中裁到片门形状，否则引擎直接拒
     // （`overscan: a 214 x 320 frame is not the 135_half gate's shape (24 x 18); crop the picture to the gate first`）。
-    const small = request.frameId.length > 0 ? cropToFrame(prepared, request.frameId) : prepared;
+    const small = request.frameId.length > 0
+      ? cropPreparedForPreview(prepared, frameCropRatio(request.frameId))
+      : prepared;
     const film = filmOf(request.filmId);
     const shoot = film === null ? null : shootDefaultsFor(film);
     const params: RenderParams = {
@@ -371,6 +315,8 @@ export class SampleMatrixService {
       print_stock: request.paperId,
       preview_long_edge: PARAM_LONG_EDGE,
       camera_filter: request.filterId,
+      // 样张矩阵只比较「滤镜名」，浓度固定标称 1.0（与加键之前渲染一致）。
+      camera_filter_density: 1.0,
       // 颗粒/光晕按该胶片自己的默认值下发，否则各格共用引擎默认值、彼此雷同。
       grain_active: shoot === null ? true : shoot.grain_active,
       grain_amount: shoot === null ? 1.0 : shoot.grain_amount,
@@ -383,44 +329,24 @@ export class SampleMatrixService {
       params.overscan_active = true;
       params.overscan_format = request.frameId;
     }
-    let token = '';
-    try {
-      const opened = await openSession(small.rgba, small.width, small.height, this.logPath, params);
-      if (!opened.ok || (opened.token ?? '').length === 0) {
-        return this.failed(opened.stage ?? 'open', opened.error ?? 'failed', started);
-      }
-      token = opened.token ?? '';
-      const report = await renderSession(token, 'live', false, this.logPath);
-      if (!report.ok) {
-        return this.failed(report.stage ?? 'render', report.error ?? 'failed', started);
-      }
-      const width = report.width ?? 0;
-      const height = report.height ?? 0;
-      const rgbaPath = report.rgba_path ?? '';
-      if (width <= 0 || height <= 0 || rgbaPath.length === 0) {
-        return this.failed('render', 'render 未返回像素', started);
-      }
-      const path = `${this.dir}/${request.key}.jpg`;
-      await this.writeJpeg(rgbaPath, width, height, path);
-      const elapsedMs = report.elapsed_ms ?? 0;
-      const wallMs = Date.now() - started;
-      LogService.append(this.logPath, TAG,
-        `cell=${request.key} film=${request.filmId} print=${request.paperId} ` +
-        `filter=${request.filterId.length === 0 ? '-' : request.filterId} ` +
-        `frame=${request.frameId.length === 0 ? '-' : request.frameId} ` +
-        `${width}x${height} elapsed_ms=${elapsedMs.toFixed(1)} wall_ms=${wallMs} path=${path}`);
-      return { ok: true, path: path, elapsedMs: elapsedMs, wallMs: wallMs, stage: '', error: '' };
-    } catch (error) {
-      return this.failed('exception', messageOf(error), started);
-    } finally {
-      if (token.length > 0) {
-        try {
-          await closeSession(token);
-        } catch (error) {
-          LogService.append(this.logPath, TAG, `close ignored ${messageOf(error)}`);
-        }
-      }
+    const res = await renderPreviewSession({
+      image: small,
+      logPath: this.logPath,
+      params: params,
+      resolveOutputPath: (): string => `${this.dir}/${request.key}.jpg`,
+      jpegOptions: { quality: JPEG_QUALITY },
+      closeLogTag: TAG
+    });
+    if (!res.ok) {
+      return this.failed(res.stage, res.error, started);
     }
+    const wallMs = Date.now() - started;
+    LogService.append(this.logPath, TAG,
+      `cell=${request.key} film=${request.filmId} print=${request.paperId} ` +
+      `filter=${request.filterId.length === 0 ? '-' : request.filterId} ` +
+      `frame=${request.frameId.length === 0 ? '-' : request.frameId} ` +
+      `${res.width}x${res.height} elapsed_ms=${res.elapsedMs.toFixed(1)} wall_ms=${wallMs} path=${res.path}`);
+    return { ok: true, path: res.path, elapsedMs: res.elapsedMs, wallMs: wallMs, stage: '', error: '' };
   }
 
   private failed(stage: string, error: string, started: number): MatrixRenderResult {
@@ -433,45 +359,6 @@ export class SampleMatrixService {
       stage: stage,
       error: error
     };
-  }
-
-  /** rgba → jpg：与 filmPreviewService 同一套写法，独立一份避免动那个文件。 */
-  private async writeJpeg(rgbaPath: string, width: number, height: number, path: string): Promise<void> {
-    const size = fs.statSync(rgbaPath).size;
-    if (size <= 0) throw new Error('render rgba 为空');
-    const buffer = new ArrayBuffer(size);
-    const source = fs.openSync(rgbaPath, fs.OpenMode.READ_ONLY);
-    try {
-      fs.readSync(source.fd, buffer);
-    } finally {
-      fs.closeSync(source);
-    }
-    const pixelMap = image.createPixelMapSync(buffer, {
-      size: { width: width, height: height },
-      srcPixelFormat: image.PixelMapFormat.RGBA_8888,
-      pixelFormat: image.PixelMapFormat.RGBA_8888,
-      editable: false
-    });
-    const packer = image.createImagePacker();
-    let out: fs.File | null = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-    try {
-      await packer.packToFile(pixelMap, out.fd, { format: 'image/jpeg', quality: JPEG_QUALITY });
-    } catch (error) {
-      if (out !== null) {
-        fs.closeSync(out);
-        out = null;
-      }
-      try {
-        fs.unlinkSync(path);
-      } catch (inner) {
-        // 文件可能还没建出来
-      }
-      throw new Error(`jpeg: ${messageOf(error)}`);
-    } finally {
-      if (out !== null) fs.closeSync(out);
-      await packer.release();
-      pixelMap.release();
-    }
   }
 
   /** 页面销毁：只摘引用。每格的会话已在 render() 的 finally 里关掉了。 */

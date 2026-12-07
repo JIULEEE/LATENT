@@ -11,7 +11,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import latent from 'liblatent.so';
 import { logRender } from './engineLog';
 import { regradeCacheTag } from '../model/renderLifecycle';
-import { isPositiveFilmId } from '../model/materials';
+import { serializeRenderParams } from '../model/engineDelta';
 import {
   CubeReport,
   DiReport,
@@ -164,12 +164,7 @@ export function exportLog(targetPath: string): number {
 
 /** 扁平参数 key，与 spk_open 的期望一致；不要嵌套、不要改 key 名。 */
 export function paramsJson(params: RenderParams): string {
-  // 反转片必须 scan_film=true；调用方显式给了就不覆盖。
-  if (params.scan_film !== undefined) return JSON.stringify(params);
-  // ArkTS 不支持对象展开（EditorVM.ets:328 有注），用 JSON 复制一份再补键。
-  const out: RenderParams = JSON.parse(JSON.stringify(params)) as RenderParams;
-  out.scan_film = isPositiveFilmId(out.film_stock);
-  return JSON.stringify(out);
+  return serializeRenderParams(params);
 }
 
 /**

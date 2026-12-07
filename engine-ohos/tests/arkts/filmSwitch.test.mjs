@@ -65,8 +65,9 @@ ok('syncParams 调用 filmStockDelta(engineFilmId, committedFilmId)', () => {
   assert.ok(sync.includes('filmStockDelta(engineFilm, this.committedFilmId)'), 'syncParams 没有合并 film_stock');
   assert.ok(sync.includes('const engineFilm = this.engineFilmId();'), '要用引擎侧 id（无胶片模式 → DEFAULT_FILM_ID）');
 });
-ok('syncParams 仍单独发 film_bypass（无胶片开关不受影响）', () => {
-  assert.ok(sync.includes('{"film_bypass":${this.noFilm}}'), 'film_bypass 被删了');
+ok('syncParams 通过 buildEngineParamsDelta 统一下发 film_bypass（无胶片开关不受影响）', () => {
+  assert.ok(sync.includes('buildEngineParamsDelta('), 'syncParams 未收口到 buildEngineParamsDelta');
+  assert.ok(sync.includes('filmId: this.selectedFilmId'), 'syncParams 须传入 selectedFilmId');
 });
 ok('syncParams 成功与 delta 为空两条出口都更新 committedFilmId', () => {
   const n = (sync.match(/this\.committedFilmId = engineFilm;/g) || []).length;

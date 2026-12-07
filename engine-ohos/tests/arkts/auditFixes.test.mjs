@@ -16,8 +16,10 @@ const P = await load('printParams.ts');
 const L = await load('localAdjust.ts');
 const VM = readFileSync(join(ETS, 'viewmodels/EditorVM.ets'), 'utf8');
 const ED = readFileSync(join(ETS, 'pages/S2Editor.ets'), 'utf8');
+const CS = readFileSync(join(ETS, 'components/CanvasStage.ets'), 'utf8');
 const SL = readFileSync(join(ETS, 'components/PrintSlider.ets'), 'utf8');
-const NAPI = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+const NAPI = ['napi_state.cpp', 'napi_session.cpp']
+  .map((f) => readFileSync(join(ROOT, 'app/entry/src/main/cpp', f), 'utf8')).join('\n');
 const BATCH = readFileSync(join(ETS, 'services/batchExport.ets'), 'utf8');
 const PREV = readFileSync(join(ETS, 'services/presetPreviewService.ets'), 'utf8');
 const STORE = readFileSync(join(ETS, 'services/projectStore.ets'), 'utf8');
@@ -48,6 +50,22 @@ ok('A4 无滤镜也发 camera_filter:""（复用会话撤销滤镜才生效）',
   assert.equal(JSON.parse(S.shootJson(S.NEUTRAL_SHOOT)).camera_filter, '');
   const w8 = { ...S.NEUTRAL_SHOOT, camera_filter: 'w8' };
   assert.equal(JSON.parse(S.shootJson(w8)).camera_filter, 'w8');
+});
+ok('A4b shootJson 总是带 camera_filter_density（复用会话不残留上一档浓度）', () => {
+  assert.equal(JSON.parse(S.shootJson(S.NEUTRAL_SHOOT)).camera_filter_density, 1.0);
+  const dim = { ...S.NEUTRAL_SHOOT, camera_filter: 'w8', camera_filter_density: 0.25 };
+  assert.equal(JSON.parse(S.shootJson(dim)).camera_filter_density, 0.25);
+  const off = { ...S.NEUTRAL_SHOOT, camera_filter: 'w8', camera_filter_density: 0 };
+  assert.equal(JSON.parse(S.shootJson(off)).camera_filter_density, 0);
+});
+// v0.59.37 审核 P1/P6：密度是非有限值时的回落是中性 100%，不是量程下限 0%。
+ok('A4c 密度非有限值回中性 1.0；有限越界仍夹到 [0,1]', () => {
+  assert.equal(S.withShoot(S.NEUTRAL_SHOOT, 'camera_filter_density', Number.NaN)
+    .camera_filter_density, 1.0, 'NaN 不能静默关掉滤镜');
+  assert.equal(S.withShoot(S.NEUTRAL_SHOOT, 'camera_filter_density', Number.POSITIVE_INFINITY)
+    .camera_filter_density, 1.0);
+  assert.equal(S.withShoot(S.NEUTRAL_SHOOT, 'camera_filter_density', 2).camera_filter_density, 1.0);
+  assert.equal(S.withShoot(S.NEUTRAL_SHOOT, 'camera_filter_density', -1).camera_filter_density, 0);
 });
 ok('A4 引擎确实接受空串滤镜（否则整份 delta 被拒）', () => {
   assert.ok(/bool is_known_camera_filter\(const std::string& name\) \{\s*if \(name\.empty\(\)\) return true;/.test(PARAMS_CPP));
@@ -131,12 +149,12 @@ ok('A7 编辑器 / 批量 / 配方预览开会话都带 filter_shift_scale', () 
 
 console.log('\nB1 分屏长按 / 全屏');
 ok('B1 分屏命中层自己挂长按看原图（Block 会挡住父 Stack 的手势）', () => {
-  const layer = between(ED, '.hitTestBehavior(HitTestMode.Block)', 'PanGesture({ direction: PanDirection.Horizontal');
+  const layer = between(CS, '.hitTestBehavior(HitTestMode.Block)', 'PanGesture({ direction: PanDirection.Horizontal');
   assert.ok(layer.includes('LongPressGesture({ repeat: false, duration: COMPARE_HOLD_MS })'));
   assert.ok(layer.includes('this.onCompareStart();') && layer.includes('this.onCompareEnd();'));
 });
 ok('B1 分屏命中层离中线 >40vp 的单击进全屏', () => {
-  const layer = between(ED, '.hitTestBehavior(HitTestMode.Block)', 'PanGesture({ direction: PanDirection.Horizontal');
+  const layer = between(CS, '.hitTestBehavior(HitTestMode.Block)', 'PanGesture({ direction: PanDirection.Horizontal');
   assert.ok(layer.includes('this.onFullscreen();'));
 });
 

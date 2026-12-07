@@ -23,6 +23,7 @@ const { resourceStamp, needsDeploy, resourceTempPath, RESOURCE_TMP_SUFFIX } = st
 const { TourFlow, tourFlow, restartTourFlow, tourSeen, firstStepOfPage } = tour;
 
 const HOME = read('pages/S1Home.ets');
+const PIPE = read('services/importPipeline.ets');
 const RES = read('services/resourceService.ets');
 const IMG = read('services/imageService.ets');
 const ABILITY = read('entryability/EntryAbility.ets');
@@ -137,54 +138,71 @@ ok('首页不再有写死 4096 的 deviceRamMb', () => {
   assert.equal(HOME.includes('return 4096;'), false);
 });
 ok('多选降档走 multiImportBudget 并计数，两个入口结尾都带 ramCapNote', () => {
-  const gate = between(HOME, 'private async budgetGate(', 'private async decodeOne(');
+  // S1Home 薄委托到 services/importPipeline
+  assert.match(HOME, /importPickedUris\(context, this\.store\(\), from, picked\.uris, defaultFilm,/);
+  assert.match(HOME, /importExternalUris\(context, this\.store\(\), uris, defaultFilm,/);
+  assert.match(HOME, /return evaluateBudgetGate\(path, multi,/);
+  const gate = between(PIPE, 'export async function evaluateBudgetGate(', 'export async function decodeImportOne(');
   assert.match(gate, /const budget = multiImportBudget\(dims\.width, dims\.height, limit, ramMb\);/);
-  assert.match(gate, /if \(budget\.capped\) this\.ramCapped \+= 1;/);
-  assert.equal((HOME.match(/ramCapNote\(this\.ramCapped\)/g) ?? []).length, 2);
-  assert.equal((HOME.match(/this\.ramCapped = 0;/g) ?? []).length, 2, '每批开始都要清零');
+  assert.match(gate, /if \(budget\.capped\) callbacks\.onRamCapped\(\);/);
+  assert.equal((PIPE.match(/ramCapNote\(ramCapped\)/g) ?? []).length, 2);
+  assert.equal((PIPE.match(/let ramCapped = 0;/g) ?? []).length, 2, '每批开始都要清零');
 });
 
 console.log('\n5. 冷启动回填导入上限（第 6 条，接线）');
-ok('EntryAbility.onCreate 回填 importLimit / importOriginal', () => {
+const SETTINGS_SVC = read('services/settingsService.ets');
+ok('EntryAbility.onCreate 通过 settingsService 回填 importLimit / importOriginal', () => {
   const create = between(ABILITY, 'AppStorage.setOrCreate<number>(\'marketRev\', 0);', 'this.applyIncoming(want, false);');
-  assert.match(create, /this\.restoreImportLimit\(\);/);
-  const body = between(ABILITY, 'private restoreImportLimit(', 'onNewWant(');
-  assert.match(body, /getPreferencesSync\(this\.context, \{ name: IMPORT_PREFS_STORE \}\)/);
-  assert.match(body, /prefs\.getSync\(IMPORT_LIMIT_PREF_KEY, ''\)/);
-  assert.match(body, /resolveImportLimit\(stored, legacyOriginal\)/);
-  assert.match(body, /AppStorage\.setOrCreate<string>\('importLimit', limit\);/);
-  assert.match(body, /AppStorage\.setOrCreate<boolean>\('importOriginal', limit !== 'memory'\);/);
+  assert.match(create, /hydrateSettingsToAppStorage\(this\.context\);/);
+  const hydrate = SETTINGS_SVC.slice(SETTINGS_SVC.indexOf('export function hydrateSettingsToAppStorage('));
+  assert.match(hydrate, /loadImportOriginal\(context\)/);
+  assert.match(hydrate, /loadImportLimit\(context, legacyOriginal\)/);
+  assert.match(hydrate, /AppStorage\.setOrCreate<string>\('importLimit', limit\);/);
+  assert.match(hydrate, /AppStorage\.setOrCreate<boolean>\('importOriginal', limit !== 'memory'\);/);
+  const loader = between(SETTINGS_SVC, 'export function loadImportLimit(', 'export function saveImportLimit(');
+  assert.match(loader, /getPreferencesSync\(context, \{ name: IMPORT_PREFS_STORE \}\)/);
+  assert.match(loader, /prefs\.getSync\(IMPORT_LIMIT_PREF_KEY, ''\)/);
+  assert.match(loader, /resolveImportLimit\(stored, legacyOriginal\)/);
 });
-ok('imageService 与 EntryAbility 用的是同一份库名 / 键名常量', () => {
+ok('imageService 与 settingsService 用的是同一份库名 / 键名常量并委托读写', () => {
   assert.match(IMG, /export const IMPORT_LIMIT_KEY = IMPORT_LIMIT_PREF_KEY;/);
   assert.match(IMG, /const IMPORT_STORE = IMPORT_PREFS_STORE;/);
+  assert.match(IMG, /from '\.\/settingsService';/);
 });
 
 console.log('\n6. 取消不是失败 + 早退路径清副本（第 7 条，接线）');
 ok('相册 / 文件入口：取消置位、删副本、文案走 importEmptyKind', () => {
-  const body = between(HOME, 'private async pickAndCreate(', 'private async pickRawDocument(');
+  const homeBody = between(HOME, 'private async pickAndCreate(', 'private async pickRawDocument(');
+  assert.match(homeBody, /await importPickedUris\(/);
+  assert.match(homeBody, /this\.showToast\(outcome\.toast\);/);
+  const body = between(PIPE, 'export async function importPickedUris(', 'export async function importRawDocument(');
   const cancel = between(body, 'if (gate.maxPixels < 0) {', 'if (gate.maxPixels === 0) {');
   assert.match(cancel, /cancelled = true;/);
   assert.match(cancel, /discardStaged\(context, path\);/);
-  const reject = between(body, 'if (gate.maxPixels === 0) {', 'const imported = await this.decodeOne(');
+  const reject = between(body, 'if (gate.maxPixels === 0) {', 'const imported = await decodeImportOne(');
   assert.match(reject, /discardStaged\(context, path\);/);
   assert.match(body, /importEmptyKind\(cancelled, readFailed, notImage, failNote\.length, budgetRejected\)/);
-  assert.match(body, /if \(kind === 'cancelled'\) \{[\s\S]{0,80}this\.showToast\('已取消导入'\);/);
+  assert.match(body, /if \(kind === 'cancelled'\) \{[\s\S]{0,80}toast = '已取消导入';/);
   // 解码抛错的副本也要删
   const caught = between(body, 'logImport(`decode failed source=', 'if (isProjectLimitError(reason)) {');
   assert.match(caught, /discardStaged\(context, path\);/);
 });
 ok('分享 / 打开方式入口：取消不提示「无法打开这张图片」，副本删掉', () => {
-  const body = between(HOME, 'private async importExternalBatch(', 'private localizeIncoming(');
+  const homeBody = between(HOME, 'private async importExternalBatch(', 'private localizeIncoming(');
+  assert.match(homeBody, /await importExternalUris\(/);
+  const homeCancel = between(homeBody, "} else if (outcome.kind === 'cancelled') {", '} else if (outcome.notice.length > 0) {');
+  assert.match(homeCancel, /this\.showToast\(outcome\.toast\);/);
+  assert.equal(homeCancel.includes('showImportNotice'), false);
+  const body = PIPE.slice(PIPE.indexOf('export async function importExternalUris('));
   const cancel = between(body, 'if (gate.maxPixels < 0) {', 'if (gate.maxPixels === 0) {');
   assert.match(cancel, /cancelled = true;/);
   assert.match(cancel, /discardStaged\(context, local\);/);
   const reject = between(body, 'if (gate.maxPixels === 0) {', 'const special =');
   assert.match(reject, /discardStaged\(context, local\);/);
-  // 只看 `cancelled` 分支体：里面必须是「已取消导入」，且不调失败提示 showImportNotice。
-  const branch = between(body, '} else if (cancelled) {', '} else {');
-  assert.match(branch, /this\.showToast\('已取消导入'\);/);
-  assert.equal(branch.includes('showImportNotice'), false);
+  // 只看 `cancelled` 分支体：里面必须是「已取消导入」，且不带失败 notice。
+  const branch = between(body, 'if (cancelled) {', 'return {\n    kind: \'error\'');
+  assert.match(branch, /toast: '已取消导入',/);
+  assert.match(branch, /notice: '',/);
 });
 
 console.log('\n7. 教程重置后无需重启即可重放（第 9 条）');
@@ -255,24 +273,27 @@ ok('decodeAsync：release 在 finally 里（reject 也释放）', () => {
   assert.ok(body.indexOf('await source.createPixelMap(') < fin);
 });
 ok('内存预告弹窗与同组徽标不再用色值字面量', () => {
-  const gate = between(HOME, 'private async budgetGate(', 'private async decodeOne(');
-  assert.equal(/#[0-9A-Fa-f]{6}|rgba\(/.test(gate), false);
+  const dialog = between(HOME, 'private async askBudgetDialog(', 'private async budgetGate(');
+  assert.equal(/#[0-9A-Fa-f]{6}|rgba\(/.test(dialog), false);
   // G4 按钮分档：超引擎上限只给「按 75% / 取消」；仅超内存门槛时恢复「继续导入」。
-  assert.match(gate, /if \(plan\.exceededEngine\) \{/);
-  assert.match(gate, /\{ text: '按 75% 导入', color: DARK\.accentInk \}/);
-  assert.match(gate, /\{ text: '继续导入', color: DARK\.accentInk \}/);
-  assert.match(gate, /\{ text: '按 75% 导入', color: DARK\.textSecondary \}/);
-  assert.match(gate, /\{ text: '取消', color: DARK\.textSecondary \}/);
-  // 「继续导入」必须走全尺寸路径，不能被当作取消；三按钮分支按实际 index 判断。
+  assert.match(dialog, /if \(req\.exceededEngine\) \{/);
+  assert.match(dialog, /\{ text: '按 75% 导入', color: DARK\.accentInk \}/);
+  assert.match(dialog, /\{ text: '继续导入', color: DARK\.accentInk \}/);
+  assert.match(dialog, /\{ text: '按 75% 导入', color: DARK\.textSecondary \}/);
+  assert.match(dialog, /\{ text: '取消', color: DARK\.textSecondary \}/);
+  assert.match(dialog, /if \(choice\.index === 0\) return 'continue';/);
+  assert.match(dialog, /if \(choice\.index === 1\) return 'retry75';/);
+  assert.match(dialog, /return 'cancel';/);
+  const gate = between(PIPE, 'export async function evaluateBudgetGate(', 'export async function decodeImportOne(');
+  assert.equal(/#[0-9A-Fa-f]{6}|rgba\(/.test(gate), false);
+  // 「继续导入」必须走全尺寸路径，不能被当作取消；75% 尺寸与复核走 importPipeline。
   assert.match(gate, /budget continue-full/);
   assert.match(gate, /return budgetGateResult\(limit\);/);
-  assert.match(gate, /if \(choice\.index === 0\) \{\s*continueFull = true;/);
-  assert.match(gate, /\} else if \(choice\.index !== 1\) \{\s*cancelled = true;/);
   assert.match(gate, /retry75Size\(dims\.width, dims\.height\)/);
   assert.match(gate, /budgetGateResult\(limit, retryWidth, retryHeight\)/);
   // 75% 后仍高于档位时，decode 目标取 planImport 的最终 session 尺寸（不先解大图再缩）。
   assert.match(gate, /retryPlan\.scaledTo !== undefined/);
-  assert.match(HOME, /prepareImageAtSizeAsync\(buffer, targetWidth, targetHeight, maxPixels\)/);
+  assert.match(PIPE, /prepareImageAtSizeAsync\(buffer, targetWidth, targetHeight, maxPixels\)/);
   const badge = between(HOME, 'if (this.groupCount(meta.id) >= 2) {', '.markAnchor(');
   assert.equal(/#[0-9A-Fa-f]{6}|rgba\(|BlurStyle\./.test(badge), false);
   assert.match(badge, /\.backgroundColor\(DARK\.overlay\)/);

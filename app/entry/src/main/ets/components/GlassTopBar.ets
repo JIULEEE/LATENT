@@ -40,6 +40,7 @@ import {
 import { DARK } from '../theme/tokens';
 import { glassFallbackBg } from '../theme/glass';
 import { cutoutInset, cutoutTopInset } from '../services/systemBars';
+import { APP_KEY } from '../model/appKeys';
 
 /**
  * 标题条高度：真机实测 `TitleBar [0,132][1260,317]` = 185px ≈ 56vp
@@ -55,8 +56,6 @@ export const GLASS_BAR_BREATH = 8;
  * 「避让区归零」这个未知量靠它变成确定值：任何设备上胶囊离屏幕底都不小于它。
  */
 export const GLASS_BAR_BOTTOM_MIN = 28;
-const STATUS_BAR_KEY = 'statusBarVp';
-const SAFE_BOTTOM_KEY = 'safeBottomVp';
 
 
 /**
@@ -127,7 +126,7 @@ export function glassBarInset(): number {
  * 状态栏高度（vp）：内部用于 `topInset()` / `cutoutShift()` 计算。
  */
 function statusBarInset(): number {
-  return AppStorage.get<number>(STATUS_BAR_KEY) ?? 0;
+  return AppStorage.get<number>(APP_KEY.STATUS_BAR_VP) ?? 0;
 }
 
 /**
@@ -136,7 +135,7 @@ function statusBarInset(): number {
  * 变成确定值：最差也有 28vp，手指点上滑不会误触回桌面。非全屏/分屏回切回来 raw>28 时用原值。
  */
 export function safeBottomInset(): number {
-  const raw = AppStorage.get<number>(SAFE_BOTTOM_KEY) ?? 0;
+  const raw = AppStorage.get<number>(APP_KEY.SAFE_BOTTOM_VP) ?? 0;
   return Math.max(raw, GLASS_BAR_BOTTOM_MIN);
 }
 

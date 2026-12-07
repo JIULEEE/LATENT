@@ -13,7 +13,7 @@
  */
 import type { Recipe } from '../services/projectStore';
 import { DEFAULT_FILM_ID, DEFAULT_PAPER_ID, defaultPaperFor, findFilm, findPaper } from './materials';
-import { NEUTRAL_PRINT } from './printParams';
+import { normalizePrint as normalizePrintBlock } from './printParams';
 import type { PrintParams } from './printParams';
 import { NEUTRAL_SHOOT, normalizeShoot } from './shootParams';
 import type { ShootParams } from './shootParams';
@@ -74,6 +74,7 @@ export interface PresetBody {
   hsl?: HslParams;
   geometry?: GeometryParams;
   localAdjust?: LocalAdjustParams;
+  latitudeCurve?: string;
   sourceWidth: number;
   sourceHeight: number;
   sourceBits: number;
@@ -206,29 +207,12 @@ function knownFrameId(id: string): boolean {
   return false;
 }
 
+/**
+ * 导入用：委托给 `model/printParams#normalizePrint`（审核 R2/R3 单一收口）。
+ * 别名 `normalizePrintBlock` 避免与本函数同名递归；参数可能是 null（老文件把块写成 null）。
+ */
 function normalizePrint(raw: PrintParams | null | undefined): PrintParams {
-  if (raw === null || raw === undefined) return NEUTRAL_PRINT;
-  const b = NEUTRAL_PRINT;
-  return {
-    print_exposure: raw.print_exposure ?? b.print_exposure,
-    m_filter_shift: raw.m_filter_shift ?? b.m_filter_shift,
-    y_filter_shift: raw.y_filter_shift ?? b.y_filter_shift,
-    preflash_exposure: raw.preflash_exposure ?? b.preflash_exposure,
-    contrast_mask_active: raw.contrast_mask_active ?? b.contrast_mask_active,
-    contrast_mask_highlights: raw.contrast_mask_highlights ?? b.contrast_mask_highlights,
-    contrast_mask_shadows: raw.contrast_mask_shadows ?? b.contrast_mask_shadows,
-    contrast_mask_core: raw.contrast_mask_core ?? b.contrast_mask_core,
-    contrast_mask_scale: raw.contrast_mask_scale ?? b.contrast_mask_scale,
-    glare_amount: raw.glare_amount ?? b.glare_amount,
-    scanner_lens_blur: raw.scanner_lens_blur ?? b.scanner_lens_blur,
-    scanner_white_correction: raw.scanner_white_correction ?? b.scanner_white_correction,
-    scanner_black_correction: raw.scanner_black_correction ?? b.scanner_black_correction,
-    c_filter_neutral: raw.c_filter_neutral ?? b.c_filter_neutral,
-    m_filter_neutral: raw.m_filter_neutral ?? b.m_filter_neutral,
-    y_filter_neutral: raw.y_filter_neutral ?? b.y_filter_neutral,
-    enlarger_illuminant: raw.enlarger_illuminant ?? b.enlarger_illuminant,
-    glare_active: raw.glare_active ?? b.glare_active
-  };
+  return normalizePrintBlock(raw ?? undefined);
 }
 
 /** 片门块：缺字段补中性，并把未知的 `overscan_format` 拉回 135。 */

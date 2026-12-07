@@ -16,6 +16,7 @@ NAME="latent-probe-arm64"
 CLEAN=0
 NO_SIGN=0
 REBUILD_ENGINE=0
+STRICT_VERSION=0
 APP=0
 ABI="arm64"
 MODULE="entry"
@@ -31,6 +32,9 @@ usage() {
   --probe              打包探针 HAP（默认 latent-probe-v10-arm64）
   --clean              hvigor clean 后全量打包
   --rebuild-engine     先重新构建 build-verify/arm64
+  --dev                日常调试模式（默认）：源码新于 app.json5 时仅打印 [WARN] 不阻断
+  --strict-version     严格版本门禁：源码新于 app.json5 时直接失败（收口/发版用）
+  --release            等价于 --strict-version
   --no-sign            只出 unsigned HAP，不签名/验证
   --jobs N             传给 build-engine.sh
   -h, --help
@@ -42,16 +46,18 @@ log() { printf '\n==> %s\n' "$*"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --app)            APP=1; HAP_DIR="$APP_DIR"; NAME=""; MODULE="latent"; shift ;;
-        --probe)          APP=0; NAME="latent-probe-arm64"; MODULE="entry"; shift ;;
-        --name)           NAME="${2:?--name 需要参数}"; HAS_NAME=1; shift 2 ;;
-        --abi)            ABI="${2:?--abi 需要参数}"; shift 2 ;;
-        --clean)          CLEAN=1; shift ;;
-        --rebuild-engine) REBUILD_ENGINE=1; shift ;;
-        --no-sign)        NO_SIGN=1; shift ;;
-        --jobs)           JOBS="${2:?--jobs 需要参数}"; shift 2 ;;
-        -h|--help)        usage; exit 0 ;;
-        *)                die "未知参数: $1" ;;
+        --app)                      APP=1; HAP_DIR="$APP_DIR"; NAME=""; MODULE="latent"; shift ;;
+        --probe)                    APP=0; NAME="latent-probe-arm64"; MODULE="entry"; shift ;;
+        --name)                     NAME="${2:?--name 需要参数}"; HAS_NAME=1; shift 2 ;;
+        --abi)                      ABI="${2:?--abi 需要参数}"; shift 2 ;;
+        --clean)                    CLEAN=1; shift ;;
+        --rebuild-engine)           REBUILD_ENGINE=1; shift ;;
+        --dev)                      STRICT_VERSION=0; shift ;;
+        --strict-version|--release) STRICT_VERSION=1; shift ;;
+        --no-sign)                  NO_SIGN=1; shift ;;
+        --jobs)                     JOBS="${2:?--jobs 需要参数}"; shift 2 ;;
+        -h|--help)                  usage; exit 0 ;;
+        *)                          die "未知参数: $1" ;;
     esac
 done
 # `APP_JSON` 在 `--app` 时**无条件**赋值：它既是产物命名的输入，也是下面版本一致性
@@ -113,8 +119,78 @@ else
     RAW="${HAP_DIR}/entry/src/main/resources/rawfile/resources"
 fi
 
+# ---- 构建互斥：启动 cmake / hvigor 前等其它构建完成 -------------------------
+log "等待其他构建任务结束（互斥锁）"
+bash "${SCRIPT_DIR}/wait-no-build.sh"
+
 ENGINE_READY="${ROOT}/build-verify/${BUILD_LABEL}/libentry.so"
 [[ "$APP" == 1 ]] && ENGINE_READY="${ROOT}/build-verify/${BUILD_LABEL}/engine/libspektralab_engine.a"
+
+# ---- 增量防呆：--app 未显式 --rebuild-engine 时，分两条独立对比 C++ / Shader ----
+if [[ "$APP" == 1 && "$REBUILD_ENGINE" == 0 && -f "$ENGINE_READY" ]]; then
+    if [[ ! -d "$SPV_DIR" ]] || ! compgen -G "${SPV_DIR}/*.spv" >/dev/null; then
+        log "增量防呆：缺少编译产出的 SPIR-V（${SPV_DIR#"$ROOT"/}），自动触发引擎增量重建"
+        REBUILD_ENGINE=1
+    else
+        # 1) C++ 源码（src / include / CMakeLists.txt）最新 mtime vs libspektralab_engine.a
+        cpp_src_roots=()
+        for d in "${ROOT}/upstream/engine/src" \
+                 "${ROOT}/upstream/engine/include" \
+                 "${ROOT}/upstream/engine/CMakeLists.txt"; do
+            [[ -e "$d" ]] && cpp_src_roots+=("$d")
+        done
+        if (( ${#cpp_src_roots[@]} > 0 )); then
+            newest_cpp=$(find "${cpp_src_roots[@]}" -type f \
+                \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \
+                   -o -name '*.h' -o -name '*.hh' -o -name '*.hpp' \
+                   -o -name 'CMakeLists.txt' \) \
+                -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 || true)
+            if [[ -n "$newest_cpp" ]]; then
+                cpp_sec="${newest_cpp%% *}"
+                cpp_sec="${cpp_sec%%.*}"
+                cpp_file="${newest_cpp#* }"
+                eng_lib_sec="$(stat -c %Y "$ENGINE_READY" 2>/dev/null || echo 0)"
+                if [[ "$cpp_sec" -gt "$eng_lib_sec" ]]; then
+                    log "增量防呆：检测到引擎 C++ 源码更新，自动触发增量重建"
+                    echo "  最新 C++ : ${cpp_file#"$ROOT"/} ($(date -d "@${cpp_sec}" '+%Y-%m-%d %H:%M:%S'))"
+                    echo "  静态库   : ${ENGINE_READY#"$ROOT"/} ($(date -d "@${eng_lib_sec}" '+%Y-%m-%d %H:%M:%S'))"
+                    REBUILD_ENGINE=1
+                fi
+            fi
+        fi
+
+        # 2) Shader 源码（src/shaders / resources/shaders）最新 mtime vs SPV_DIR 中最新 .spv
+        if [[ "$REBUILD_ENGINE" == 0 ]]; then
+            shader_src_roots=()
+            for d in "${ROOT}/upstream/engine/src/shaders" \
+                     "${ROOT}/upstream/engine/resources/shaders"; do
+                [[ -d "$d" ]] && shader_src_roots+=("$d")
+            done
+            if (( ${#shader_src_roots[@]} > 0 )); then
+                newest_shader=$(find "${shader_src_roots[@]}" -type f \
+                    \( -name '*.comp' -o -name '*.vert' -o -name '*.frag' -o -name '*.glsl' -o -name '*.inc' \) \
+                    -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 || true)
+                if [[ -n "$newest_shader" ]]; then
+                    sh_sec="${newest_shader%% *}"
+                    sh_sec="${sh_sec%%.*}"
+                    sh_file="${newest_shader#* }"
+                    newest_spv=$(find "$SPV_DIR" -maxdepth 1 -name '*.spv' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 || true)
+                    spv_sec="${newest_spv%% *}"
+                    spv_sec="${spv_sec%%.*}"
+                    spv_sec="${spv_sec:-0}"
+                    spv_file="${newest_spv#* }"
+                    if [[ "$sh_sec" -gt "$spv_sec" ]]; then
+                        log "增量防呆：检测到 Shader 源码更新，自动触发增量重建与 shader 同步"
+                        echo "  最新 Shader : ${sh_file#"$ROOT"/} ($(date -d "@${sh_sec}" '+%Y-%m-%d %H:%M:%S'))"
+                        echo "  最新 SPIR-V : ${spv_file#"$ROOT"/} ($(date -d "@${spv_sec}" '+%Y-%m-%d %H:%M:%S'))"
+                        REBUILD_ENGINE=1
+                    fi
+                fi
+            fi
+        fi
+    fi
+fi
+
 if [[ "$REBUILD_ENGINE" == 1 || ! -f "$ENGINE_READY" ]]; then
     log "构建引擎（${BUILD_LABEL}）"
     args=(--abi "${BUILD_LABEL}" --build-type Release)
@@ -261,11 +337,16 @@ if [[ "$APP" == 1 && -n "${APP_JSON:-}" && -f "$APP_JSON" ]]; then
                 echo "  最新源码    : ${src_file}"
                 echo "  源码 mtime  : $(date -d "@${src_sec}" '+%H:%M:%S')"
                 echo "  app.json5   : ${APP_JSON#${ROOT}/../} ($(date -d "@${json_mtime}" '+%H:%M:%S'))"
-                die "改了代码但没改版本号：${src_file##*/} 比 app.json5 新，会产出「版本号旧、代码新」的包（历史事故：0.59.7 包混进 0.59.8 代码）。先 bump app.json5 的 versionName/versionCode 再构建。"
+                if [[ "$STRICT_VERSION" == 1 ]]; then
+                    die "改了代码但没改版本号：${src_file##*/} 比 app.json5 新，会产出「版本号旧、代码新」的包（历史事故：0.59.7 包混进 0.59.8 代码）。先 bump app.json5 的 versionName/versionCode 再构建。"
+                else
+                    echo "  [WARN] 改了代码但没改版本号：${src_file##*/} 比 app.json5 新（日常调试模式仅告警不阻断；遵守 AGENTS.md §0.4 不私改 app.json5，收口/发版请传 --strict-version 或 --release）。"
+                fi
+            else
+                echo "  app.json5 不比源码（.ets / .cpp / .h / shader）旧（版本号已跟上代码）"
             fi
         fi
     fi
-    echo "  app.json5 不比源码（.ets / .cpp / .h / shader）旧（版本号已跟上代码）"
 fi
 
 mkdir -p "$DIST"

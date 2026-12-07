@@ -7,10 +7,11 @@
  * - 上排 = 类别（曝光 / 颗粒 / 光晕 / 高光阴影 / 光学 / 背印 / 构图）；
  * - 下排 = 该类别下的参数 chip，顺序即这里 `chips` 的顺序。
  *
- * ★ 不漏不重：11 支 SHOOT_SPECS 的 label + 6 个开关 key（grain_active /
+ * ★ 不漏不重：SHOOT_SPECS 的 label + 6 个开关 key（grain_active /
  *   grain_sublayers_active / halation_active / dir_couplers_active /
- *   scene_latitude_active / antihalation_removed）= 17，必须全部出现在下列类别里，
- *   且只出现一次（背印 / 旋转 / 裁切 是整块入口，不占二级参数 chip）。
+ *   scene_latitude_active / antihalation_removed）+ 测光 / 滤镜两个特殊入口，
+ *   必须全部出现在下列类别里，且只出现一次（背印 / 旋转 / 裁切 是整块入口，
+ *   不占二级参数 chip）。
  *   v0.48.0：光学组新增「画幅 / 测光 / 扫描光圈」三颗（film_format_mm /
  *   auto_exposure_method / overscan_f_number）。
  *   v0.45.0 / FR-129：构图拆成「旋转」「裁切」两类，删掉「裁切/旋转·翻转」子切换。
@@ -37,7 +38,7 @@ export const SHOOT_CATEGORIES: ShootCategory[] = [
   { label: '颗粒', chips: ['颗粒', '颗粒量', '分层颗粒'] },
   { label: '光晕', chips: ['光晕', '光晕量', '光晕提升', '光晕扩散', '去防光晕层'] },
   { label: '高光阴影', chips: ['宽容度', '高光收容', '阴影提升', '滚降'] },
-  { label: '光学', chips: ['耦合', '耦合量', '镜头虚化', '画幅', '测光', '扫描光圈', '高动态范围', '滤镜'] },
+  { label: '光学', chips: ['耦合', '耦合量', '镜头虚化', '画幅', '测光', '扫描光圈', '高动态范围', '滤镜', '滤镜密度'] },
   // v0.49.x 局部调整：启用 + 两种互斥形状 + 六个可调项（圆形渐变不用角度）。
   {
     label: '局部',

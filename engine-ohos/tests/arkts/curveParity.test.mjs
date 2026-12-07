@@ -201,7 +201,7 @@ ok('native 侧的公式与接线（源码）', () => {
   assert.match(h, /const double f = span > 1e-9 \? \(v - xs\[k\]\) \/ span : 0\.0;/, '与 evalCurve 同一条退化保护');
   assert.match(h, /return t\.curve_grid\[ch\] \? curve_at_grid\(t\.curve\[ch\], v\) : curve_at_xy\(/);
   assert.match(h, /on = std::fabs\(g->curve\[ch\]\[i\] - g->curve_x\[ch\]\[i\]\) > 1e-6;/, '中性 = y 等于 x');
-  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_init.cpp'), 'utf8');
+  const cpp = readFileSync(join(ROOT, 'app/entry/src/main/cpp/napi_session.cpp'), 'utf8');
   assert.match(cpp, /const bool with_x = n >= 40;/);
   assert.match(cpp, /x\[i\] = std::clamp\(v\[ch \* 10 \+ i \* 2\], 0\.0, 1\.0\);/);
   assert.match(cpp, /y\[i\] = std::clamp\(v\[ch \* 10 \+ i \* 2 \+ 1\], 0\.0, 1\.0\);/);

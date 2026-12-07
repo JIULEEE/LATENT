@@ -18,12 +18,13 @@
 import { window } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { APP_KEY } from '../model/appKeys';
 
 const DOMAIN = 0xD005;
 const TAG = 'LatentBars';
 
 /** 冷启动回填 / 全屏层退出时读的那一个键（`AppStorage` 与 preferences 同名语义）。 */
-export const IMMERSIVE_KEY = 'immersiveFullscreen';
+export const IMMERSIVE_KEY = APP_KEY.IMMERSIVE_FULLSCREEN;
 
 /** 对一个已拿到的窗口应用显隐。`hide=true` → 两条栏都不画。 */
 export function applySystemBars(win: window.Window, hide: boolean): void {
@@ -89,8 +90,8 @@ export interface CutoutInset {
 }
 
 /** AppStorage 键：`EntryAbility.updateAvoidArea` 写入，页面同步读（与 statusBarVp 同一套）。 */
-export const CUTOUT_TOP_KEY = 'cutoutTopVp';
-export const CUTOUT_LEFT_KEY = 'cutoutLeftVp';
+export const CUTOUT_TOP_KEY = APP_KEY.CUTOUT_TOP_VP;
+export const CUTOUT_LEFT_KEY = APP_KEY.CUTOUT_LEFT_VP;
 
 /**
  * 从已拿到的窗口读挖孔避让并发布到 AppStorage + 打日志。

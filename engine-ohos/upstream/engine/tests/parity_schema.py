@@ -324,6 +324,12 @@ NATIVE_ONLY = {
         "path": "camera.filter", "type": "str", "layer": "shoot",
         "default": "", "live": False, "range": None,
     },
+    # The filter's dye density: 0 = no filter, 1 = the nominal transmittance.
+    # SHOOT, not live: it changes the negative.
+    "camera_filter_density": {
+        "path": "camera.filter_density", "type": "float", "layer": "shoot",
+        "default": 1.0, "live": False, "range": [0.0, 1.0],
+    },
     # The stops a clipped highlight is given back for the back-reflection halo
     # (a film with no anti-halation layer). The reference's "no" preset is
     # Gaussian bounces and has no such model.

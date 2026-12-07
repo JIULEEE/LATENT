@@ -10,11 +10,9 @@ import { window } from '@kit.ArkUI';
 import { hdsMaterial } from '@kit.UIDesignKit';
 import { IncomingImage, parseIncoming } from '../services/intentService';
 import { saveMockRender } from '../services/debugService';
-import { loadExperimentalUi, loadImmersiveFullscreen, loadImportOriginal, loadInputSpace } from '../services/debugService';
-import { applySystemBars, IMMERSIVE_KEY, readCutoutInset } from '../services/systemBars';
-import { normalizeSpace } from '../model/colorSpace';
-import { preferences } from '@kit.ArkData';
-import { IMPORT_LIMIT_PREF_KEY, IMPORT_PREFS_STORE, resolveImportLimit } from '../model/imageBudget';
+import { hydrateSettingsToAppStorage } from '../services/settingsService';
+import { applySystemBars, readCutoutInset } from '../services/systemBars';
+import { APP_KEY } from '../model/appKeys';
 // 皮肤：冷启动回填活色板（页面只读 tokens#DARK），窗口底色/系统栏跟随当前皮肤。
 import { barContentColor, bootTheme } from '../services/themeApply';
 import { currentThemeId, isDarkTheme } from '../theme/active';
@@ -37,24 +35,11 @@ function uriSuffix(uri: string): string {
   }
   return uri.substring(dot).toLowerCase();
 }
-/** 页面用 `@StorageProp` 读：这台机器有没有官方 HDS 沉浸材质。 */
-const KEY_HAS_IMMERSIVE = 'hasImmersive';
-/** 材质类型数量（-1 = 未知）：S6 只读诊断行要用它。 */
-const KEY_MATERIAL_TYPES = 'materialTypes';
-/** 悬浮胶囊下沿要避开的手势条高度（vp）。 */
-const KEY_SAFE_BOTTOM = 'safeBottomVp';
-/** 状态栏高度（vp）：玻璃顶栏的留白靠它算（`components/GlassTopBar.glassBarInset`）。 */
-const KEY_STATUS_BAR = 'statusBarVp';
-/** 外部入口（图库分享 / 打开方式）待处理的图片 uri：首页 aboutToAppear 时消费。 */
-const KEY_PENDING_IMAGE_URI = 'pendingImageUri';
-/** 上面那张图的来源（'share' | 'open'），只用于日志与文案。 */
-const KEY_PENDING_IMAGE_SOURCE = 'pendingImageSource';
 // 为什么删掉 pendingImageTick：那是 v0.16 的唤醒信号，但首页真正监听的是 MainPage.onPageShow
 // → homeToken → S1Home 的 @Monitor('reloadToken')；这个键从头到尾没人读，是死代码。
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    console.info('[LATENT-DBG] build 0.7.4-debug1');
     hilog.info(DOMAIN, TAG, 'onCreate bundle=%{public}s', this.context.applicationInfo.name);
     // 判据只有这一个：getSystemMaterialTypes() 有没有内容。模拟器返回空数组（count=0），
     // 只能验证兜底模糊；真机才有沉浸材质。探测失败按“没有”处理，避免留一块压不暗的浅色板。
@@ -78,59 +63,29 @@ export default class EntryAbility extends UIAbility {
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'setColorMode failed: %{public}s', JSON.stringify(e));
     }
-    AppStorage.setOrCreate(KEY_HAS_IMMERSIVE, count > 0);
-    AppStorage.setOrCreate(KEY_MATERIAL_TYPES, types);
+    AppStorage.setOrCreate(APP_KEY.HAS_IMMERSIVE, count > 0);
+    AppStorage.setOrCreate(APP_KEY.MATERIAL_TYPES, types);
     // 新增键必须在这里回填：页面只信任 AppStorage，重启后没人写就等于丢。
     AppStorage.setOrCreate<number>('marketRev', 0);
-    AppStorage.setOrCreate<boolean>('marketPanelOpen', false);
+    AppStorage.setOrCreate<boolean>(APP_KEY.MARKET_PANEL_OPEN, false);
     // v0.15.3：存储页每次清完把 storageRev 推到 Date.now()，设置页入口行的数字
     // 靠它 @Monitor 重算（V2 组件不能用 @StorageLink 监听，只能走版本号）。
-    AppStorage.setOrCreate<number>('storageRev', 0);
+    AppStorage.setOrCreate<number>(APP_KEY.STORAGE_REV, 0);
     // v0.28.0：设置页每切一次输入色域把它 +1。`input_color_space` 是 SHOOT 类参数，
     // 会话建好之后 `spk_set_params` 改不动（引擎只在 open 时读），编辑器监听这个版本号
     // 自动重建会话——没有它，用户切完回到编辑器看到的还是旧色域渲染的画面。
-    AppStorage.setOrCreate<number>('inputSpaceRev', 0);
+    AppStorage.setOrCreate<number>(APP_KEY.INPUT_SPACE_REV, 0);
     // 避让区要等窗口起来才准：先给一个 36 vp 的兜底（绝大多数直板机状态栏高度），
     // onWindowStageCreate 里拿到真值后覆盖。
-    AppStorage.setOrCreate<number>(KEY_STATUS_BAR, 36);
+    AppStorage.setOrCreate<number>(APP_KEY.STATUS_BAR_VP, 36);
     hilog.info(DOMAIN, TAG, 'hds material types=%{public}d immersive=%{public}d',
       count, count > 0 ? 1 : 0);
-    // 实验性功能总开关：从 preferences 恢复到 AppStorage，前期面板据此决定是否渲染
-    // 边框/背印两组（ShootPanel 在 aboutToAppear 里读一次，所以必须早于任何页面创建）。
-    AppStorage.setOrCreate('experimentalUi', loadExperimentalUi(this.context));
-    // 输入色彩空间同理：编辑器建会话时读 AppStorage，必须在页面创建前就填好。
-    AppStorage.setOrCreate('inputSpace', normalizeSpace(loadInputSpace(this.context)));
-    // ★ v0.30.1「沉浸全屏」：默认关。必须在任何页面创建前回填 —— 页面只信任 AppStorage，
-    // 重启后没人写就等于丢（与 experimentalUi 同一个教训）。窗口起来后按它决定栏的显隐。
-    AppStorage.setOrCreate<boolean>(IMMERSIVE_KEY, loadImmersiveFullscreen(this.context));
-    // ★ v0.55.0 导入上限三档：冷启动必须在这里回填。此前只有设置页 aboutToAppear 会写，
-    // 用户不进设置页时 `currentImportLimit()` 读不到键 → 一律回落「标准 24MP」，
-    // 选过的「省内存 12MP / 按原始尺寸」重启即失效。
-    this.restoreImportLimit();
+    // 生产偏好统一回填到 AppStorage（实验性功能 / 输入色域 / 沉浸全屏 / 导入上限三档），
+    // 必须在任何页面创建前完成；settingsService 不 import liblatent.so，保持冷启动轻量。
+    hydrateSettingsToAppStorage(this.context);
     // 冷启动：只记下 uri，跳页等首页消费（窗口还没起来，这里 pushUrl 会丢）。
     this.applyDebugFlags(want);
     this.applyIncoming(want, false);
-  }
-
-  /**
-   * 导入上限回填：与 `imageService.loadImportLimit` 同一个库、同一个键、同一条迁移规则
-   * （常量与 `resolveImportLimit` 都在 model/imageBudget）。这里直接读 preferences 而不 import
-   * imageService，是为了不在 Ability 创建时就把 liblatent.so 拉起来。
-   */
-  private restoreImportLimit(): void {
-    const legacyOriginal = loadImportOriginal(this.context);
-    let stored = '';
-    try {
-      const prefs = preferences.getPreferencesSync(this.context, { name: IMPORT_PREFS_STORE });
-      stored = prefs.getSync(IMPORT_LIMIT_PREF_KEY, '') as string;
-    } catch (e) {
-      hilog.warn(DOMAIN, TAG, 'import limit restore failed: %{public}s', JSON.stringify(e));
-    }
-    const limit = resolveImportLimit(stored, legacyOriginal);
-    AppStorage.setOrCreate<string>('importLimit', limit);
-    AppStorage.setOrCreate<boolean>('importOriginal', limit !== 'memory');
-    hilog.info(DOMAIN, TAG, 'import limit restored=%{public}s stored=%{public}s', limit,
-      stored.length > 0 ? stored : '(none)');
   }
 
   /**
@@ -154,7 +109,7 @@ export default class EntryAbility extends UIAbility {
     const raw = want.parameters?.['mockRender'];
     if (raw === true || raw === 'true' || raw === 1 || raw === '1') {
       saveMockRender(this.context, true);
-      AppStorage.setOrCreate('mockRender', true);
+      AppStorage.setOrCreate(APP_KEY.MOCK_RENDER, true);
       hilog.info(DOMAIN, TAG, 'mockRender enabled by want parameter');
     }
   }
@@ -173,8 +128,8 @@ export default class EntryAbility extends UIAbility {
       hilog.info(DOMAIN, TAG, 'incoming want carries no image');
       return;
     }
-    AppStorage.setOrCreate(KEY_PENDING_IMAGE_URI, incoming.uri);
-    AppStorage.setOrCreate(KEY_PENDING_IMAGE_SOURCE, incoming.source);
+    AppStorage.setOrCreate(APP_KEY.PENDING_IMAGE_URI, incoming.uri);
+    AppStorage.setOrCreate(APP_KEY.PENDING_IMAGE_SOURCE, incoming.source);
     // 不打印 uri：那是用户照片的路径。诊断只留「长什么样」——action/type/scheme/后缀，
     // 足够在没有设备时反推系统实际派发过来的 want 形态（v0.27.0 排「分享面板里没有本应用」用）。
     const scheme = uriScheme(incoming.uri);
@@ -213,7 +168,7 @@ export default class EntryAbility extends UIAbility {
         // 在模拟器上表现为胶囊周围一圈发灰的浅色带。★ 只能等 loadContent 之后调。
         this.paintWindowBase(windowStage);
         // 冷启动回填：上次开着「沉浸全屏」就在这里把栏藏掉（窗口已就绪，分屏等异常下静默失败）。
-        const immersive = AppStorage.get<boolean>(IMMERSIVE_KEY) ?? false;
+        const immersive = AppStorage.get<boolean>(APP_KEY.IMMERSIVE_FULLSCREEN) ?? false;
         hilog.info(DOMAIN, TAG, 'cold start immersive=%{public}d → applySystemBars', immersive ? 1 : 0);
         try {
           applySystemBars(windowStage.getMainWindowSync(), immersive);
@@ -255,11 +210,11 @@ export default class EntryAbility extends UIAbility {
       const mainWindow = windowStage.getMainWindowSync();
       const area = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       const bottomVp = mainWindow.getUIContext().px2vp(area.bottomRect.height);
-      AppStorage.setOrCreate(KEY_SAFE_BOTTOM, bottomVp);
+      AppStorage.setOrCreate(APP_KEY.SAFE_BOTTOM_VP, bottomVp);
       // 状态栏（topRect）同样换算成 vp：玻璃顶栏的留白 = 状态栏 + 56，
       // 写死 92 在刘海/挖孔机上会压内容（v0.15.1 修）。
       const topVp = mainWindow.getUIContext().px2vp(area.topRect.height);
-      AppStorage.setOrCreate(KEY_STATUS_BAR, topVp);
+      AppStorage.setOrCreate(APP_KEY.STATUS_BAR_VP, topVp);
       // ★ 挖孔在 `TYPE_CUTOUT`，不在 `TYPE_SYSTEM`：隐藏状态栏后 topRect 归零而挖孔仍在，
       //   必须单独发布（`glassBarInset()` / 自绘标题页都读它）。
       readCutoutInset(mainWindow);
@@ -270,12 +225,12 @@ export default class EntryAbility extends UIAbility {
         mainWindow.getUIContext().vp2px(1000));
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'avoid area not ready: %{public}s', JSON.stringify(e));
-      AppStorage.setOrCreate(KEY_SAFE_BOTTOM, 0);
+      AppStorage.setOrCreate(APP_KEY.SAFE_BOTTOM_VP, 0);
       // 拿不到避让区就别把顶栏留白归零：退回 36 vp（≈ 状态栏），宁可多留一点。
-      AppStorage.setOrCreate(KEY_STATUS_BAR, 36);
+      AppStorage.setOrCreate(APP_KEY.STATUS_BAR_VP, 36);
       // 挖孔同理：读不到时保持 0（`max(statusBar, cutout)` 仍有 36vp 的状态栏兜底）。
-      AppStorage.setOrCreate('cutoutTopVp', 0);
-      AppStorage.setOrCreate('cutoutLeftVp', 0);
+      AppStorage.setOrCreate(APP_KEY.CUTOUT_TOP_VP, 0);
+      AppStorage.setOrCreate(APP_KEY.CUTOUT_LEFT_VP, 0);
     }
   }
 }

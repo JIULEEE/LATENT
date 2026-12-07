@@ -2,7 +2,7 @@
 
 **SpektraLab for HarmonyOS NEXT** — a film darkroom in your pocket.
 
-[中文](README.md) · **English**
+[中文](README.md) · **English** · [Contributing](CONTRIBUTING.md)
 
 LATENT is a native HarmonyOS imaging app written in ArkTS / ArkUI. It brings the open-source
 [SpektraLab](https://github.com/JamesQiu2005/SpektraLab) film and paper simulation engine to
@@ -10,7 +10,7 @@ HarmonyOS: import a RAW file, pick a film and a paper, and seconds later you get
 after the physical process — 81 wavelengths travelling through the dye layers, with grain, halation
 and coupler effects computed at the micron scale of the frame, instead of a LUT being mapped on top.
 
-- Version: **0.58.0** (bundle `com.latentfilm.app`)
+- Version: **0.59.36** (bundle `com.latentfilm.app`)
 - Target: HarmonyOS NEXT (HarmonyOS 6.1.1 / API 24)
 - License: **GPL-3.0**
 
@@ -94,7 +94,7 @@ Vulkan engine (engine-ohos/)         pipeline, film simulation, colour and IO (G
 ```
 
 The engine is cross-compiled to OHOS as static libraries (`libspektralab_engine.a` /
-`libspektralab_core.a` / `libspk_volk.a`, plus 36 matching SPIR-V shaders) and linked by the NAPI
+`libspektralab_core.a` / `libspk_volk.a`, plus 45 matching SPIR-V shaders) and linked by the NAPI
 layer into `liblatent.so`. ArkTS talks to it through native interfaces and view models; the UI never
 touches engine memory directly.
 
